@@ -15,6 +15,7 @@ It draws every screen itself in pure Go, with no headless browser, and ships as 
 | ESP firmware | `firmware/` | One PlatformIO codebase for ESP32-S3 and ESP8266. Wakes, fetches a packed 1-bit frame, redraws only when it changed, updates itself over the air, deep sleeps. |
 | Nook client | existing project | The NOOK Simple Touch already has a community TRMNL client. Nothing to build, see [the Nook guide](docs/devices/nook-simple-touch.md). |
 | Deployment | `deploy/` | One command builds the arm64 image and runs it on the server. See [deployment](docs/deployment.md). |
+| Hardware | `docs/hardware/`, `case/` | Wiring diagram for the Wemos, panel and LiPo with USB charging, and an Onshape-built 3D-printable case. |
 | Home Assistant snippets | `ha/` | `rest_command` and automation examples. |
 | Research | `docs/research/` | The protocol, hardware and library findings behind each decision. |
 
@@ -71,7 +72,7 @@ Read this before you rely on anything.
 | Publisher (`edisp`) | Pushed to and cleared an image on the deployed server. |
 | Deployment | Running on moonscape as a container, healthy, reachable on the LAN. Re-running `make deploy` keeps config and data. |
 | Home Assistant client | Tested against a fake Home Assistant only. Home Assistant is reachable from the container, but the server runs in demo mode until you give it a token. |
-| ESP8266 firmware | Flashed to a Wemos D1 mini (hash verified) and boots to the Wi-Fi setup portal. The panel's BUSY line timed out, so either no panel was attached or it is wired differently. **Not yet joined to Wi-Fi**, so a full wake, a draw and an OTA update are unverified on hardware. |
+| ESP8266 firmware | Flashed to a Wemos D1 mini over USB. It joined Wi-Fi, registered with the server on moonscape and updated itself over the air from 0.1.2 to 0.1.3 (MD5 verified), all confirmed on its serial log. **Never driven a panel**: nothing was wired to it, so drawing a frame and the deep-sleep wake wire are unverified. |
 | ESP32-S3 firmware | Compiles. Never flashed. |
 | NOOK client | Protocol checked against the client's source. **Not tried on a device.** |
 | Raw frame to panel orientation | Verified against GxEPD2's `drawPixel` source. The `weact29` versus `weact29_flip` choice depends on how you mount the panel. |
@@ -82,6 +83,7 @@ Read this before you rely on anything.
 server/        Go server (cmd/edisplayd, cmd/edisp, internal/{api,config,device,hass,render,ui})
 firmware/      PlatformIO project (src/main.cpp, include/config.h)
 deploy/        Image build and server install (deploy.sh, compose.yaml, default config)
+case/          3D-printable case: FeatureScript source, STL files, notes
 ha/            Home Assistant example YAML
 docs/          Guides, and docs/research for the evidence behind decisions
 compose.yaml   Docker Compose for the server

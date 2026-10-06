@@ -1,0 +1,25 @@
+{
+  "aliases": {
+    "ref": "b53794302268d17be79d43e9",
+    "fs": "2885eba3434b2dd5bc2b550f"
+  },
+  "features": {
+    "edisplayCase": {
+      "studio": "fs",
+      "into": "b53794302268d17be79d43e9",
+      "params": {
+        "wall": "1.6 mm",
+        "clr": "0.3 mm",
+        "winMargin": "1.5 mm",
+        "showRef": true,
+        "explode": false
+      },
+      "name": "edisplayCase",
+      "featureId": "F9EhHQkjw5Szidy_180"
+    }
+  },
+  "did": "ac1dc627de1a42709f4c168a",
+  "wid": "0d73581df4ccbb87c9dc800f",
+  "url": "https://cad.onshape.com/documents/ac1dc627de1a42709f4c168a/w/0d73581df4ccbb87c9dc800f",
+  "name": "edisplay case"
+}
