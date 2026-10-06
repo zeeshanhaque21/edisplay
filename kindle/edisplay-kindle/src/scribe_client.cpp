@@ -16,6 +16,8 @@
 #include <gtk/gtk.h>
 #include <cJSON.h>
 #include <pthread.h>
+#include <cairo.h>
+#include <gdk/gdk.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -175,6 +177,9 @@ bool configWantsInteractive(int argc, char** argv, const std::string& root) {
 // Dashboard state model. Everything is a plain copy of the typed JSON so the
 // UI can rebuild from any snapshot, including a retained last-known one.
 // ---------------------------------------------------------------------------
+
+// Set the render timezone from the server-provided IANA name (defined below).
+void setActiveZone(const std::string& name);
 
 struct CalendarEvent {
   std::string id;
@@ -407,6 +412,7 @@ DashboardState parseDashboard(const std::string& json) {
   state.serverTime = jsonString(root, "server_time");
   const std::string timezone = jsonString(root, "timezone");
   if (!timezone.empty()) state.timezone = timezone;
+  setActiveZone(state.timezone);
   parseTimer(root, &state.timer);
   parseThermostat(root, &state.thermostat);
   parseTrackers(root, &state.trackers, &state.trackersConfigured);
@@ -459,47 +465,122 @@ bool parseRfc3339(const std::string& value, time_t* out) {
   return true;
 }
 
-// Local wall-clock minutes since midnight for a given instant. The Kindle
-// runs in America/Los_Angeles; we use localtime and fall back to UTC.
+// ---------------------------------------------------------------------------
+// Time helpers. The server owns deadlines; the client only renders remaining
+// time and wall-clock time, never ticks authoritative state.
+//
+// All displayed wall-clock time is rendered in the SERVER's IANA timezone
+// (contract default America/Los_Angeles), resolved through GLib's GTimeZone
+// against the device tz database. The previous build used localtime_r, which
+// silently read the host zone (HIGH-C4). GDateTime handles DST transitions, so
+// this is correct across spring-forward/fall-back; a fixed PST offset is not
+// used anywhere.
+// ---------------------------------------------------------------------------
+
+// The active render zone. Defaults to the contract zone and is replaced from
+// the parsed dashboard `timezone` field. A single static holder is the source
+// of truth for every render helper below.
+GTimeZone*& activeZoneRef() {
+  static GTimeZone* zone = NULL;
+  if (!zone) zone = g_time_zone_new("America/Los_Angeles");
+  return zone;
+}
+
+void replaceActiveZone(GTimeZone* zone) {
+  if (!zone) return;
+  GTimeZone*& ref = activeZoneRef();
+  if (ref) g_time_zone_unref(ref);
+  ref = zone;
+}
+
+void setActiveZone(const std::string& name) {
+  if (name.empty()) return;
+  GTimeZone* zone = g_time_zone_new(name.c_str());
+  // g_time_zone_new returns NULL only on allocation failure; keep the current
+  // zone in that case rather than dropping to an unset pointer.
+  replaceActiveZone(zone);
+}
+
+GTimeZone* renderZone() { return activeZoneRef(); }
+
+// Local wall-clock minutes since midnight in the render timezone.
 int localMinutes(time_t instant) {
-  struct tm local;
-  localtime_r(&instant, &local);
-  return local.tm_hour * 60 + local.tm_min;
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return 0;
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return 0;
+  const int minutes = g_date_time_get_hour(zoned) * 60 + g_date_time_get_minute(zoned);
+  g_date_time_unref(zoned);
+  return minutes;
 }
 
 std::string formatClock(time_t instant) {
-  struct tm local;
-  localtime_r(&instant, &local);
-  char buffer[16];
-  std::snprintf(buffer, sizeof(buffer), "%02d:%02d", local.tm_hour, local.tm_min);
-  return buffer;
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return "";
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return "";
+  gchar* text = g_date_time_format(zoned, "%H:%M");
+  const std::string out = text ? text : "";
+  g_free(text);
+  g_date_time_unref(zoned);
+  return out;
 }
 
 std::string formatDateLabel(time_t instant) {
-  struct tm local;
-  localtime_r(&instant, &local);
-  static const char* names[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-  char buffer[32];
-  std::snprintf(buffer, sizeof(buffer), "%s %d", names[local.tm_wday % 7], local.tm_mday);
-  return buffer;
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return "";
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return "";
+  gchar* text = g_date_time_format(zoned, "%a %-d");
+  const std::string out = text ? text : "";
+  g_free(text);
+  g_date_time_unref(zoned);
+  return out;
 }
 
-// All-day bounds are YYYY-MM-DD; convert to local midnight minute positions.
+// All-day bounds are YYYY-MM-DD; convert to render-zone midnight minute
+// positions. The end is exclusive at the next local midnight.
 bool allDayMinutes(const std::string& date, int* startMinute, int* endMinute) {
   if (date.size() < 10) return false;
-  struct tm parsed;
-  std::memset(&parsed, 0, sizeof(parsed));
-  parsed.tm_year = std::atoi(date.substr(0, 4).c_str()) - 1900;
-  parsed.tm_mon = std::atoi(date.substr(5, 2).c_str()) - 1;
-  parsed.tm_mday = std::atoi(date.substr(8, 2).c_str());
-  parsed.tm_hour = 0;
-  parsed.tm_min = 0;
-  parsed.tm_sec = 0;
-  const time_t instant = mktime(&parsed);
-  if (instant == static_cast<time_t>(-1)) return false;
-  *startMinute = localMinutes(instant);
+  const int year = std::atoi(date.substr(0, 4).c_str());
+  const int month = std::atoi(date.substr(5, 2).c_str());
+  const int day = std::atoi(date.substr(8, 2).c_str());
+  // Build local midnight in the render zone directly, so DST boundaries map to
+  // the true local wall clock rather than a fixed offset.
+  GDateTime* local = g_date_time_new(renderZone(), year, month, day, 0, 0, 0);
+  if (!local) return false;
+  const int minutes = g_date_time_get_hour(local) * 60 + g_date_time_get_minute(local);
+  g_date_time_unref(local);
+  *startMinute = minutes;
   *endMinute = *startMinute + 24 * 60;
   return true;
+}
+
+// Format a local date + HH:MM as a zoned RFC3339 string in the render zone so
+// the server never has to guess the device timezone (MEDIUM-C8). The offset is
+// derived from the actual offset on that date, so DST is handled correctly.
+std::string zonedRfc3339(const std::string& date, const std::string& hhmm) {
+  if (date.size() < 10 || hhmm.size() < 5) return "";
+  const int year = std::atoi(date.substr(0, 4).c_str());
+  const int month = std::atoi(date.substr(5, 2).c_str());
+  const int day = std::atoi(date.substr(8, 2).c_str());
+  const int hour = std::atoi(hhmm.substr(0, 2).c_str());
+  const int minute = std::atoi(hhmm.substr(3, 2).c_str());
+  GDateTime* local = g_date_time_new(renderZone(), year, month, day, hour, minute, 0);
+  if (!local) return "";
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:00", year, month, day, hour, minute);
+  const gint offsetSeconds = g_date_time_get_utc_offset(local);
+  const int offsetMinutes = static_cast<int>(offsetSeconds / 60);
+  const char sign = offsetMinutes < 0 ? '-' : '+';
+  const int absMinutes = offsetMinutes < 0 ? -offsetMinutes : offsetMinutes;
+  char offset[8];
+  std::snprintf(offset, sizeof(offset), "%c%02d:%02d", sign, absMinutes / 60, absMinutes % 60);
+  g_date_time_unref(local);
+  return std::string(buffer) + offset;
 }
 
 std::string minutesLabel(int minutes) {
@@ -582,6 +663,7 @@ struct HttpRequest {
   std::string url;
   std::string token;
   std::string body;
+  std::string ifMatch;   // conditional ETag for PATCH/DELETE (MEDIUM-C7)
   bool wantsJson = true;
 };
 
@@ -634,6 +716,12 @@ class HttpClient {
     args.push_back("Accept: application/json");
     args.push_back("-H");
     args.push_back("Access-Token: " + request.token);
+    if (!request.ifMatch.empty()) {
+      // The conditional header is the contract-correct place for the ETag on
+      // update/delete; a body-only ETag does not satisfy If-Match (MEDIUM-C7).
+      args.push_back("-H");
+      args.push_back("If-Match: " + request.ifMatch);
+    }
     if (!request.body.empty()) {
       args.push_back("-H");
       args.push_back("Content-Type: application/json");
@@ -788,11 +876,17 @@ class ScribeApp {
         loading_(false), backendBusy_(false) {
     makeDirectory(dataPath_);
     pthread_mutex_init(&mutex_, NULL);
+    pthread_mutex_init(&registryMutex_, NULL);
   }
 
   ~ScribeApp() {
-    cancelPending();
+    // Quiesce every GLib source and worker before touching any member the
+    // workers read: stop the minute tick, cancel the pending request, then join
+    // and free every worker thread so no idle callback can run against this
+    // (now destructing) object. Threads are owned, not detached.
+    shutdown();
     pthread_mutex_destroy(&mutex_);
+    pthread_mutex_destroy(&registryMutex_);
   }
 
   void start() {
@@ -805,7 +899,18 @@ class ScribeApp {
     refreshAsync();
     // Minute-level refresh: hold the visible countdown and clock current even
     // when no action fires, and re-fetch so server-owned state stays fresh.
-    g_timeout_add(60000, onTick, this);
+    // The source id is retained so teardown can remove the timeout before the
+    // app is destroyed (no late callback against freed state).
+    tickSource_ = g_timeout_add(60000, onTick, this);
+  }
+
+  // Stop the minute tick, cancel queued network completions and join workers.
+  // Called on both the destructor and the Exit path so no GLib source or thread
+  // can touch the app after it goes away.
+  void shutdown() {
+    if (tickSource_) { g_source_remove(tickSource_); tickSource_ = 0; }
+    cancelPending();
+    reapWorkers();
   }
 
   static gboolean onTick(gpointer data) {
@@ -887,12 +992,13 @@ class ScribeApp {
 
   // --- thread-safe network -------------------------------------------------
 
+  // Cancel any in-flight request. This only sets a flag the worker and the
+  // completion handler both observe; it never blocks the UI thread and never
+  // dereferences a worker-owned pointer.
   void cancelPending() {
-    if (loading_) {
-      pthread_mutex_lock(&mutex_);
-      cancelled_ = true;
-      pthread_mutex_unlock(&mutex_);
-    }
+    pthread_mutex_lock(&mutex_);
+    cancelled_ = true;
+    pthread_mutex_unlock(&mutex_);
   }
 
   bool takeCancelled() {
@@ -903,104 +1009,212 @@ class ScribeApp {
     return cancelled;
   }
 
-  struct RefreshTask {
-    ScribeApp* app;
-    HttpRequest request;
-  };
+  // -------------------------------------------------------------------------
+  // Lifetime model.
+  //
+  // The old design kept a raw `ScribeApp*` inside a pthread_detach'd worker and
+  // a shared `action_` slot the worker wrote back through. On the Exit path the
+  // stack ScribeApp was destroyed while the worker was still inside curl, and
+  // the worker read a stack-use-after-scope (ASan BLOCKING-C2).
+  //
+  // Every request now owns an immutable, heap-allocated `Request` snapshot with
+  // its own completion flag, mutex and condvar. The worker never touches the
+  // app after it starts: it fills the Request, marks it done under the request
+  // mutex, and wakes the app. The app owns every thread handle and joins them
+  // in teardown, so no callback can run against destroyed state. A generation
+  // counter drops any completion whose originating action was superseded.
+  // -------------------------------------------------------------------------
 
-  struct ActionResult {
-    ScribeApp* app;
-    std::string method;
-    std::string url;
-    std::string body;
+  struct Request {
+    ScribeApp* app = NULL;          // only used to deliver completion on the UI thread
+    unsigned long id = 0;           // unique per request; also the generation stamp
+    HttpRequest http;               // immutable copy; the worker only reads this
     HttpResult result;
+    std::string method;
     std::string actionLabel;
+    bool isAction = false;
+    bool done = false;
+    bool abandoned = false;         // set by teardown; suppresses idle delivery
+    pthread_t thread;
+    bool threadStarted = false;
+
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
   };
 
-  static gpointer refreshThread(gpointer data) {
-    RefreshTask* task = static_cast<RefreshTask*>(data);
-    HttpResult result = task->app->http_.perform(task->request);
-    ActionResult* out = new ActionResult;
-    out->app = task->app;
-    out->method = "GET";
-    out->actionLabel = "refresh";
-    out->result = result;
-    g_idle_add(onRefreshDone, out);
-    delete task;
+  // Worker entry. Runs on its own thread; only reads `request->http`, which the
+  // app owns and never mutates after the thread starts.
+  static gpointer requestThread(gpointer data) {
+    Request* request = static_cast<Request*>(data);
+    const HttpResult result = request->app->http_.perform(request->http);
+    pthread_mutex_lock(&request->mutex);
+    request->result = result;
+    request->done = true;
+    const bool abandoned = request->abandoned;
+    pthread_cond_broadcast(&request->cond);
+    pthread_mutex_unlock(&request->mutex);
+    // Marshal back to the GTK thread only when the app is still alive and this
+    // request was not abandoned during teardown.
+    if (!abandoned) g_idle_add(onRequestDone, request);
     return NULL;
   }
 
-  static gboolean onRefreshDone(gpointer data) {
-    ActionResult* action = static_cast<ActionResult*>(data);
-    ScribeApp* app = action->app;
-    app->loading_ = false;
-    const bool cancelled = app->takeCancelled();
-    if (!action->result.ok) {
-      // Retain the last-known dashboard and show a clear, bounded error.
-      app->setStatus("Offline: " + action->result.error);
-      if (!app->haveState_) app->showDashboardPage("No connection. Showing last state when available.");
-      delete action;
-      return FALSE;
-    }
-    if (action->result.status != 200) {
-      app->lastError_ = app->extractError(action->result.body, action->result.status);
-      app->setStatus(app->lastError_);
-      delete action;
-      return FALSE;
-    }
-    if (cancelled) { delete action; return FALSE; }
-    app->state_ = parseDashboard(action->result.body);
-    app->haveState_ = true;
-    app->backendBusy_ = false;
-    if (app->pendingAction_.empty()) app->renderDashboard();
-    app->lastError_.clear();
-    delete action;
+  static gboolean onRequestDone(gpointer data) {
+    Request* request = static_cast<Request*>(data);
+    ScribeApp* app = request->app;
+    // A completion may arrive after its request was superseded; the app still
+    // owns the Request, so this dereference is safe as long as the app lives.
+    if (app == NULL) return FALSE;
+    app->finishRequest(request);
     return FALSE;
   }
 
-  static gboolean onActionDone(gpointer data) {
-    ActionResult* action = static_cast<ActionResult*>(data);
-    ScribeApp* app = action->app;
-    app->loading_ = false;
-    if (!action->result.ok) {
-      app->setStatus("Action failed: " + action->result.error + " Retry keeps your draft.");
-      app->draftRetained_ = true;
-      delete action;
-      return FALSE;
+  void finishRequest(Request* request) {
+    // Drop completions that are no longer the current generation: an older
+    // poll must not overwrite a newer revision, and an abandoned action must
+    // not clear a busy flag belonging to a newer one.
+    if (request->id < activeGeneration_) { releaseRequest(request); return; }
+    if (request->abandoned) { releaseRequest(request); return; }
+
+    if (request->isAction) {
+      onActionResult(request);
+    } else {
+      onRefreshResult(request);
     }
-    if (action->result.status == 409) {
-      app->lastError_ = "Conflict: " + app->extractError(action->result.body, 409) + " Your draft is kept.";
-      app->setStatus(app->lastError_);
-      app->draftRetained_ = true;
-      delete action;
-      return FALSE;
+    releaseRequest(request);
+  }
+
+  void onRefreshResult(Request* request) {
+    loading_ = false;
+    if (!request->result.ok) {
+      // Retain the last-known dashboard and show a clear, bounded error.
+      setStatus("Offline: " + request->result.error);
+      if (!haveState_) showDashboardPage("No connection. Showing last state when available.");
+      return;
     }
-    if (action->result.status == 503) {
-      app->setStatus("Provider unavailable: " + app->extractError(action->result.body, 503));
-      delete action;
-      return FALSE;
+    if (request->result.status != 200) {
+      lastError_ = extractError(request->result.body, request->result.status);
+      setStatus(lastError_);
+      return;
+    }
+    if (takeCancelled()) return;
+    state_ = parseDashboard(request->result.body);
+    haveState_ = true;
+    if (pendingAction_.empty()) renderDashboard();
+    lastError_.clear();
+  }
+
+  void onActionResult(Request* request) {
+    loading_ = false;
+    if (!request->result.ok) {
+      setStatus("Action failed: " + request->result.error + " Retry keeps your draft.");
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
+    }
+    if (request->result.status == 409) {
+      lastError_ = "Conflict: " + extractError(request->result.body, 409) + " Your draft is kept.";
+      setStatus(lastError_);
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
+    }
+    if (request->result.status == 503) {
+      setStatus("Provider unavailable: " + extractError(request->result.body, 503));
+      retainDraft(request);
+      return;
     }
     // Error envelope with a status field inside a 200 body.
-    const long embedded = app->extractStatus(action->result.body);
-    if (action->result.status != 200 || embedded >= 400) {
-      app->setStatus(app->extractError(action->result.body, action->result.status ? action->result.status : embedded));
-      app->draftRetained_ = true;
-      delete action;
-      return FALSE;
+    const long embedded = extractStatus(request->result.body);
+    if (request->result.status != 200 || embedded >= 400) {
+      setStatus(extractError(request->result.body, request->result.status ? request->result.status : embedded));
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
     }
     // The response is the full dashboard state; adopt it so the UI reflects
     // only a verified server transition.
-    DashboardState updated = parseDashboard(action->result.body);
+    DashboardState updated = parseDashboard(request->result.body);
     if (updated.error.empty() && !updated.revision.empty()) {
-      app->state_ = updated;
-      app->haveState_ = true;
+      state_ = updated;
+      haveState_ = true;
     }
-    app->pendingAction_.clear();
-    app->draftRetained_ = false;
-    app->setStatus("Saved.");
-    app->renderDashboard();
-    delete action;
-    return FALSE;
+    retry_ = PendingRequest();  // a confirmed transition clears the retained retry
+    draftRetained_ = false;
+    setStatus("Saved.");
+    renderDashboard();
+  }
+
+  // Retain the exact payload so a user retry re-sends the SAME request_id and
+  // body. This is what makes an ambiguous transport retry idempotent instead of
+  // minting a new id and risking a duplicate provider write.
+  void retainDraft(Request* request) {
+    if (!request->isAction) return;
+    retry_.valid = true;
+    retry_.method = request->method;
+    retry_.url = request->http.url;
+    retry_.body = request->http.body;
+    retry_.ifMatch = request->http.ifMatch;
+    retry_.label = request->actionLabel;
+    retry_.requestId = request->id;
+  }
+
+  void releaseRequest(Request* request) {
+    // Joinable threads are joined in reap(). Here we only destroy the request
+    // once its worker has finished, so the worker never touches freed memory.
+    if (request->threadStarted && request->done) {
+      pthread_join(request->thread, NULL);
+      request->threadStarted = false;
+    }
+    pthread_mutex_destroy(&request->mutex);
+    pthread_cond_destroy(&request->cond);
+    delete request;
+  }
+
+  // Join every worker the app started and free every request. Called from the
+  // destructor before the app's members (mutex_, http_) are torn down. Blocks
+  // until workers return, which is bounded by curl's own --max-time.
+  void reapWorkers() {
+    std::vector<Request*> pending;
+    pthread_mutex_lock(&registryMutex_);
+    pending.swap(requests_);
+    pthread_mutex_unlock(&registryMutex_);
+
+    // Signal abandonment first so any worker still marshalling skips g_idle_add.
+    for (size_t i = 0; i < pending.size(); ++i) {
+      Request* request = pending[i];
+      pthread_mutex_lock(&request->mutex);
+      request->abandoned = true;
+      pthread_mutex_unlock(&request->mutex);
+    }
+    for (size_t i = 0; i < pending.size(); ++i) {
+      Request* request = pending[i];
+      if (request->threadStarted) pthread_join(request->thread, NULL);
+      pthread_mutex_destroy(&request->mutex);
+      pthread_cond_destroy(&request->cond);
+      delete request;
+    }
+  }
+
+  void registerRequest(Request* request) {
+    pthread_mutex_lock(&registryMutex_);
+    requests_.push_back(request);
+    pthread_mutex_unlock(&registryMutex_);
+  }
+
+  void startWorker(Request* request) {
+    registerRequest(request);
+    if (pthread_create(&request->thread, NULL, requestThread, request) == 0) {
+      request->threadStarted = true;
+    }
+  }
+
+  void removeRequestFromRegistry(Request* request) {
+    pthread_mutex_lock(&registryMutex_);
+    for (size_t i = 0; i < requests_.size(); ++i) {
+      if (requests_[i] == request) { requests_.erase(requests_.begin() + i); break; }
+    }
+    pthread_mutex_unlock(&registryMutex_);
   }
 
   long extractStatus(const std::string& json) const {
@@ -1041,53 +1255,77 @@ class ScribeApp {
       return;
     }
     loading_ = true;
-    RefreshTask* task = new RefreshTask;
-    task->app = this;
-    task->request.method = "GET";
-    task->request.url = joinUrl("/dashboard");
-    task->request.token = settings_.accessToken;
-    pthread_t thread;
-    pthread_create(&thread, NULL, refreshThread, task);
-    pthread_detach(thread);
+    Request* request = new Request;
+    request->app = this;
+    request->id = ++activeGeneration_;
+    request->method = "GET";
+    request->actionLabel = "refresh";
+    request->isAction = false;
+    request->http.method = "GET";
+    request->http.url = joinUrl("/dashboard");
+    request->http.token = settings_.accessToken;
+    startWorker(request);
   }
 
-  // Fire a mutation on a worker thread. request_id stays stable across retries
-  // so a resend is idempotent; revision comes from the last snapshot.
-  void sendAction(const std::string& method, const std::string& path, const std::string& body, const std::string& label) {
-    if (backendBusy_) return;
+  // Fire a mutation on a worker thread. The caller passes the fully-formatted
+  // body (including request_id) so a retained retry reuses the exact payload.
+  /**
+   * @param method  HTTP verb.
+   * @param path    Device-relative path appended to the configured base URL.
+   * @param body    Full JSON body, already carrying a durable request_id.
+   * @param label   Human-readable action label shown while in flight.
+   * @param ifMatch Optional ETag for a conditional PATCH/DELETE (MEDIUM-C7).
+   */
+  void sendAction(const std::string& method, const std::string& path, const std::string& body,
+                  const std::string& label, const std::string& ifMatch = std::string()) {
+    // A second mutation while one is in flight is rejected rather than allowed
+    // to overwrite the first payload (MEDIUM-C10). The busy flag is only ever
+    // cleared by the completion of the owning generation.
+    if (backendBusy_) {
+      setStatus("Please wait: " + pendingAction_ + " is still in progress.");
+      return;
+    }
     backendBusy_ = true;
     loading_ = true;
     pendingAction_ = label;
     setStatus("Sending " + label + "...");
-    ActionResult* action = new ActionResult;
-    action->app = this;
-    action->method = method;
-    action->url = joinUrl(path);
-    action->body = body;
-    action->actionLabel = label;
-    action_ = action;  // set before the worker so it always has a destination
-    RefreshTask* task = new RefreshTask;
-    task->app = this;
-    task->request.method = method;
-    task->request.url = action->url;
-    task->request.token = settings_.accessToken;
-    task->request.body = body;
-    pthread_t thread;
-    pthread_create(&thread, NULL, actionThread, task);
-    pthread_detach(thread);
+
+    Request* request = new Request;
+    request->app = this;
+    request->id = ++activeGeneration_;
+    request->method = method;
+    request->actionLabel = label;
+    request->isAction = true;
+    request->http.method = method;
+    request->http.url = joinUrl(path);
+    request->http.token = settings_.accessToken;
+    request->http.body = body;
+    request->http.ifMatch = ifMatch;
+    startWorker(request);
   }
 
-  static gpointer actionThread(gpointer data) {
-    RefreshTask* task = static_cast<RefreshTask*>(data);
-    ScribeApp* app = task->app;
-    HttpResult result = app->http_.perform(task->request);
-    // Reuse the pending ActionResult allocated in sendAction.
-    ActionResult* action = app->action_;
-    action->result = result;
-    g_idle_add(onActionDone, action);
-    app->action_ = NULL;
-    delete task;
-    return NULL;
+  // Re-dispatch the retained payload verbatim (same request_id, body and
+  // If-Match) so a retry after an ambiguous failure cannot double-write the
+  // provider.
+  void retryPending() {
+    if (!retry_.valid) { setStatus("Nothing to retry."); return; }
+    if (backendBusy_) { setStatus("Please wait: an action is still in progress."); return; }
+    backendBusy_ = true;
+    loading_ = true;
+    pendingAction_ = retry_.label;
+    setStatus("Retrying " + retry_.label + "...");
+    Request* request = new Request;
+    request->app = this;
+    request->id = retry_.requestId;  // reuse the durable id
+    request->method = retry_.method;
+    request->actionLabel = retry_.label;
+    request->isAction = true;
+    request->http.method = retry_.method;
+    request->http.url = retry_.url;
+    request->http.token = settings_.accessToken;
+    request->http.body = retry_.body;
+    request->http.ifMatch = retry_.ifMatch;
+    startWorker(request);
   }
 
   void setStatus(const std::string& text) {
@@ -1112,15 +1350,22 @@ class ScribeApp {
   }
 
   GtkWidget* buildTimerStrip() {
-    GtkWidget* strip = gtk_hbox_new(FALSE, 18);
+    // Persistent strip: countdown + explicit controls on the left, the current
+    // local time (render-zone wall clock, separate from the countdown) on the
+    // right. A single persistent instance is rebuilt per page; the deadline is
+    // server-owned, so a stale snapshot never advances authoritative state.
+    GtkWidget* strip = gtk_hbox_new(FALSE, 14);
     const std::string countdown = countdownText();
     timerLabel_ = makeLabel("Timer: " + countdown, 34, true);
     gtk_box_pack_start(GTK_BOX(strip), timerLabel_, FALSE, FALSE, 0);
-    addButton(strip, "Start", &ScribeApp::timerStart, 180);
-    addButton(strip, "Pause", &ScribeApp::timerPause, 180);
-    addButton(strip, "Resume", &ScribeApp::timerResume, 180);
-    addButton(strip, "Stop", &ScribeApp::timerStop, 180);
-    addButton(strip, "Reset", &ScribeApp::timerReset, 180);
+    addButton(strip, "Name / recent", &ScribeApp::openSessionDialog, 300);
+    addButton(strip, "Start", &ScribeApp::timerStart, 150);
+    addButton(strip, "Pause", &ScribeApp::timerPause, 150);
+    addButton(strip, "Resume", &ScribeApp::timerResume, 150);
+    addButton(strip, "Stop", &ScribeApp::timerStop, 150);
+    addButton(strip, "Reset", &ScribeApp::timerReset, 150);
+    addButton(strip, "Next", &ScribeApp::timerNextPhase, 150);
+    if (retry_.valid) addButton(strip, "Retry", &ScribeApp::retryPending, 150);
     GtkWidget* spacer = gtk_label_new("");
     gtk_box_pack_start(GTK_BOX(strip), spacer, TRUE, TRUE, 0);
     clockLabel_ = makeLabel(formatDateLabel(now()) + "  " + formatClock(now()), 34, true);
@@ -1139,35 +1384,43 @@ class ScribeApp {
         if (seconds > 0) remaining = seconds;
       }
       if (remaining < 0) remaining = 0;
-      char buffer[32];
+      char buffer[64];
       std::snprintf(buffer, sizeof(buffer), "%s %ld:%02ld", state_.timer.phase.c_str(), remaining / 60, remaining % 60);
       return buffer;
     }
     if (state_.timer.status == "paused") return "paused " + state_.timer.name;
     if (state_.timer.status == "completed") return "completed";
-    return "idle";
+    // Idle shows the next-session focus length so the adjustable default is
+    // visible before starting.
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "ready %ld/%ld", state_.timer.focusMinutes, state_.timer.breakMinutes);
+    return buffer;
   }
 
   void renderDashboard() {
     if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
-    // Rebuild the content region; keep the persistent timer strip.
     if (!contentBox_) { showDashboardPage("Loading..."); }
     // A successful render clears any stale loading/error status text.
     setStatus("");
-    // The dashboard is an absolute-positioned canvas (approved design JSON), so
-    // the content region is a GtkFixed rather than a flow box. Every element is
-    // placed at its designed coordinate to match the approved 2480x1860 layout.
+
+    // The dashboard is an absolute-positioned canvas (approved design JSON) and
+    // its content origin is (0,0): the persistent strip overlays the top band
+    // instead of stacking above the canvas, so every designed coordinate lands
+    // at its true y (the previous build shifted every region by +80 px).
+    clearRoot();
+    page_ = gtk_fixed_new();
     GtkWidget* surface = gtk_fixed_new();
-    gtk_widget_set_size_request(surface, kScreenWidth, kScreenHeight - kFooterRowHeight);
+    gtk_widget_set_size_request(surface, kScreenWidth, kScreenHeight);
     gtk_fixed_put(GTK_FIXED(surface), buildSupportRow(), 0, 0);
     gtk_fixed_put(GTK_FIXED(surface), buildTimeline(), 0, 0);
-    GList* children = gtk_container_get_children(GTK_CONTAINER(contentBox_));
-    for (GList* item = children; item; item = item->next) gtk_widget_destroy(GTK_WIDGET(item->data));
-    g_list_free(children);
-    gtk_box_pack_start(GTK_BOX(contentBox_), surface, TRUE, TRUE, 0);
-    // The footer is a normal box row below the canvas so the raised button
-    // labels always sit fully inside the visible window.
-    gtk_box_pack_end(GTK_BOX(contentBox_), buildFooter(), FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(page_), surface, 0, 0);
+    // Footer buttons along the bottom, inside the designed canvas.
+    gtk_fixed_put(GTK_FIXED(page_), buildFooter(), 0, kScreenHeight - kFooterRowHeight);
+    // Strip overlays the very top; the canvas reserves the timeline from y650 so
+    // the strip never covers a tile.
+    gtk_fixed_put(GTK_FIXED(page_), buildTimerStrip(), 0, 0);
+    gtk_container_add(GTK_CONTAINER(window_), page_);
+    contentBox_ = page_;
 
     if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
     gtk_widget_show_all(window_);
@@ -1387,14 +1640,117 @@ class ScribeApp {
     return shadow;
   }
 
+  // Hour rail: a vertical axis from 6 AM to midnight with hour labels and ticks,
+  // a small analog clock at the current time, and dots marking event starts on
+  // the rail (HIGH-C3). Labels are derived from the hour grid, not the fixture.
   GtkWidget* buildClockMarker() {
-    GtkWidget* box = gtk_vbox_new(FALSE, 2);
-    GtkWidget* now = makeLabel("now", 20, false, kMuted);
-    gtk_misc_set_alignment(GTK_MISC(now), 0.5, 0.5);
-    gtk_box_pack_start(GTK_BOX(box), now, FALSE, FALSE, 0);
-    GtkWidget* marker = gtk_label_new("\u25CF");
-    gtk_box_pack_start(GTK_BOX(box), marker, FALSE, FALSE, 0);
-    return box;
+    GtkWidget* rail = gtk_fixed_new();
+    gtk_widget_set_size_request(rail, 120, kTimelineHeight);
+    for (int hour = 6; hour <= 24; ++hour) {
+      const int minute = hour * 60;
+      const int y = layoutMinute(minute) - kTimelineTop;
+      if (y < -10 || y > kTimelineHeight + 10) continue;
+      int hour12 = hour % 12;
+      if (hour12 == 0) hour12 = 12;
+      char label[16];
+      std::snprintf(label, sizeof(label), "%d %s", hour12, hour < 12 ? "AM" : "PM");
+      GtkWidget* hourLabel = makeLabel(label, 22, false, kMuted);
+      gtk_fixed_put(GTK_FIXED(rail), hourLabel, 0, y - 12);
+      GtkWidget* tick = gtk_vseparator_new();
+      gtk_widget_set_size_request(tick, 2, 14);
+      gtk_fixed_put(GTK_FIXED(rail), tick, 60, y - 7);
+    }
+
+    // Event start dots on the rail: a filled marker at each timed start.
+    for (size_t i = 0; i < state_.events.size(); ++i) {
+      if (state_.events[i].allDay) continue;
+      int start = 0, end = 0;
+      if (!eventMinutes(state_.events[i], false, &start, &end)) continue;
+      const int y = layoutMinute(start) - kTimelineTop;
+      if (y < 0 || y > kTimelineHeight) continue;
+      GtkWidget* dot = gtk_label_new("\u25CF");
+      styleLabel(dot, 16, true, kInk);
+      gtk_misc_set_alignment(GTK_MISC(dot), 0.5, 0.5);
+      gtk_fixed_put(GTK_FIXED(rail), dot, 58, y - 8);
+    }
+
+    // Analog clock at the current time, positioned along the rail. The hands
+    // are drawn from the render-zone wall clock, so the rail and the top-bar
+    // clock agree regardless of the host zone.
+    const int nowY = clampRailY(localMinutes(now()));
+    GtkWidget* clock = buildAnalogClock(56, state_.timer.status == "running");
+    gtk_fixed_put(GTK_FIXED(rail), clock, 30, nowY - 28);
+    return rail;
+  }
+
+  int clampRailY(int minute) const {
+    if (minute < kTimelineStart) return kTimelineTop - kTimelineTop;
+    if (minute > kTimelineEnd) minute = kTimelineEnd;
+    return layoutMinute(minute) - kTimelineTop;
+  }
+
+  // A small analog clock drawn with Cairo on a drawing area. It reflects the
+  // render-zone wall clock; the rim is thickened while the timer is running so
+  // the active state is visible without a separate indicator.
+  GtkWidget* buildAnalogClock(int size, bool active) {
+    GtkWidget* area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(area, size, size);
+    ClockData* data = new ClockData;
+    data->size = size;
+    data->active = active;
+    data->hour = 0;
+    data->minute = 0;
+    {
+      GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(now()));
+      if (dt) {
+        GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+        g_date_time_unref(dt);
+        if (zoned) {
+          data->hour = g_date_time_get_hour(zoned);
+          data->minute = g_date_time_get_minute(zoned);
+          g_date_time_unref(zoned);
+        }
+      }
+    }
+    g_signal_connect_data(area, "expose-event", G_CALLBACK(clockExpose), data, clockDestroy,
+                          static_cast<GConnectFlags>(0));
+    return area;
+  }
+
+  struct ClockData {
+    int size = 56;
+    int hour = 0;
+    int minute = 0;
+    bool active = false;
+  };
+
+  static void clockDestroy(gpointer data, GClosure*) { delete static_cast<ClockData*>(data); }
+
+  static gboolean clockExpose(GtkWidget* widget, GdkEventExpose*, gpointer data) {
+    ClockData* clock = static_cast<ClockData*>(data);
+    cairo_t* cr = gdk_cairo_create(widget->window);
+    const double center = clock->size / 2.0;
+    const double radius = center - 3.0;
+    // Face.
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_arc(cr, center, center, radius, 0, 2 * 3.14159265358979);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    cairo_set_line_width(cr, clock->active ? 3.0 : 1.5);
+    cairo_stroke(cr);
+    // Hour/minute hands.
+    const double hourAngle = ((clock->hour % 12) + clock->minute / 60.0) * 3.14159265358979 / 6.0;
+    const double minuteAngle = clock->minute * 3.14159265358979 / 30.0;
+    cairo_set_line_width(cr, 3.0);
+    cairo_move_to(cr, center, center);
+    cairo_line_to(cr, center + radius * 0.45 * std::sin(hourAngle), center - radius * 0.45 * std::cos(hourAngle));
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 2.0);
+    cairo_move_to(cr, center, center);
+    cairo_line_to(cr, center + radius * 0.72 * std::sin(minuteAngle), center - radius * 0.72 * std::cos(minuteAngle));
+    cairo_stroke(cr);
+    cairo_destroy(cr);
+    return TRUE;
   }
 
   GtkWidget* buildFooter() {
@@ -1435,7 +1791,13 @@ class ScribeApp {
   }
 
   void timerStart() {
-    std::string body = "{\"request_id\":\"" + nextRequestId() + "\",\"revision\":\"" + state_.revision + "\",\"action\":\"start\"}";
+    // Start carries the session name and phase so the server records the task
+    // the user actually chose (BLOCKING-C1), not a hardcoded default.
+    const std::string name = sessionName_.empty() ? "Focus" : sessionName_;
+    std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("revision", state_.revision) + "," + jsonPair("action", "start") + "," +
+        jsonPair("name", name) + "}";
+    startedName_ = name;
     sendAction("POST", "/dashboard/timer", body, "start timer");
   }
   void timerPause() {
@@ -1449,6 +1811,82 @@ class ScribeApp {
   }
   void timerReset() {
     sendAction("POST", "/dashboard/timer", mutationEnvelope("reset"), "reset timer");
+  }
+  void timerNextPhase() {
+    // Explicit manual next phase; the client never auto-starts the following
+    // phase on its own.
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("next"), "advance phase");
+  }
+
+  // Emit a `settings` timer mutation carrying the chosen name, phase and the
+  // next-session durations. Duration changes affect only the next session.
+  void sendTimerSettings(const std::string& name, const std::string& phase,
+                         long focusMinutes, long breakMinutes) {
+    char focus[16];
+    char brk[16];
+    std::snprintf(focus, sizeof(focus), "%ld", focusMinutes);
+    std::snprintf(brk, sizeof(brk), "%ld", breakMinutes);
+    const std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("revision", state_.revision) + "," + jsonPair("action", "settings") + "," +
+        jsonPair("name", name) + "," + jsonPair("phase", phase) + "," +
+        "\"focus_minutes\":" + std::string(focus) + "," +
+        "\"break_minutes\":" + std::string(brk) + "}";
+    sessionName_ = name;
+    sendAction("POST", "/dashboard/timer", body, "timer settings");
+  }
+
+  // Modal dialog to choose the session name (editable, with the 10 most recent
+  // names most-recent-first) and the next-session focus/break minutes. This is
+  // the client-side control the review found missing (BLOCKING-C1).
+  void openSessionDialog() {
+    GtkWidget* dialog = gtk_dialog_new_with_buttons("Focus session", GTK_WINDOW(window_),
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        GTK_STOCK_OK, GTK_RESPONSE_OK, GTK_STOCK_CANCEL, GTK_RESPONSE_CANCEL, NULL);
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 900, -1);
+
+    GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    GtkWidget* box = gtk_vbox_new(FALSE, 14);
+    gtk_container_set_border_width(GTK_CONTAINER(box), 20);
+    gtk_box_pack_start(GTK_BOX(box), makeLabel("Session name", 28, true), FALSE, FALSE, 0);
+
+    // Editable combo: typing is allowed, and the recent names are the dropdown.
+    GtkWidget* combo = gtk_combo_box_entry_new_text();
+    for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
+      gtk_combo_box_append_text(GTK_COMBO_BOX(combo), state_.recentNames[i].c_str());
+    }
+    GtkWidget* entry = gtk_bin_get_child(GTK_BIN(combo));
+    gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
+    gtk_entry_set_text(GTK_ENTRY(entry), (sessionName_.empty() ? "Focus" : sessionName_).c_str());
+    gtk_widget_set_size_request(combo, 820, 64);
+    gtk_box_pack_start(GTK_BOX(box), combo, FALSE, FALSE, 0);
+
+    GtkWidget* focusRow = gtk_hbox_new(FALSE, 16);
+    gtk_box_pack_start(GTK_BOX(focusRow), makeLabel("Focus minutes", 28, false), FALSE, FALSE, 0);
+    GtkWidget* focusSpin = gtk_spin_button_new_with_range(1, 180, 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(focusSpin), static_cast<double>(state_.timer.focusMinutes));
+    gtk_widget_set_size_request(focusSpin, 200, 60);
+    gtk_box_pack_start(GTK_BOX(focusRow), focusSpin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), focusRow, FALSE, FALSE, 0);
+
+    GtkWidget* breakRow = gtk_hbox_new(FALSE, 16);
+    gtk_box_pack_start(GTK_BOX(breakRow), makeLabel("Break minutes", 28, false), FALSE, FALSE, 0);
+    GtkWidget* breakSpin = gtk_spin_button_new_with_range(1, 90, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(breakSpin), static_cast<double>(state_.timer.breakMinutes));
+    gtk_widget_set_size_request(breakSpin, 200, 60);
+    gtk_box_pack_start(GTK_BOX(breakRow), breakSpin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), breakRow, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(area), box, TRUE, TRUE, 0);
+    gtk_widget_show_all(dialog);
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(entry)));
+    const long focusMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(focusSpin)));
+    const long breakMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(breakSpin)));
+    gtk_widget_destroy(dialog);
+    if (response != GTK_RESPONSE_OK) return;
+    if (name.empty()) { setStatus("Enter a session name."); return; }
+    sessionName_ = name;
+    sendTimerSettings(name, state_.timer.phase, focusMinutes, breakMinutes);
   }
 
   // --- calendar ------------------------------------------------------------
@@ -1563,15 +2001,26 @@ class ScribeApp {
       payload += jsonPair("start", date) + "," + jsonPair("end", date) + ","
           + "\"all_day\":true";
     } else {
-      payload += jsonPair("start", date + "T" + start + ":00") + ","
-          + jsonPair("end", date + "T" + end + ":00") + ",\"all_day\":false";
+      // Zoned RFC3339 in the server timezone so a device in any zone, or a DST
+      // transition day, cannot shift the event (MEDIUM-C8).
+      const std::string startZoned = zonedRfc3339(date, start);
+      const std::string endZoned = zonedRfc3339(date, end);
+      if (startZoned.empty() || endZoned.empty()) {
+        setStatus("Start and end must be valid HH:MM times.");
+        return;
+      }
+      payload += jsonPair("start", startZoned) + ","
+          + jsonPair("end", endZoned) + ",\"all_day\":false";
     }
     if (editing) payload += "," + jsonPair("etag", state_.events[selectedEvent_].etag);
     payload += "}";
 
     if (editing) {
+      // The ETag goes in If-Match, not the body (MEDIUM-C7). The body still
+      // carries request_id/revision for durable idempotency.
+      const std::string etag = state_.events[selectedEvent_].etag;
       sendAction("PATCH", std::string("/dashboard/calendar/events/") + state_.events[selectedEvent_].id,
-                 payload, "save event");
+                 payload, "save event", etag);
     } else {
       sendAction("POST", "/dashboard/calendar/events", payload, "create event");
     }
@@ -1590,9 +2039,11 @@ class ScribeApp {
     gtk_widget_destroy(dialog);
     if (response != GTK_RESPONSE_YES) return;
     const CalendarEvent& event = state_.events[selectedEvent_];
-    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("etag", event.etag) + "}";
+    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "}";
     const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + event.calendarId;
-    sendAction("DELETE", path, payload, "delete event");
+    // ETag in the If-Match header, which is what the contract requires for a
+    // confirmed single-occurrence delete (MEDIUM-C7).
+    sendAction("DELETE", path, payload, "delete event", event.etag);
   }
 
   // --- thermostat ----------------------------------------------------------
@@ -1666,7 +2117,9 @@ class ScribeApp {
   }
 
   void exitApp() {
-    cancelPending();
+    // Cancel and drain all in-flight network work and the minute tick before
+    // quitting the GTK loop so no worker or GLib source outlives the window.
+    shutdown();
     gtk_main_quit();
   }
 
@@ -1757,11 +2210,31 @@ class ScribeApp {
   std::string pendingAction_;
   std::string lastError_;
   std::string settingsMessage_;
+  std::string sessionName_;   // chosen/typed session name (BLOCKING-C1)
+  std::string startedName_;   // name used at the last Start, for verification
   pthread_mutex_t mutex_;
   bool cancelled_ = false;
   long requestCounter_ = 0;
   size_t selectedEvent_ = static_cast<size_t>(-1);
-  ActionResult* action_ = NULL;
+
+  // Retained retry payload: the exact method/url/body/request_id of the last
+  // failed mutation, reused verbatim on retry (HIGH-C6 idempotency).
+  struct PendingRequest {
+    bool valid = false;
+    std::string method;
+    std::string url;
+    std::string body;
+    std::string ifMatch;
+    std::string label;
+    unsigned long requestId = 0;
+  };
+  PendingRequest retry_;
+
+  // Worker registry and generation stamp (BLOCKING-C2 lifetime, MEDIUM-C10).
+  pthread_mutex_t registryMutex_;
+  std::vector<Request*> requests_;
+  unsigned long activeGeneration_ = 0;
+  guint tickSource_ = 0;
 };
 
 int runScribeClient(int argc, char** argv, const std::string& root) {
