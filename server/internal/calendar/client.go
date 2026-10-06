@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -112,6 +113,11 @@ func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
 
 // ReadCalendarTag returns the discovery marker embedded in a calendar's
 // description, or "" when this calendar was not created by us.
+//
+// It requires the exact marker line our provisioning writes. A bare substring
+// match would let an unrelated writable calendar whose description merely
+// mentions the marker string be adopted, so only a line containing the full
+// focusLogMarkerLine counts.
 func (c *Client) ReadCalendarTag(ctx context.Context, calendarID string) (string, error) {
 	b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList/"+url.PathEscape(calendarID), nil, "", nil)
 	if err != nil {
@@ -123,8 +129,10 @@ func (c *Client) ReadCalendarTag(ctx context.Context, calendarID string) (string
 	if err := json.Unmarshal(b, &e); err != nil {
 		return "", fmt.Errorf("calendar tag: %w", err)
 	}
-	if strings.Contains(e.Description, focusLogDiscoveryKey) {
-		return focusLogDiscoveryKey, nil
+	for _, line := range strings.Split(e.Description, "\n") {
+		if strings.TrimSpace(line) == focusLogMarkerLine {
+			return focusLogDiscoveryKey, nil
+		}
 	}
 	return "", nil
 }
@@ -231,8 +239,7 @@ func (c *Client) ListCalendars(ctx context.Context) ([]Calendar, error) {
 
 // AccessRoleOf returns the caller's role on one calendar, or ErrNotFound.
 func (c *Client) AccessRoleOf(ctx context.Context, calendarID string) (AccessRole, error) {
-	q := url.Values{}
-	b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList/"+url.PathEscape(calendarID), q, "", nil)
+	b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList/"+url.PathEscape(calendarID), nil, "", nil)
 	if err != nil {
 		return "", err
 	}
@@ -241,6 +248,51 @@ func (c *Client) AccessRoleOf(ctx context.Context, calendarID string) (AccessRol
 		return "", fmt.Errorf("calendar role: %w", err)
 	}
 	return AccessRole(e.AccessRole), nil
+}
+
+// AccountIdentity returns the authenticated account's identity as Google
+// reports it on the PRIMARY calendar of the token's user, using only the
+// calendars.calendarlist.readonly scope this client already requires.
+//
+// The identity seam is the calendarList entry whose read-only `primary` flag is
+// true: its `id` is the account's primary calendar identifier, which Google
+// sets to the account's own email address. This is authoritative for the
+// authenticated user rather than the request-time "primary" keyword alias,
+// which is not an identity.
+//
+// It fails closed:
+//   - a calendarList read error is returned (no fallback identity);
+//   - no entry is flagged primary -> error;
+//   - more than one entry is flagged primary -> error (ambiguous).
+//
+// The returned id is trimmed and must be non-empty.
+func (c *Client) AccountIdentity(ctx context.Context) (string, error) {
+	b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList", url.Values{"maxResults": {"250"}}, "", nil)
+	if err != nil {
+		return "", err
+	}
+	var r wireCalendarList
+	if err := json.Unmarshal(b, &r); err != nil {
+		return "", fmt.Errorf("account identity: %w", err)
+	}
+	var found []string
+	for _, e := range r.Items {
+		if e.Deleted || !e.Primary {
+			continue
+		}
+		id := strings.TrimSpace(e.ID)
+		if id != "" {
+			found = append(found, id)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", errors.New("account identity: no primary calendar in calendar list")
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("account identity: %d primary calendars, expected exactly one", len(found))
+	}
 }
 
 // ListOptions bounds an agenda query.

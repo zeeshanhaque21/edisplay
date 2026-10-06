@@ -15,9 +15,17 @@ import (
 // FocusLogName is the summary of the dedicated Focus Log calendar.
 const FocusLogName = "Focus Log"
 
-// focusLogDiscoveryKey tags the calendar we created so re-provisioning finds it
-// instead of creating a second one.
+// focusLogDiscoveryKey is the stable tag id for the Focus Log calendar. It is
+// embedded in the calendar description as focusLogMarkerLine so discovery can
+// find the calendar we created instead of creating a second one.
 const focusLogDiscoveryKey = "edisplayFocusLog"
+
+// focusLogMarkerLine is the exact marker the provisioning path writes into the
+// Focus Log calendar description. Discovery requires the EXACT line so an
+// unrelated writable calendar cannot be adopted merely because its description
+// happens to contain the marker substring. The stable value is also the tag id
+// so callers can match a returned tag without re-parsing.
+const focusLogMarkerLine = "Marker: " + focusLogDiscoveryKey
 
 // googleIDRe is Google's caller-supplied event ID alphabet: lowercase
 // base32hex characters (a-v) and digits 0-9. Length 5-1024 is enforced
@@ -121,7 +129,7 @@ func (f *FocusLog) Ensure(ctx context.Context) (string, error) {
 func (f *FocusLog) CreateCalendar(ctx context.Context) (string, error) {
 	body := map[string]any{
 		"summary":     FocusLogName,
-		"description": "Private focus-session log written by edisplay. Marker: " + focusLogDiscoveryKey,
+		"description": "Private focus-session log written by edisplay. " + focusLogMarkerLine,
 		"timeZone":    "America/Los_Angeles",
 	}
 	b, _, err := f.c.do(ctx, "POST", "/calendars", nil, "", body)

@@ -8,13 +8,17 @@
 //   - It never reads or copies the Mac's existing Google token store.
 //   - It requests only Calendar-scoped permissions.
 //   - It verifies the resulting account and granted scopes before writing a
-//     token file, so a mis-scoped token fails loudly at provisioning time.
+//     token file, so a mis-scoped or wrong-account token fails loudly at
+//     provisioning time.
 //
 // The operator supplies a client credentials JSON (the "installed" or "web"
 // form from the Google Cloud console) and an output path. The token file it
 // writes is what the server's runtime token source loads.
 //
-// This command performs no network mutation beyond the token exchange.
+// This command performs no network I/O beyond the OAuth token endpoint and the
+// Calendar API the token it just obtained is authorized for. The Google OAuth
+// endpoint is defined locally to avoid the heavy golang.org/x/oauth2/google
+// package and its cloud metadata dependency.
 package main
 
 import (
@@ -33,10 +37,13 @@ import (
 	"time"
 
 	"golang.org/x/oauth2"
+
+	"edisplay/internal/calendar"
 )
 
-// googleEndpoint is defined locally to avoid the heavy golang.org/x/oauth2/google
-// package and its cloud metadata dependency.
+// googleEndpoint is the Google OAuth2 authorization and token endpoint. It is
+// defined locally to avoid the heavy golang.org/x/oauth2/google package and its
+// cloud metadata dependency.
 var googleEndpoint = oauth2.Endpoint{
 	AuthURL:   "https://accounts.google.com/o/oauth2/v2/auth",
 	TokenURL:  "https://oauth2.googleapis.com/token",
@@ -46,15 +53,18 @@ var googleEndpoint = oauth2.Endpoint{
 // requiredScopes is the minimum scope set for the approved calendar features:
 // manage events on owned calendars, read the calendar list and its roles, and
 // create/use the app's own Focus Log calendar.
+//
+// These are the ONLY scopes the helper ever requests. Account verification uses
+// the calendarList primary entry (see calendar.Client.AccountIdentity) rather
+// than an identity/userinfo endpoint, so no identity/email/openid scope is
+// needed or added.
 var requiredScopes = []string{
 	"https://www.googleapis.com/auth/calendar.events.owned",
 	"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 	"https://www.googleapis.com/auth/calendar.app.created",
 }
 
-// expectedAccount is the account the credential must resolve to. An empty value
-// skips the account check (for non-production testing), but production passes
-// the real address and fails closed on any mismatch.
+// tokenFile is the credential the helper persists for the server runtime.
 type tokenFile struct {
 	AccessToken  string    `json:"access_token"`
 	TokenType    string    `json:"token_type,omitempty"`
@@ -64,26 +74,101 @@ type tokenFile struct {
 	Account      string    `json:"account"`
 }
 
+// verifySeam is the injectable boundary the helper's verification logic runs
+// through. Tests supply a fake so the complete flow - consent code exchange,
+// granted-scope verification, account identity, credential write - can be
+// exercised end to end without any real consent, token, or network call.
+type verifySeam interface {
+	// Exchange turns an authorization code into a token.
+	Exchange(ctx context.Context, code string) (*oauth2.Token, error)
+	// Identity returns the authenticated account identity for tok, using only
+	// the Calendar-authorized seam.
+	Identity(ctx context.Context, tok *oauth2.Token) (string, error)
+}
+
+// prodSeam is the real seam: the OAuth config's Exchange plus a Calendar client
+// built from the exchanged token.
+type prodSeam struct{ cfg *oauth2.Config }
+
+func (p prodSeam) Exchange(ctx context.Context, code string) (*oauth2.Token, error) {
+	return p.cfg.Exchange(ctx, code)
+}
+
+func (p prodSeam) Identity(ctx context.Context, tok *oauth2.Token) (string, error) {
+	c, err := calendar.New(p.cfg.Client(ctx, tok))
+	if err != nil {
+		return "", err
+	}
+	return c.AccountIdentity(ctx)
+}
+
 func main() {
-	if err := run(); err != nil {
+	if err := run(os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "calendar-auth:", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+// provision performs the post-consent half of the flow: it exchanges the code,
+// verifies the granted scopes fail-closed, verifies the account identity via the
+// Calendar seam, and returns the verified credential. It is separated from
+// consent and persistence so a fake seam can drive the whole
+// verification-and-write path in tests.
+func provision(ctx context.Context, seam verifySeam, code, expectedAccount string) (tokenFile, error) {
+	var tf tokenFile
+	tok, err := seam.Exchange(ctx, code)
+	if err != nil {
+		return tf, fmt.Errorf("token exchange: %w", err)
+	}
+	if tok.RefreshToken == "" {
+		return tf, errors.New("no refresh token returned; revoke the app's access and retry with prompt=consent")
+	}
+
+	// M2: granted scopes must be present in the token response. We never infer
+	// granted scopes from what we requested, so a token that omits its scope
+	// string fails closed rather than being treated as fully verified.
+	granted, err := splitScopes(tok)
+	if err != nil {
+		return tf, err
+	}
+	if err := verifyScopes(granted); err != nil {
+		return tf, err
+	}
+
+	// M1: account identity comes from the Calendar-authorized seam, not from an
+	// identity endpoint the Calendar-only scopes cannot call.
+	identity, err := seam.Identity(ctx, tok)
+	if err != nil {
+		return tf, fmt.Errorf("verify account: %w", err)
+	}
+	if expectedAccount != "" && !strings.EqualFold(identity, expectedAccount) {
+		return tf, fmt.Errorf("token belongs to %s, expected %s", identity, expectedAccount)
+	}
+
+	tf = tokenFile{
+		AccessToken:  tok.AccessToken,
+		TokenType:    tok.TokenType,
+		RefreshToken: tok.RefreshToken,
+		Expiry:       tok.Expiry,
+		Scopes:       granted,
+		Account:      identity,
+	}
+	return tf, nil
+}
+
+func run(out io.Writer) error {
 	credsPath := flag.String("credentials", "", "path to the Google OAuth client credentials JSON (installed or web)")
-	outPath := flag.String("out", "", "path to write the token file (created 0600)")
+	fileOut := flag.String("out", "", "path to write the token file (created 0600)")
 	port := flag.Int("port", 8790, "local port for the loopback redirect")
 	account := flag.String("account", "", "expected account email; provisioning fails on mismatch")
 	noBrowserHint := flag.Bool("print-url-only", false, "only print the consent URL and exit; do not listen for the callback")
 	flag.Parse()
 
-	if *credsPath == "" || *outPath == "" {
+	if *credsPath == "" || *fileOut == "" {
 		return errors.New("-credentials and -out are required")
 	}
-	if _, err := os.Stat(*outPath); err == nil {
-		return fmt.Errorf("refusing to overwrite existing token file %s", *outPath)
+	if _, err := os.Stat(*fileOut); err == nil {
+		return fmt.Errorf("refusing to overwrite existing token file %s", *fileOut)
 	}
 
 	cfg, err := loadConfig(*credsPath, *port)
@@ -93,10 +178,10 @@ func run() error {
 
 	state := randomState()
 	authURL := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.SetAuthURLParam("prompt", "consent"))
-	fmt.Println("Open this URL in a browser signed in as the expected account and approve the Calendar scopes:")
-	fmt.Println()
-	fmt.Println("  " + authURL)
-	fmt.Println()
+	fmt.Fprintln(out, "Open this URL in a browser signed in as the expected account and approve the Calendar scopes:")
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "  "+authURL)
+	fmt.Fprintln(out)
 	if *noBrowserHint {
 		return nil
 	}
@@ -108,40 +193,20 @@ func run() error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	tok, err := cfg.Exchange(ctx, code)
+	tf, err := provision(ctx, prodSeam{cfg: cfg}, code, *account)
 	if err != nil {
-		return fmt.Errorf("token exchange: %w", err)
-	}
-
-	tf := tokenFile{
-		AccessToken:  tok.AccessToken,
-		TokenType:    tok.TokenType,
-		RefreshToken: tok.RefreshToken,
-		Expiry:       tok.Expiry,
-		Scopes:       splitScopes(tok, requiredScopes),
-	}
-	if tf.RefreshToken == "" {
-		return errors.New("no refresh token returned; revoke the app's access and retry with prompt=consent")
-	}
-	if err := verifyScopes(tf.Scopes); err != nil {
 		return err
 	}
 
-	email, err := userEmail(ctx, cfg.Client(ctx, tok))
-	if err != nil {
-		return fmt.Errorf("verify account: %w", err)
-	}
-	tf.Account = email
-	if *account != "" && !strings.EqualFold(email, *account) {
-		return fmt.Errorf("token belongs to %s, expected %s", email, *account)
-	}
-	fmt.Println("Verified account:", email)
-	fmt.Println("Granted scopes:")
+	fmt.Fprintln(out, "Verified account:", tf.Account)
+	fmt.Fprintln(out, "Granted scopes:")
 	for _, s := range tf.Scopes {
-		fmt.Println("  ", s)
+		fmt.Fprintln(out, "  ", s)
 	}
 
-	return writeToken(*outPath, tf)
+	// The credential is written only after every verification above passed, so
+	// no usable token file exists on any failure path.
+	return writeToken(*fileOut, tf)
 }
 
 func loadConfig(path string, port int) (*oauth2.Config, error) {
@@ -238,40 +303,18 @@ func verifyScopes(granted []string) error {
 	return nil
 }
 
-// splitScopes reads the granted scope string from the token and returns it as a
-// slice. Google returns scopes space-separated in the raw token response.
-func splitScopes(tok *oauth2.Token, fallback []string) []string {
-	if s, ok := tok.Extra("scope").(string); ok && s != "" {
-		return strings.Fields(s)
+// splitScopes reads the granted scope string from the token response. Google
+// returns granted scopes space-separated in the raw token response.
+//
+// It never substitutes the requested scopes: an absent or empty scope string
+// means the grant could not be verified and is a hard error, so verifyScopes
+// cannot be satisfied by inference.
+func splitScopes(tok *oauth2.Token) ([]string, error) {
+	raw, ok := tok.Extra("scope").(string)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, errors.New("token response carries no granted scope; cannot verify authorization (refusing to infer from requested scopes)")
 	}
-	return append([]string(nil), fallback...)
-}
-
-// userEmail asks Google which account the token belongs to.
-func userEmail(ctx context.Context, hc *http.Client) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.googleapis.com/oauth2/v3/userinfo", nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := hc.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("userinfo HTTP %d", resp.StatusCode)
-	}
-	var u struct {
-		Email string `json:"email"`
-	}
-	if err := json.Unmarshal(body, &u); err != nil {
-		return "", err
-	}
-	if u.Email == "" {
-		return "", errors.New("userinfo returned no email")
-	}
-	return u.Email, nil
+	return strings.Fields(raw), nil
 }
 
 func writeToken(path string, tf tokenFile) error {

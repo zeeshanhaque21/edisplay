@@ -48,8 +48,9 @@ func TestDeterministicEventIDIsStableAndValid(t *testing.T) {
 func TestFocusLogEnsureFindsExistingTagged(t *testing.T) {
 	f := newFakeGoogle()
 	f.addCalendar("primary", "Primary", "owner", "")
-	// A previously provisioned Focus Log, tagged.
-	f.addCalendar("flog-123", FocusLogName, "owner", "marker: "+focusLogDiscoveryKey)
+	// A previously provisioned Focus Log, tagged with the exact marker line
+	// that CreateCalendar writes.
+	f.addCalendar("flog-123", FocusLogName, "owner", "Private focus-session log written by edisplay. "+focusLogMarkerLine)
 	c := newTestClient(t, f)
 	fl := NewFocusLog(c)
 	id, err := fl.Ensure(context.Background())
@@ -91,6 +92,28 @@ func TestFocusLogEnsureCreatesWhenMissing(t *testing.T) {
 	}
 	if f.count("POST", "/calendars") != 1 {
 		t.Fatalf("restart created a duplicate: %d creates", f.count("POST", "/calendars"))
+	}
+}
+
+// TestFocusLogEnsureNeverAdoptsSubstringMarker proves discovery does not adopt an
+// unrelated writable calendar whose description merely contains the marker
+// substring. Only the exact marker line our provisioning writes counts.
+func TestFocusLogEnsureNeverAdoptsSubstringMarker(t *testing.T) {
+	f := newFakeGoogle()
+	f.addCalendar("primary", "Primary", "owner", "")
+	// Writable, but its description mentions the marker without the exact line.
+	f.addCalendar("impostor", "Notes", "owner", "see edisplayFocusLog notes elsewhere")
+	c := newTestClient(t, f)
+	fl := NewFocusLog(c)
+	id, err := fl.Ensure(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id == "impostor" {
+		t.Fatal("adopted a calendar by marker substring instead of the exact line")
+	}
+	if f.count("POST", "/calendars") != 1 {
+		t.Fatalf("should have created its own calendar, got %d creates", f.count("POST", "/calendars"))
 	}
 }
 
@@ -173,7 +196,7 @@ func TestFocusLogUpsertRejectsNonFocusCollision(t *testing.T) {
 	f.addCalendar("primary", "Primary", "owner", "")
 	// Seed the focus calendar directly with an id that collides with our derived
 	// id but has no correlation metadata.
-	f.addCalendar("cal-focus-1", FocusLogName, "owner", "marker: "+focusLogDiscoveryKey)
+	f.addCalendar("cal-focus-1", FocusLogName, "owner", "Private focus-session log written by edisplay. "+focusLogMarkerLine)
 	iv := fixedInterval("3f2504e0-4f89-11d3-9a0c-0305e82c3301")
 	id, _ := DeterministicEventID(iv.SegmentID)
 	f.events["cal-focus-1"][id] = &wireEvent{ID: id, Summary: "someone else's event", Status: "confirmed"}
@@ -191,7 +214,7 @@ func TestFocusLogUpsertRejectsNonFocusCollision(t *testing.T) {
 func TestFocusLogUpsertRetriesAfterOutage(t *testing.T) {
 	f := newFakeGoogle()
 	f.addCalendar("primary", "Primary", "owner", "")
-	f.addCalendar("cal-focus-1", FocusLogName, "owner", "marker: "+focusLogDiscoveryKey)
+	f.addCalendar("cal-focus-1", FocusLogName, "owner", "Private focus-session log written by edisplay. "+focusLogMarkerLine)
 	c := newTestClient(t, f)
 	fl := NewFocusLog(c)
 	if _, err := fl.Ensure(context.Background()); err != nil {
@@ -224,7 +247,7 @@ func TestFocusLogUpsertRetriesAfterOutage(t *testing.T) {
 func TestFocusLogConcurrentUpsertsOneEvent(t *testing.T) {
 	f := newFakeGoogle()
 	f.addCalendar("primary", "Primary", "owner", "")
-	f.addCalendar("cal-focus-1", FocusLogName, "owner", "marker: "+focusLogDiscoveryKey)
+	f.addCalendar("cal-focus-1", FocusLogName, "owner", "Private focus-session log written by edisplay. "+focusLogMarkerLine)
 	c := newTestClient(t, f)
 	fl := NewFocusLog(c)
 	if _, err := fl.Ensure(context.Background()); err != nil {

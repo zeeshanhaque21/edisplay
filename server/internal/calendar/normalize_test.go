@@ -53,6 +53,45 @@ func TestNormalizeAllDaySingleDayGetsExclusiveEnd(t *testing.T) {
 	}
 }
 
+func TestNormalizeAllDayRejectsZeroLength(t *testing.T) {
+	// A zero-length all-day range is a caller/source error, not a one-day event.
+	e := Event{ID: "x", AllDay: true, Start: "2026-10-06", End: "2026-10-06"}
+	if _, err := Normalize(e, laLoc); err == nil {
+		t.Fatal("expected rejection of zero-length all-day range (end == start)")
+	}
+}
+
+func TestNormalizeAllDayRejectsInverted(t *testing.T) {
+	e := Event{ID: "x", AllDay: true, Start: "2026-10-07", End: "2026-10-06"}
+	if _, err := Normalize(e, laLoc); err == nil {
+		t.Fatal("expected rejection of inverted all-day range (end before start)")
+	}
+}
+
+func TestNormalizeAllDayRejectsMalformedBounds(t *testing.T) {
+	cases := []Event{
+		{ID: "badstart", AllDay: true, Start: "2026-13-01", End: "2026-13-02"},
+		{ID: "badend", AllDay: true, Start: "2026-10-06", End: "2026-10-99"},
+	}
+	for _, e := range cases {
+		if _, err := Normalize(e, laLoc); err == nil {
+			t.Fatalf("expected rejection of malformed all-day bounds: %+v", e)
+		}
+	}
+}
+
+func TestNormalizeAllDayExclusiveEndUnchanged(t *testing.T) {
+	// A caller-supplied, already-correct exclusive end must not be shifted.
+	e := Event{ID: "x", AllDay: true, Start: "2026-10-06", End: "2026-10-08"}
+	got, err := Normalize(e, laLoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.End != "2026-10-08" {
+		t.Fatalf("exclusive end was changed: %+v", got)
+	}
+}
+
 func TestNormalizeTimedConvertsToDisplayZone(t *testing.T) {
 	// 09:00 America/Los_Angeles in October is PDT (UTC-7) -> 16:00Z.
 	e := Event{ID: "x", Start: "2026-10-06T16:00:00Z", End: "2026-10-06T17:00:00Z"}

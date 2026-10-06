@@ -407,3 +407,65 @@ func TestClimateStateReadsFreshNotCached(t *testing.T) {
 	}
 	_ = cl
 }
+
+// TestClimateRejectsUnknownBoundsFailClosed proves a live entity that reports no
+// usable temperature limits (min and max both 0, as HA does when it cannot
+// supply them) is refused rather than sent an unvalidatable setpoint.
+func TestClimateRejectsUnknownBoundsFailClosed(t *testing.T) {
+	st := ClimateState{
+		EntityID: "climate.thermostat", Mode: "cool", MinTemp: 0, MaxTemp: 0, Step: 1,
+		Features: FeatureTargetTemperature, Modes: []string{"cool", "heat", "heat_cool", "off"},
+	}
+	if st.BoundsKnown() {
+		t.Fatal("0/0 limits must be reported as unknown")
+	}
+	if err := checkBounds(st, "temperature", 68); err == nil {
+		t.Fatal("expected fail-closed rejection when limits are unknown")
+	}
+	// A well-formed payload must also be refused, not just an extreme one.
+	if _, err := validateTarget(st, ClimateTarget{Mode: ModeCool, Target: f64(68)}); err == nil {
+		t.Fatal("expected validateTarget to fail closed with unknown bounds")
+	}
+}
+
+// TestClimateRejectsInvertedLimits proves a nonsensical min>max is refused.
+func TestClimateRejectsInvertedLimits(t *testing.T) {
+	st := ClimateState{
+		EntityID: "climate.thermostat", Mode: "cool", MinTemp: 90, MaxTemp: 50, Step: 1,
+		Features: FeatureTargetTemperature, Modes: []string{"cool", "heat", "heat_cool", "off"},
+	}
+	if err := checkBounds(st, "temperature", 68); err == nil {
+		t.Fatal("expected rejection of inverted limits")
+	}
+}
+
+// TestClimateMissingStepStillValidatesBounds proves that an absent step does not
+// disable bounds validation, and does not by itself make a valid setpoint fail.
+func TestClimateMissingStepStillValidatesBounds(t *testing.T) {
+	st := ClimateState{
+		EntityID: "climate.thermostat", Mode: "cool", MinTemp: 50, MaxTemp: 90, Step: 0,
+		Features: FeatureTargetTemperature, Modes: []string{"cool", "heat", "heat_cool", "off"},
+	}
+	if err := checkBounds(st, "temperature", 68); err != nil {
+		t.Fatalf("valid setpoint with no step should pass: %v", err)
+	}
+	if err := checkBounds(st, "temperature", 40); err == nil {
+		t.Fatal("out-of-bounds setpoint must still fail when step is absent")
+	}
+}
+
+// TestClimateParseMissingLimitsIsUnknown proves parsing an entity that omits
+// min/max/step yields unknown bounds so validation fails closed.
+func TestClimateParseMissingLimitsIsUnknown(t *testing.T) {
+	body := []byte(`{"entity_id":"climate.thermostat","state":"cool","attributes":{"hvac_modes":["cool","heat","heat_cool","off"],"supported_features":1}}`)
+	st, err := parseClimate("climate.thermostat", body, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.BoundsKnown() {
+		t.Fatalf("omitted limits must be unknown, got min=%v max=%v", st.MinTemp, st.MaxTemp)
+	}
+	if err := checkBounds(st, "temperature", 68); err == nil {
+		t.Fatal("expected fail-closed rejection after parsing missing limits")
+	}
+}

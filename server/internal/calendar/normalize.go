@@ -37,16 +37,26 @@ func Normalize(e Event, loc *time.Location) (Event, error) {
 		loc = time.UTC
 	}
 	if e.AllDay {
-		if _, err := time.ParseInLocation("2006-01-02", e.Start, loc); err != nil {
+		st, err := time.ParseInLocation("2006-01-02", e.Start, loc)
+		if err != nil {
 			return Event{}, fmt.Errorf("all-day event %s: bad start date %q: %w", e.ID, e.Start, err)
 		}
 		if e.End == "" {
 			// Google always sends an exclusive end for all-day events; if it is
 			// absent, treat the day as a single day so it still renders.
-			st, _ := time.ParseInLocation("2006-01-02", e.Start, loc)
 			e.End = st.AddDate(0, 0, 1).Format("2006-01-02")
-		} else if _, err := time.ParseInLocation("2006-01-02", e.End, loc); err != nil {
+			return e, nil
+		}
+		en, err := time.ParseInLocation("2006-01-02", e.End, loc)
+		if err != nil {
 			return Event{}, fmt.Errorf("all-day event %s: bad end date %q: %w", e.ID, e.End, err)
+		}
+		// The end is an exclusive contract boundary, not an inclusive one. We
+		// do not silently add a day: a zero-length or inverted all-day range is
+		// a caller/source error and must fail before any HTTP write, so a
+		// malformed range can never be persisted as if it were valid.
+		if !en.After(st) {
+			return Event{}, fmt.Errorf("all-day event %s: end %q must be after start %q", e.ID, e.End, e.Start)
 		}
 		return e, nil
 	}

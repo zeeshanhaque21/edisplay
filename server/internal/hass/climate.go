@@ -67,6 +67,12 @@ type ClimateState struct {
 // Supports reports whether the entity advertises the feature.
 func (s ClimateState) Supports(f ClimateFeatures) bool { return s.Features&f != 0 }
 
+// BoundsKnown reports whether the entity reported usable min/max limits. HA
+// reports 0/0 (or omits the attributes) when it cannot supply limits; without
+// real limits a setpoint cannot be validated, so callers must fail closed
+// rather than send an unvalidatable temperature.
+func (s ClimateState) BoundsKnown() bool { return s.MinTemp != 0 || s.MaxTemp != 0 }
+
 // SupportsMode reports whether the entity lists the mode.
 func (s ClimateState) SupportsMode(m string) bool {
 	for _, x := range s.Modes {
@@ -311,15 +317,25 @@ func validateTarget(st ClimateState, req ClimateTarget) (map[string]any, error) 
 // checkBounds validates a setpoint against the entity's reported min/max and
 // step. Bounds and step come from the live entity, never hardcoded, so an
 // entity that reports different limits is honoured.
+//
+// Safety: when the entity reports no usable limits (both min and max are 0, as
+// HA does when it cannot supply them), the value cannot be validated, so this
+// fails closed rather than sending an unvalidatable setpoint. A missing step is
+// not fatal - it only skips the step-multiple check, which is a rounding
+// convenience rather than a safety limit.
 func checkBounds(st ClimateState, field string, v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return fmt.Errorf("climate: %s is not a finite number", field)
 	}
+	if !st.BoundsKnown() {
+		return fmt.Errorf("climate: %s reports no temperature limits (min/max both 0); refusing to send %s %.2f", st.EntityID, field, v)
+	}
 	lo, hi := st.MinTemp, st.MaxTemp
-	if lo != 0 || hi != 0 {
-		if v < lo || v > hi {
-			return fmt.Errorf("climate: %s %.2f outside %.0f..%.0f", field, v, lo, hi)
-		}
+	if lo > hi {
+		return fmt.Errorf("climate: %s reports inverted limits %.0f..%.0f; refusing to send %s %.2f", st.EntityID, lo, hi, field, v)
+	}
+	if v < lo || v > hi {
+		return fmt.Errorf("climate: %s %.2f outside %.0f..%.0f", field, v, lo, hi)
 	}
 	if st.Step > 0 {
 		// Allow a tiny epsilon so a float that is 0.1-stepped does not fail.

@@ -35,6 +35,7 @@ type fakeCalendar struct {
 	summary     string
 	description string
 	accessRole  string
+	primary     bool
 }
 
 func newFakeGoogle() *fakeGoogle {
@@ -83,7 +84,7 @@ func (f *fakeGoogle) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == "GET" && p == "/users/me/calendarList":
 		var items []wireCalendarListEntry
 		for _, c := range f.calendars {
-			items = append(items, wireCalendarListEntry{ID: c.id, Summary: c.summary, AccessRole: c.accessRole})
+			items = append(items, wireCalendarListEntry{ID: c.id, Summary: c.summary, AccessRole: c.accessRole, Primary: c.primary})
 		}
 		json.NewEncoder(w).Encode(wireCalendarList{Items: items})
 	case r.Method == "GET" && strings.HasPrefix(p, "/users/me/calendarList/"):
