@@ -13,14 +13,14 @@ Anything that was worked out and not measured says so.
 
 | Part | Notes |
 |---|---|
-| Wemos D1 mini (v3 style) | Has a Schottky diode and 0.5 A fuse between USB and the `5V` pin, and an ME6211 3.3 V regulator. See the check below if yours is a clone. |
+| Wemos D1 mini (v3 or v4 style) | Has a Schottky diode and 0.5 A fuse between USB and the `5V` pin, and an ME6211 3.3 V regulator. See the check below if yours is a clone. |
 | WeAct Studio 2.9" e-paper, 128x296, SSD1680 | 8-pin 2x4 header. 3.3 V logic. VCC takes 3.3 to 5 V. |
 | LiPo 3.7 V 1100 mAh, 25 x 10 x 42 mm, with protection board | [Amazon B0GR14VMW5](https://www.amazon.com/dp/B0GR14VMW5). The listing says the plug is both "JST 1.25" and "Micro PH2.0". Look at the plug when it arrives. |
 | TP4056 charger module | Any common one. Its own USB port is left unused. Use the IN+ and IN- pads. |
 | Schottky diode, 1N5819 or SS14 | 1 A class. One piece. |
 | Resistor 130 kΩ | For battery sensing. Optional but the firmware expects it. |
 | Resistor 4.7 kΩ, 0402 or 0603 to match the module | Replaces the TP4056's programming resistor. |
-| Push button (optional) | `D1` to `G`. Forgets Wi-Fi when held 3 seconds at power-up. |
+| Two push buttons (optional) | The case has two front buttons for 6 x 6 mm tactile switches. Button A: `D1` to `G`, forgets Wi-Fi when held 3 seconds at power-up. Button B: `D6` to `G`, not used by the firmware yet. |
 | Hookup wire, solder | The case has no room for connectors. See [the case notes](../../case/README.md). |
 
 ## Panel wiring
@@ -45,7 +45,10 @@ Other connections on the Wemos:
 |---|---|---|
 | `D0` | `RST` | Lets the timer wake the chip from deep sleep. On v3 boards this is the solder pad SJ1 on the back, or use a wire. **Without it the device never wakes by itself.** |
 | `A0` | 130 kΩ to the cell's `+` | Battery sensing. |
-| `D1` | button to `G` | Optional forget-Wi-Fi button. |
+| `D1` | front button A to `G` | Optional forget-Wi-Fi button. |
+| `D6` | front button B to `G` | Optional. Not used by the firmware yet. |
+
+The Wemos's own reset switch is pressed through a flex tab in the case wall, so no wiring is needed for it.
 
 `D0`, `D3`, `D4` and `D8` are boot-strapping pins.
 The D1 mini has pull resistors on them and this wiring is the one GxEPD2 documents, so it is expected to boot normally, but that has not been confirmed with a panel attached.

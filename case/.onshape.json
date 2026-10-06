@@ -1,7 +1,8 @@
 {
   "aliases": {
     "ref": "b53794302268d17be79d43e9",
-    "fs": "2885eba3434b2dd5bc2b550f"
+    "fs": "2885eba3434b2dd5bc2b550f",
+    "wemos": "1e8fa8f2c3acf8aa532ce098"
   },
   "features": {
     "edisplayCase": {
@@ -12,10 +13,13 @@
         "clr": "0.3 mm",
         "winMargin": "1.5 mm",
         "showRef": true,
-        "explode": false
+        "explode": false,
+        "rstPlus": true,
+        "rstOut": true,
+        "removeHeader": true
       },
       "name": "edisplayCase",
-      "featureId": "F9EhHQkjw5Szidy_180"
+      "featureId": "FUdNIDWf9kz5UCn_180"
     }
   },
   "did": "ac1dc627de1a42709f4c168a",
