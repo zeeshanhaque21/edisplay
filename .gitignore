@@ -18,3 +18,4 @@ firmware/include/secrets.h
 .vscode/
 firmware/platformio_local*.ini
 server/data-dev/
+case/reference/

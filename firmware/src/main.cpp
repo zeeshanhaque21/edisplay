@@ -409,6 +409,16 @@ static void onPortalStart(WiFiManager*) {
 
 // Connects with saved credentials, or opens the setup portal. Returns true when online.
 static bool connect(Config& cfg, bool forcePortal) {
+#if defined(ESP8266) && defined(SEED_WIFI_SSID)
+  // Development builds only (see platformio_local.ini): save these credentials so a freshly flashed
+  // board joins without the phone portal. Never put them in a build that is published for OTA.
+  if (WiFi.SSID() != SEED_WIFI_SSID) {
+    WiFi.persistent(true);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(SEED_WIFI_SSID, SEED_WIFI_PASS);
+    WiFi.waitForConnectResult(15000);
+  }
+#endif
   // Do not call WiFi.mode()/begin()/disconnect() around WiFiManager: on Arduino-ESP32 3.1+ that
   // panics in startConfigPortal() (tzapu/WiFiManager#1797). WiFiManager sets the mode itself.
   WiFiManager wm;
