@@ -135,3 +135,29 @@ func TestSupervisorTokenAutoConfig(t *testing.T) {
 func TestEmptyFile(t *testing.T) {
 	wantErr(t, "", "at least one screen")
 }
+
+func TestInteractiveDefaultsDisabled(t *testing.T) {
+	c := mustParse(t, minimal)
+	if c.Interactive.Enabled {
+		t.Fatal("interactive must be disabled by default")
+	}
+	if c.IsInteractiveDevice("scribe") {
+		t.Fatal("no device is interactive while disabled")
+	}
+}
+
+func TestInteractiveValidation(t *testing.T) {
+	base := minimal + "interactive:\n  enabled: true\n  devices: [scribe]\n"
+	if c := mustParse(t, base); !c.IsInteractiveDevice("scribe") || c.IsInteractiveDevice("other") {
+		t.Fatal("allowlist not enforced")
+	}
+	if c := mustParse(t, base+"  calendars: [primary]\n"); !c.CalendarAllowed("primary") || c.CalendarAllowed("hidden") {
+		t.Fatal("calendar allowlist not enforced")
+	}
+	wantErr(t, minimal+"interactive: {enabled: true}\n", "devices is empty")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [Bad_ID]}\n", "valid device id")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [a, a]}\n", "duplicate")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], tracker_prompt_time: \"25:00\"}\n", "HH:MM")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], tracker_check_ins: true}\n", "tracker_prompt_time")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], trackers: [{id: t, initial_days: -1}]}\n", "initial_days")
+}

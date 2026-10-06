@@ -37,23 +37,31 @@ type Server struct {
 	fw   *firmwareStore
 	last *lastStore
 
+	dash         *dashStores
+	prov         *dashProvider
+	timerLimiter *rateLimiter
+
 	now   func() time.Time
 	async func(func()) // runs background work; tests make it synchronous
 }
 
 func New(cfg *config.Config, reg *device.Registry, data render.Data, pub Publisher, log *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		cfg: cfg, reg: reg, data: data, pub: pub, log: log,
 		imgs: newImageStore(64), now: time.Now, async: func(f func()) { go f() },
 		push: newPushStore(filepath.Join(cfg.DataDir, "pushed")),
 		fw:   &firmwareStore{dir: filepath.Join(cfg.DataDir, "firmware")},
 		last: &lastStore{m: map[string]lastFrame{}},
 	}
+	s.timerLimiter = newRateLimiter(60, time.Minute, s.now)
+	s.initDashboard()
+	return s
 }
 
 const (
-	renderTimeout = 8 * time.Second
-	maxBody       = 64 << 10
+	renderTimeout   = 8 * time.Second
+	maxBody         = 64 << 10
+	maxDashboardBody = 32 << 10
 )
 
 func (s *Server) Handler() http.Handler {
@@ -69,6 +77,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/log", s.logs)
 	mux.HandleFunc("GET /images/{device}/{name}", s.image)
 	mux.HandleFunc("GET /firmware/{board}/{file}", s.serveFirmware)
+
+	// Interactive Scribe dashboard (opt-in; device-key + allowlist required).
+	mux.HandleFunc("GET /api/dashboard", s.dashboardState)
+	mux.HandleFunc("POST /api/dashboard/timer", s.timer)
+	mux.HandleFunc("POST /api/dashboard/trackers/check-in", s.trackersCheckIn)
+	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
+	mux.HandleFunc("POST /api/dashboard/calendar/events", s.providerUnavailable("calendar"))
+	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
+	mux.HandleFunc("DELETE /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
+	mux.HandleFunc("POST /api/dashboard/thermostat", s.providerUnavailable("thermostat"))
 
 	// Web UI (static; every call it makes is an authenticated admin call).
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusFound) })
@@ -325,6 +343,16 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"status": 404, "api_key": nil, "friendly_id": nil, "image_url": nil, "filename": nil, "message": err.Error(),
+		})
+		return
+	}
+	// Never hand out a privileged interactive-device key over the public setup
+	// route: such a device must be provisioned deliberately, not auto-joined.
+	if s.cfg.IsInteractiveDevice(d.ID) {
+		s.log.Warn("setup blocked for an interactive-allowlisted device", "device", d.ID)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"status": 403, "api_key": nil, "friendly_id": nil, "image_url": nil, "filename": nil,
+			"message": "this device must be provisioned explicitly",
 		})
 		return
 	}

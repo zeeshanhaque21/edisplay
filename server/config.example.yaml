@@ -25,6 +25,26 @@ homeassistant:
   # token: ${HA_TOKEN}      # long-lived token from an ADMIN user (templates and telemetry need admin)
   publish_telemetry: true   # create sensor.edisplay_<device>_battery / _rssi / _last_seen in HA
 
+# Interactive Scribe dashboard. Opt-in and off by default. When enabled, only
+# allowlisted device ids may call /api/dashboard; the device also needs its own
+# api_key. The public /api/setup route never returns an interactive device key.
+# Tracker check-ins stay disabled until tracker_check_ins is set and the initial
+# counts and prompt time are confirmed by the user.
+# interactive:
+#   enabled: true
+#   devices: [scribe]                 # allowlisted device ids
+#   climate_entity: climate.thermostat
+#   calendars: [primary, layla, akkasuddin]
+#   focus_log_calendar: ""            # dedicated Focus Log calendar id, once provisioned
+#   focus_minutes: 25
+#   break_minutes: 5
+#   tracker_check_ins: false          # leave false until counts/prompt are confirmed
+#   tracker_prompt_time: ""           # local HH:MM; required if tracker_check_ins is true
+#   trackers:
+#     - {id: spaa, name: SPAA}        # initial_days is unset until the user confirms it
+#     - {id: edge, name: Edge}
+#     - {id: lying, name: Lying}
+
 # Panels beyond the built-ins (weact29, og, nook, scribe). levels: 2 or 16. raw: also offer the packed
 # 1-bit frame that the ESP firmware streams straight into the panel.
 # profiles:

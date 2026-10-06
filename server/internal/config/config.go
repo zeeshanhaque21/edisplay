@@ -27,6 +27,65 @@ type HomeAssistant struct {
 	Demo             bool   `yaml:"demo"` // fake data, no Home Assistant needed
 }
 
+// Interactive is the opt-in Scribe dashboard block. Everything is disabled
+// until explicitly configured: no assumed tracker policy, prompt time or
+// initial counts are enabled by default.
+type Interactive struct {
+	// Enabled turns on the /dashboard endpoints for allowlisted devices only.
+	Enabled bool `yaml:"enabled"`
+	// Devices is the allowlist of device IDs permitted to use /dashboard. A
+	// device must both hold a valid key and appear here.
+	Devices []string `yaml:"devices"`
+	// ClimateEntity is the single allowlisted HA climate entity.
+	ClimateEntity string `yaml:"climate_entity"`
+	// Calendars is the allowlist of Google calendar IDs.
+	Calendars []string `yaml:"calendars"`
+	// FocusLogCalendar is the dedicated Focus Log calendar ID, if provisioned.
+	FocusLogCalendar string `yaml:"focus_log_calendar"`
+	// Trackers names the trackers. Check-ins stay disabled until CheckIns is
+	// true and initial counts are confirmed.
+	Trackers []TrackerConf `yaml:"trackers"`
+	// CheckIns explicitly enables tracker answers. false by default.
+	CheckIns bool `yaml:"tracker_check_ins"`
+	// PromptTime is the local evening prompt time. Empty until confirmed.
+	PromptTime string `yaml:"tracker_prompt_time"`
+	// FocusMinutes and BreakMinutes seed the default session durations.
+	FocusMinutes int `yaml:"focus_minutes"`
+	BreakMinutes int `yaml:"break_minutes"`
+}
+
+// TrackerConf names one tracker. InitialDays is nil until the user confirms
+// the starting count, so a counter is never seeded with an assumed value.
+type TrackerConf struct {
+	ID          string `yaml:"id"`
+	Name        string `yaml:"name"`
+	InitialDays *int   `yaml:"initial_days"`
+}
+
+// IsInteractiveDevice reports whether id is allowlisted for interactive calls.
+func (c *Config) IsInteractiveDevice(id string) bool {
+	if !c.Interactive.Enabled {
+		return false
+	}
+	for _, d := range c.Interactive.Devices {
+		if d == id {
+			return true
+		}
+	}
+	return false
+}
+
+// CalendarAllowed reports whether calID is on the interactive calendar list.
+func (c *Config) CalendarAllowed(calID string) bool {
+	for _, id := range c.Interactive.Calendars {
+		if id == calID {
+			return true
+		}
+	}
+	return false
+}
+
+
 type Screen struct {
 	Refresh  int                    `yaml:"refresh"` // overrides the device refresh while this screen is shown
 	Root     render.Node            `yaml:"root"`
@@ -44,6 +103,7 @@ type Config struct {
 	DefaultPlaylist []string                  `yaml:"default_playlist"`
 	DefaultRefresh  int                       `yaml:"default_refresh"`
 	HA              HomeAssistant             `yaml:"homeassistant"`
+	Interactive     Interactive               `yaml:"interactive"`
 	Profiles        map[string]render.Profile `yaml:"profiles"`
 	Devices         []device.Spec             `yaml:"devices"`
 	Screens         map[string]Screen         `yaml:"screens"`
@@ -245,6 +305,55 @@ func (c *Config) validate() error {
 		if d.APIKey != "" && len(d.APIKey) < 8 {
 			return fmt.Errorf("%s: api_key must be at least 8 characters", where)
 		}
+	}
+	return c.validateInteractive()
+}
+
+func (c *Config) validateInteractive() error {
+	in := &c.Interactive
+	if !in.Enabled {
+		return nil
+	}
+	if len(in.Devices) == 0 {
+		return errors.New("interactive.enabled is true but interactive.devices is empty")
+	}
+	seen := map[string]bool{}
+	for i, id := range in.Devices {
+		if !device.ValidID(id) {
+			return fmt.Errorf("interactive.devices[%d]: %q is not a valid device id", i, id)
+		}
+		if seen[id] {
+			return fmt.Errorf("interactive.devices: duplicate id %q", id)
+		}
+		seen[id] = true
+	}
+	if in.FocusMinutes < 0 || in.FocusMinutes > 24*60 {
+		return errors.New("interactive.focus_minutes must be 0..1440")
+	}
+	if in.BreakMinutes < 0 || in.BreakMinutes > 24*60 {
+		return errors.New("interactive.break_minutes must be 0..1440")
+	}
+	if in.PromptTime != "" {
+		// Local wall-clock time only; a timezone is implied by the server config.
+		if _, err := time.Parse("15:04", in.PromptTime); err != nil {
+			return fmt.Errorf("interactive.tracker_prompt_time must be HH:MM: %w", err)
+		}
+	}
+	tseen := map[string]bool{}
+	for i, t := range in.Trackers {
+		if !device.ValidID(t.ID) {
+			return fmt.Errorf("interactive.trackers[%d]: %q is not a valid tracker id", i, t.ID)
+		}
+		if tseen[t.ID] {
+			return fmt.Errorf("interactive.trackers: duplicate id %q", t.ID)
+		}
+		tseen[t.ID] = true
+		if t.InitialDays != nil && *t.InitialDays < 0 {
+			return fmt.Errorf("interactive.trackers[%d]: initial_days must be >= 0", i)
+		}
+	}
+	if in.CheckIns && in.PromptTime == "" {
+		return errors.New("interactive.tracker_check_ins requires tracker_prompt_time")
 	}
 	return nil
 }

@@ -121,13 +121,31 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 	if cfg.HA.PublishTelemetry && !cfg.HA.Demo && cfg.HA.URL != "" {
 		pub = src
 	}
+	srvAPI := api.New(cfg, reg, src, pub, log)
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           api.New(cfg, reg, src, pub, log).Handler(),
+		Handler:           srvAPI.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+	}
+	// Reconcile interactive timers on a slow ticker so a running timer expires
+	// at its deadline independently of any Kindle poll.
+	stopReconcile := make(chan struct{})
+	if cfg.Interactive.Enabled {
+		go func() {
+			t := time.NewTicker(15 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopReconcile:
+					return
+				case <-t.C:
+					srvAPI.ReconcileAll()
+				}
+			}
+		}()
 	}
 	log.Info("listening", "addr", cfg.Listen, "version", version, "screens", len(cfg.Screens), "devices", len(cfg.Devices))
 
@@ -137,9 +155,11 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	select {
 	case err := <-errc:
+		close(stopReconcile)
 		return err
 	case <-stop:
 	}
+	close(stopReconcile)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
