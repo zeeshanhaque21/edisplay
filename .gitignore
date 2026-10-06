@@ -1,0 +1,20 @@
+# local config and secrets
+/config.yaml
+/.env
+server/config.yaml
+server/data/
+data/
+
+# build output
+server/bin/
+firmware/.pio/
+firmware/include/secrets.h
+*.bin
+!firmware/**/*.bin.keep
+
+# editors
+.DS_Store
+.idea/
+.vscode/
+firmware/platformio_local*.ini
+server/data-dev/

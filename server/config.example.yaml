@@ -1,0 +1,103 @@
+# edisplay example configuration.
+# Runs as-is with fake data (demo: true). Copy to config.yaml and edit.
+# Any ${VAR} is replaced from the environment, so secrets stay out of the file.
+
+listen: ":8080"
+
+# The address your devices use to reach this server. Optional: when omitted it is
+# taken from each request's Host header. Must not be localhost or 127.0.0.1.
+# base_url: "http://192.168.1.10:8080"
+
+data_dir: ./data            # generated device keys live here
+timezone: Europe/London     # empty = this machine's zone
+
+# Protects /api/devices/*, /preview and friends. Strongly recommended; send as
+# "Authorization: Bearer <token>". Empty means open to anyone on your network.
+# admin_token: ${EDISPLAY_ADMIN_TOKEN}
+
+auto_register: true         # let new TRMNL-protocol devices call /api/setup and join
+default_profile: og         # profile for auto-registered devices that do not say what they are
+default_refresh: 900        # seconds between wakes (30..86400); this is the battery lever
+
+homeassistant:
+  demo: true                # fake values for any entity. Set false and fill in url/token for real data.
+  # url: http://homeassistant.local:8123
+  # token: ${HA_TOKEN}      # long-lived token from an ADMIN user (templates and telemetry need admin)
+  publish_telemetry: true   # create sensor.edisplay_<device>_battery / _rssi / _last_seen in HA
+
+# Panels beyond the built-ins (weact29, og, nook). levels: 2 or 16. raw: also offer the packed
+# 1-bit frame that the ESP firmware streams straight into the panel.
+# profiles:
+#   waveshare42:
+#     width: 400
+#     height: 300
+#     levels: 2
+#     format: bmp
+#     raw: true
+
+# Devices you want to pin down. Anything not listed can still self-register.
+devices:
+  - id: kitchen
+    mac: "AA:BB:CC:DD:EE:01"
+    profile: weact29
+    refresh: 900
+    playlist: [home, energy]
+  - id: study-nook
+    mac: "AA:BB:CC:DD:EE:02"
+    profile: nook
+    api_key: change-me-please     # you type this and the MAC into the Nook app
+    refresh: 1800
+
+# Layouts are resolution independent: rows and cols split their box by `flex`,
+# text sizes itself to fit. Use `variants` when portrait and landscape need different layouts.
+screens:
+  home:
+    root:
+      type: rows
+      pad: 4
+      gap: 4
+      children:
+        - type: cols
+          flex: 3
+          gap: 8
+          children:
+            - {type: value, label: Living room, entity: sensor.living_room_temperature}
+            - {type: value, label: Power, entity: sensor.house_power, unit: W}
+        - {type: rule, flex: 0.1}
+        - type: cols
+          flex: 1
+          gap: 8
+          children:
+            - {type: bar, label: Battery, entity: sensor.phone_battery}
+            - {type: clock, time: "Mon 15:04", align: right}
+    variants:
+      nook:
+        type: rows
+        pad: 12
+        gap: 12
+        children:
+          - {type: clock, time: "Monday 2 January", flex: 0.6, bold: true}
+          - {type: rule, flex: 0.1}
+          - {type: value, label: Living room, entity: sensor.living_room_temperature, flex: 2}
+          - {type: spark, label: Temperature 24h, entity: sensor.living_room_temperature, flex: 2}
+          - {type: bar, label: Battery, entity: sensor.phone_battery}
+          - type: list
+            flex: 3
+            items:
+              - {label: Power, entity: sensor.house_power, unit: W}
+              - {label: Outside, entity: sensor.outside_temperature}
+              - {label: Humidity, entity: sensor.living_room_humidity}
+
+  energy:
+    refresh: 1800
+    root:
+      type: rows
+      pad: 4
+      gap: 4
+      children:
+        - {type: spark, label: Power 24h, entity: sensor.house_power, unit: W, flex: 3}
+        - type: list
+          flex: 2
+          items:
+            - {label: Now, entity: sensor.house_power, unit: W}
+            - {label: Outside, entity: sensor.outside_temperature}

@@ -1,0 +1,21 @@
+# docker compose up -d
+# Copy server/config.example.yaml to config.yaml, set data_dir: /data, and put secrets in .env.
+services:
+  edisplay:
+    build: ./server
+    image: edisplay:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      HA_TOKEN: ${HA_TOKEN:-}
+      EDISPLAY_ADMIN_TOKEN: ${EDISPLAY_ADMIN_TOKEN:-}
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - edisplay-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  edisplay-data:
