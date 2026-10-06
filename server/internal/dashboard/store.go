@@ -92,7 +92,17 @@ type LedgerEntry struct {
 	FocusedSeconds int        `json:"focused_seconds"`
 	Intervals      []Interval `json:"intervals"`
 	Synced         bool       `json:"synced"`
-	RemoteEventID  string     `json:"remote_event_id,omitempty"`
+	// RemoteEventID is the legacy single remote marker. It is kept for backward
+	// compatibility with states written before per-interval references existed;
+	// new acknowledgements populate RemoteEventIDs and RemoteCalendarID instead.
+	RemoteEventID string `json:"remote_event_id,omitempty"`
+	// RemoteEventIDs are the actual remote event ids of the intervals that were
+	// verified against Google, one per emitted running segment. They are ordered
+	// by the intervals they correspond to, so a reader can match each reference
+	// to its segment rather than seeing a single opaque id.
+	RemoteEventIDs []string `json:"remote_event_ids,omitempty"`
+	// RemoteCalendarID is the calendar those remote events live in.
+	RemoteCalendarID string `json:"remote_calendar_id,omitempty"`
 }
 
 // timerState is the durable timer machine.
@@ -992,6 +1002,60 @@ type OutboxItem struct {
 
 // AckOutbox marks an item synced with its verified remote id and removes it
 // from the pending queue. It must be called only after confirmed remote success.
+// AckOutboxSegments acknowledges an outbox item after EVERY one of its emitted
+// running segments was verified remote, recording the actual per-segment remote
+// event ids and the calendar they live in. It is the truthful replacement for
+// AckOutbox, which stored only the calendar id in a single RemoteEventID field
+// and so misdescribed which remote records the ledger referenced.
+//
+// The item is removed from the outbox and its ledger entry is marked synced with
+// the real references. A nil or empty ids slice is refused: an ack with no
+// verified reference is exactly the dishonest state this method exists to
+// prevent.
+func (s *Store) AckOutboxSegments(id, calendarID string, remoteEventIDs []string) error {
+	if len(remoteEventIDs) == 0 {
+		return fmt.Errorf("%w: ack requires at least one verified remote event id", ErrInvalid)
+	}
+	ids := append([]string(nil), remoteEventIDs...)
+	return s.mutate(func(st *State) error {
+		for i := range st.Outbox {
+			if st.Outbox[i].ID == id {
+				st.Outbox = append(st.Outbox[:i], st.Outbox[i+1:]...)
+				break
+			}
+		}
+		for i := range st.Ledger {
+			if st.Ledger[i].ID == id {
+				st.Ledger[i].Synced = true
+				st.Ledger[i].RemoteEventIDs = ids
+				st.Ledger[i].RemoteCalendarID = calendarID
+				break
+			}
+		}
+		return nil
+	})
+}
+
+// LedgerReference returns the recorded remote reference for one ledger entry:
+// the actual per-segment remote event ids and the calendar they live in. It is
+// read-only and takes the lock only to copy. It is the inspection seam that lets
+// a caller (or test) verify the ledger references the remote records it claims,
+// rather than trusting a single opaque marker.
+func (s *Store) LedgerReference(id string) (calendarID string, remoteEventIDs []string, synced bool, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Ledger {
+		if s.state.Ledger[i].ID == id {
+			e := s.state.Ledger[i]
+			return e.RemoteCalendarID, append([]string(nil), e.RemoteEventIDs...), e.Synced, true
+		}
+	}
+	return "", nil, false, false
+}
+
+// AckOutbox acknowledges an outbox item with a single remote marker. It is kept
+// for compatibility with callers that do not track per-interval ids; new code
+// should prefer AckOutboxSegments so the ledger records truthful references.
 func (s *Store) AckOutbox(id, remoteEventID string) error {
 	return s.mutate(func(st *State) error {
 		for i := range st.Outbox {

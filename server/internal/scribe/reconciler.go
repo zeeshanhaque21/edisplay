@@ -147,7 +147,7 @@ func (r *Reconciler) reconcileDevice(ctx context.Context, calID string, st *dash
 		if item.Attempts >= r.maxFail {
 			continue // back off this item without deleting it
 		}
-		ok, err := r.syncItem(ctx, calID, item)
+		ok, ids, err := r.syncItem(ctx, calID, item)
 		if err != nil {
 			// Record a sanitized failure and leave the item pending for a
 			// later attempt. The message never carries a token or body.
@@ -159,9 +159,10 @@ func (r *Reconciler) reconcileDevice(ctx context.Context, calID string, st *dash
 		if !ok {
 			continue // a partial item must not be acknowledged
 		}
-		// Acknowledge only after every interval was verified remote. Use the
-		// focus calendar id as the remote marker; the ledger keeps the item id.
-		if aerr := st.AckOutbox(item.ID, calID); aerr != nil {
+		// Acknowledge only after every interval was verified remote, recording
+		// the ACTUAL per-segment remote event ids and the calendar they live in
+		// so the ledger reference is truthful rather than a bare calendar id.
+		if aerr := st.AckOutboxSegments(item.ID, calID, ids); aerr != nil {
 			r.log.Warn("focus reconcile: ack", "err", sanitizeErr(aerr))
 			continue
 		}
@@ -171,22 +172,25 @@ func (r *Reconciler) reconcileDevice(ctx context.Context, calID string, st *dash
 }
 
 // syncItem writes one remote record per actual interval of item and reports
-// whether ALL intervals are verified remote. A false result with a nil error
-// means at least one interval was skipped (for example a pause-only item).
-func (r *Reconciler) syncItem(ctx context.Context, calID string, item dashboard.OutboxItem) (bool, error) {
+// whether ALL intervals are verified remote, together with the actual remote
+// event ids that were verified (one per emitted running segment). A false result
+// with a nil error means at least one interval was skipped (for example a
+// pause-only item). Only a true result carries ids to acknowledge.
+func (r *Reconciler) syncItem(ctx context.Context, calID string, item dashboard.OutboxItem) (bool, []string, error) {
 	if len(item.Intervals) == 0 {
 		// A focus session with no running interval has nothing to write; it is
 		// not a sync failure, so do not fail it, but do not acknowledge it
 		// either. Ack only happens once every interval is verified remote.
-		return false, nil
+		return false, nil, nil
 	}
+	ids := make([]string, 0, len(item.Intervals))
 	for _, iv := range item.Intervals {
 		if !iv.End.After(iv.Start) {
 			continue
 		}
 		segmentID := intervalSegmentID(item.ID, iv.Start)
 		cctx, cancel := context.WithTimeout(ctx, r.timeout)
-		_, err := r.focus.Upsert(cctx, calendar.FocusInterval{
+		res, err := r.focus.Upsert(cctx, calendar.FocusInterval{
 			SegmentID:      segmentID,
 			Name:           focusEventName(item.Name),
 			Start:          iv.Start,
@@ -196,10 +200,17 @@ func (r *Reconciler) syncItem(ctx context.Context, calID string, item dashboard.
 		})
 		cancel()
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
+		// Record the ACTUAL remote event id returned by the writer, not the
+		// deterministic segment id, so the ledger reference is truthful.
+		ids = append(ids, res.EventID)
 	}
-	return true, nil
+	if len(ids) == 0 {
+		// Every interval was degenerate; nothing was emitted, so do not ack.
+		return false, nil, nil
+	}
+	return true, ids, nil
 }
 
 // ensure resolves or creates the single owned Focus Log calendar.

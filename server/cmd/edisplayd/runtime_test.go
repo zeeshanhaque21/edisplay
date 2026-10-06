@@ -97,7 +97,7 @@ type fakeEvent struct {
 	Summary     string `json:"summary"`
 	Description string `json:"description"`
 	Start       struct {
-		Date    string `json:"date"`
+		Date     string `json:"date"`
 		DateTime string `json:"dateTime"`
 	} `json:"start"`
 	End struct {

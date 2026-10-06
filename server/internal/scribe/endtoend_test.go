@@ -36,6 +36,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -215,6 +216,22 @@ func (f *fakeGoogle) eventCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.events)
+}
+
+// eventIDs returns the ids of every stored event whose __cal matches calID,
+// sorted, so a test can match the ledger's per-segment references against the
+// records actually emitted to that calendar.
+func (f *fakeGoogle) eventIDs(calID string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []string{}
+	for id, ev := range f.events {
+		if ev["__cal"] == calID {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func writeJSONBody(w http.ResponseWriter, code int, v any) {
@@ -558,4 +575,115 @@ type staticSource struct{ store *dashboard.Store }
 func (s *staticSource) InteractiveDeviceIDs() []string { return []string{"scribe"} }
 func (s *staticSource) DashboardStore(string) (*dashboard.Store, error) {
 	return s.store, nil
+}
+
+// TestAckRecordsTruthfulPerSegmentRemoteIDs is the F4 red reproduction. Before
+// the repair, AckOutbox stored the CALENDAR id in a single RemoteEventID field,
+// so the ledger claimed one remote marker that was neither an event id nor a
+// per-segment reference. This drives a two-segment pause/resume session through
+// the real reconciler into the fake Google, then asserts the ledger references
+// the ACTUAL emitted per-segment event ids, in order, and the real calendar.
+func TestAckRecordsTruthfulPerSegmentRemoteIDs(t *testing.T) {
+	fg := newFakeGoogle()
+	gsrv := httptest.NewServer(fg.handler())
+	defer gsrv.Close()
+	cc := calendarClientFor(t, gsrv.URL)
+
+	clk := &testClock{t: time.Date(2026, 2, 3, 9, 0, 0, 0, time.UTC)}
+	storePath := filepath.Join(t.TempDir(), "scribe.json")
+	store := newStore(t, storePath, clk)
+
+	// Two running intervals around one pause, exactly as the end-to-end sample.
+	if _, err := store.Timer(dashboard.TimerAction{Action: "start", Name: "Deep work", RequestID: "f4-1"}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	clk.t = clk.t.Add(5 * time.Minute)
+	snap := store.Snapshot()
+	if _, err := store.Timer(dashboard.TimerAction{Action: "pause", Revision: snap.Revision}); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	clk.t = clk.t.Add(10 * time.Minute)
+	snap = store.Snapshot()
+	if _, err := store.Timer(dashboard.TimerAction{Action: "resume", Revision: snap.Revision}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	clk.t = clk.t.Add(30 * time.Minute)
+	if err := store.Reconcile(); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	items := store.Outbox()
+	if len(items) != 1 || len(items[0].Intervals) != 2 {
+		t.Fatalf("setup: outbox=%d intervals=%d, want 1/2", len(items), len(items[0].Intervals))
+	}
+	itemID := items[0].ID
+
+	rec, err := NewReconciler(&staticSource{store: store}, calendar.NewFocusLog(cc), ReconcilerOptions{Log: discardLogger()})
+	if err != nil {
+		t.Fatalf("reconciler: %v", err)
+	}
+	if a := rec.RunOnce(context.Background()); a != 1 {
+		t.Fatalf("acked = %d, want 1", a)
+	}
+
+	calID, ids, synced, ok := store.LedgerReference(itemID)
+	if !ok {
+		t.Fatalf("ledger reference for %q missing", itemID)
+	}
+	if !synced {
+		t.Fatalf("ledger entry not marked synced")
+	}
+	if calID == "" {
+		t.Fatalf("ledger reference has no calendar id")
+	}
+	// The references must be the ACTUAL emitted event ids, one per running
+	// segment, not the calendar id and not a single opaque marker.
+	if len(ids) != 2 {
+		t.Fatalf("ledger remote ids = %v, want 2 (one per running segment)", ids)
+	}
+	emitted := fg.eventIDs(calID)
+	if len(emitted) != 2 {
+		t.Fatalf("fake google has %d events in %s, want 2", len(emitted), calID)
+	}
+	got := append([]string(nil), ids...)
+	sort.Strings(got)
+	for i := range got {
+		if got[i] != emitted[i] {
+			t.Fatalf("ledger ids %v do not match emitted %v", got, emitted)
+		}
+	}
+	// The legacy single-marker field must not be repurposed to hold a calendar
+	// id by the new path; the calendar id lives in its own field.
+	if calID == got[0] {
+		t.Fatalf("calendar id %q stored as a remote event id", calID)
+	}
+}
+
+// TestLegacyLedgerReferenceLoads proves a state file written before per-segment
+// references existed still loads and reads back honestly (Synced true, empty
+// per-segment ids), so the schema change is backward compatible.
+func TestLegacyLedgerReferenceLoads(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scribe.json")
+	// A minimal legacy state: one synced ledger entry using the OLD field only.
+	legacy := `{"revision":1,"ledger":[{"id":"legacy-1","name":"Old","start":"2026-01-02T09:00:00Z","end":"2026-01-02T09:25:00Z","focused_seconds":1500,"synced":true,"remote_event_id":"old-remote-id"}]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loc, _ := time.LoadLocation("UTC")
+	s, err := dashboard.Open(dashboard.Options{Path: path, Location: loc, FocusMinutes: 25, BreakMinutes: 5})
+	if err != nil {
+		t.Fatalf("open legacy state: %v", err)
+	}
+	calID, ids, synced, ok := s.LedgerReference("legacy-1")
+	if !ok || !synced {
+		t.Fatalf("legacy reference ok=%v synced=%v, want true/true", ok, synced)
+	}
+	if calID != "" || len(ids) != 0 {
+		t.Fatalf("legacy reference calID=%q ids=%v, want empty (old field only)", calID, ids)
+	}
+	// The old marker must survive in the ledger view as before.
+	snap := s.Snapshot()
+	if len(snap.FocusLog.Entries) != 1 {
+		t.Fatalf("legacy ledger entries = %d, want 1", len(snap.FocusLog.Entries))
+	}
 }

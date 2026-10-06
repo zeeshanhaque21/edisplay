@@ -142,12 +142,42 @@ func (s *Server) initDashboard() {
 // branch is reviewed. A nil provider keeps that feature in its explicit
 // unavailable state; a non-nil provider makes its allowlisted routes live. The
 // core never fakes success and never imports the provider package.
+//
+// Lifecycle: SetProviders is meant to be called during startup, before the
+// server serves. It takes the provider lock so an accidental call after serving
+// has begun is safe (the pointers are swapped atomically with respect to route
+// reads) rather than a data race.
 func (s *Server) SetProviders(cal CalendarProvider, th ThermostatProvider) {
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
 	if s.prov == nil {
 		s.prov = &dashProvider{}
 	}
 	s.prov.cal = cal
 	s.prov.th = th
+}
+
+// calendarProvider returns the injected calendar provider, or nil when none is
+// configured. It reads under the provider lock so a concurrent injection is
+// safe.
+func (s *Server) calendarProvider() CalendarProvider {
+	s.provMu.RLock()
+	defer s.provMu.RUnlock()
+	if s.prov == nil {
+		return nil
+	}
+	return s.prov.cal
+}
+
+// thermostatProvider returns the injected thermostat provider, or nil when none
+// is configured.
+func (s *Server) thermostatProvider() ThermostatProvider {
+	s.provMu.RLock()
+	defer s.provMu.RUnlock()
+	if s.prov == nil {
+		return nil
+	}
+	return s.prov.th
 }
 
 // DashboardStore returns the durable store for one allowlisted interactive
@@ -354,12 +384,13 @@ func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 // It never fails the whole response: a nil provider, an error, or an unexpected
 // type yields the explicit unavailable calendar section.
 func (s *Server) calendarSection() any {
-	if s.prov == nil || s.prov.cal == nil {
+	cal := s.calendarProvider()
+	if cal == nil {
 		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is not configured."}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
 	defer cancel()
-	v, err := s.prov.cal.Events(ctx)
+	v, err := cal.Events(ctx)
 	if err != nil {
 		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is temporarily unavailable."}
 	}
@@ -378,12 +409,13 @@ func (s *Server) calendarSection() any {
 // thermostatSection reads the injected thermostat provider for the dashboard
 // GET. Like calendarSection it degrades to an honest unavailable state.
 func (s *Server) thermostatSection() any {
-	if s.prov == nil || s.prov.th == nil {
+	th := s.thermostatProvider()
+	if th == nil {
 		return unavailableState("thermostat")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
 	defer cancel()
-	v, err := s.prov.th.Read(ctx)
+	v, err := th.Read(ctx)
 	if err != nil {
 		return ThermostatView{Status: dashboard.StatusUnavailable, Reason: "Thermostat is temporarily unavailable."}
 	}
@@ -563,21 +595,23 @@ type thermostatWriteRequest struct {
 // calendarProviderOr503 returns the injected calendar provider or writes the
 // honest 503 and reports false.
 func (s *Server) calendarProviderOr503(w http.ResponseWriter) (CalendarProvider, bool) {
-	if s.prov == nil || s.prov.cal == nil {
+	cal := s.calendarProvider()
+	if cal == nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Calendar is not configured.")
 		return nil, false
 	}
-	return s.prov.cal, true
+	return cal, true
 }
 
 // thermostatProviderOr503 returns the injected thermostat provider or writes the
 // honest 503 and reports false.
 func (s *Server) thermostatProviderOr503(w http.ResponseWriter) (ThermostatProvider, bool) {
-	if s.prov == nil || s.prov.th == nil {
+	th := s.thermostatProvider()
+	if th == nil {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Thermostat is not configured.")
 		return nil, false
 	}
-	return s.prov.th, true
+	return th, true
 }
 
 // providerErr maps a provider error to the shared envelope. A conflict (ETag
@@ -876,7 +910,7 @@ func parseEventBounds(start, end string, allDay bool) (time.Time, time.Time, err
 // call. It is the durable idempotency guard for calendar writes and thermostat
 // applies, closing the false-success and blind-repeat gaps the review found.
 type opResult struct {
-	proceed bool         // true only when the caller may make the remote call now
+	proceed bool // true only when the caller may make the remote call now
 	rec     dashboard.OpRecord
 	key     string
 	fp      string

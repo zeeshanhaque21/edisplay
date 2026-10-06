@@ -37,8 +37,14 @@ type Server struct {
 	fw   *firmwareStore
 	last *lastStore
 
-	dash         *dashStores
-	prov         *dashProvider
+	dash *dashStores
+	prov *dashProvider
+	// provMu guards the provider pointers. The lifecycle contract is that
+	// SetProviders runs during startup, BEFORE the server begins serving, so
+	// reads usually see a stable value; the lock makes an accidental concurrent
+	// injection safe rather than a data race, without changing the init-only
+	// design.
+	provMu       sync.RWMutex
 	timerLimiter *rateLimiter
 	// readLimiter bounds GET /dashboard load per device so a runaway poller
 	// cannot monopolize the server. It is deliberately generous and separate
