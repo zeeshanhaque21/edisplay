@@ -209,3 +209,81 @@ func TestHelperHasNoUserinfoEndpoint(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteTokenRefusesExistingFile proves the write itself, not just the
+// caller's stat, refuses to overwrite an existing credential. The pre-existing
+// file's contents and mode must be untouched.
+func TestWriteTokenRefusesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "token.json")
+	sentinel := []byte("SENTINEL-EXISTING-CREDENTIAL\n")
+	if err := os.WriteFile(out, sentinel, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "zhaque.mail@gmail.com"}
+	if err := writeToken(out, tf); err == nil {
+		t.Fatal("expected refusal to overwrite an existing token file")
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(sentinel) {
+		t.Fatalf("existing file was modified: %q", got)
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("existing mode changed: %o", info.Mode().Perm())
+	}
+}
+
+// TestWriteTokenRefusesSymlink proves a symlink at the output path is not
+// followed into (and truncated as) its target.
+func TestWriteTokenRefusesSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("TARGET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	tf := tokenFile{RefreshToken: "r"}
+	if err := writeToken(link, tf); err == nil {
+		t.Fatal("expected refusal to write through a symlink")
+	}
+	got, _ := os.ReadFile(target)
+	if string(got) != "TARGET\n" {
+		t.Fatalf("symlink target was modified: %q", got)
+	}
+}
+
+// TestWriteTokenCreatesNewFile0600 proves the happy path still creates a fresh
+// credential at 0600.
+func TestWriteTokenCreatesNewFile0600(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "token.json")
+	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "zhaque.mail@gmail.com"}
+	if err := writeToken(out, tf); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("new file mode = %o, want 0600", info.Mode().Perm())
+	}
+	raw, _ := os.ReadFile(out)
+	var got tokenFile
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.RefreshToken != "r" {
+		t.Fatalf("credential not written: %+v", got)
+	}
+}

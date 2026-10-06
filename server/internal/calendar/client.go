@@ -261,29 +261,46 @@ func (c *Client) AccessRoleOf(ctx context.Context, calendarID string) (AccessRol
 // which is not an identity.
 //
 // It fails closed:
-//   - a calendarList read error is returned (no fallback identity);
-//   - no entry is flagged primary -> error;
-//   - more than one entry is flagged primary -> error (ambiguous).
+//   - a calendarList read error on any page is returned (no fallback identity);
+//   - no entry is flagged primary across all pages -> error;
+//   - more than one entry is flagged primary -> error (ambiguous);
+//   - pagination exceeding the bounded page limit -> error (never a silent
+//     truncation that could hide a later primary or a second one).
 //
-// The returned id is trimmed and must be non-empty.
+// All pages are read within the shared maxPages bound, so a primary that
+// appears beyond the first page still resolves and a duplicate spread across
+// pages is still rejected. The returned id is trimmed and must be non-empty.
 func (c *Client) AccountIdentity(ctx context.Context) (string, error) {
-	b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList", url.Values{"maxResults": {"250"}}, "", nil)
-	if err != nil {
-		return "", err
-	}
-	var r wireCalendarList
-	if err := json.Unmarshal(b, &r); err != nil {
-		return "", fmt.Errorf("account identity: %w", err)
-	}
 	var found []string
-	for _, e := range r.Items {
-		if e.Deleted || !e.Primary {
-			continue
+	token := ""
+	for page := 0; page < maxPages; page++ {
+		q := url.Values{"maxResults": {"250"}}
+		if token != "" {
+			q.Set("pageToken", token)
 		}
-		id := strings.TrimSpace(e.ID)
-		if id != "" {
-			found = append(found, id)
+		b, _, err := c.do(ctx, http.MethodGet, "/users/me/calendarList", q, "", nil)
+		if err != nil {
+			return "", err
 		}
+		var r wireCalendarList
+		if err := json.Unmarshal(b, &r); err != nil {
+			return "", fmt.Errorf("account identity: %w", err)
+		}
+		for _, e := range r.Items {
+			if e.Deleted || !e.Primary {
+				continue
+			}
+			if id := strings.TrimSpace(e.ID); id != "" {
+				found = append(found, id)
+			}
+		}
+		if r.NextPageToken == "" {
+			break
+		}
+		if page == maxPages-1 {
+			return "", fmt.Errorf("account identity: calendar list pagination exceeded %d pages", maxPages)
+		}
+		token = r.NextPageToken
 	}
 	switch len(found) {
 	case 0:
