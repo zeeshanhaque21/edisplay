@@ -137,6 +137,14 @@ func (c *Client) store(key string, v any, ttl time.Duration) {
 	c.cache[key] = cacheEntry{v, time.Now().Add(ttl)}
 }
 
+// invalidate drops one cached entry so the next read is fresh. Climate control
+// uses it after a service call so readback is not served from the read cache.
+func (c *Client) invalidate(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.cache, key)
+}
+
 // Config returns the instance time zone; it doubles as a reachability and token check.
 func (c *Client) Config(ctx context.Context) (timeZone string, err error) {
 	b, err := c.do(ctx, http.MethodGet, "/api/config", nil, nil)
