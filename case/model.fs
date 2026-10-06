@@ -17,10 +17,11 @@ import(path : "onshape/std/geometry.fs", version : "2641.0");
 //                                     I2C connector on the opposite edge; header pads 8.2 mm from the USB end, 2.54 pitch.
 //  TP4056 module listing/datasheet:   26.3 x 17.1, 1 mm PCB, micro-USB at one end; layout from the Handsontec datasheet
 //  Amazon listing:                    battery 25 x 10 x 42
-//  Reset switch edge: in the supplied STEP the USB-C end is at +Z and the switch at +X; with the parts facing +Z and USB at
-//  -X that puts the switch on the -Y edge (rstPlus = false). This assumes the STEP is not mirrored.
+//  Reset switch: measured from the Wemos STL, mapped into this frame (parts +Z, USB-C end at -X): it is on the +Y edge
+//  (rstPlus = true); its actuator is 1.72 x 0.65 mm, tip 1.53 mm inside the board edge. The big slotted box is the I2C connector.
+// (the next two lines are stale notes about the I2C connector, kept for the measurements)
 // NOT VERIFIED:
-//  Where the switch's plunger rests inside its slot (the STEP has no plunger), glass centred on the board, active area
+//  glass centred on the board, active area
 //  centred on the glass, TP4056 height 3.3 above the board, tact switch 6 x 6 x 3.5 body + 0.8 actuator.
 
 const mm = millimeter;
@@ -51,11 +52,27 @@ const W_PCB = 1.0 * mm;
 const W_USB_W = 9.64 * mm;
 const W_USB_L = 8.21 * mm;              // includes 0.15 mm overhang past the board end
 const W_USB_H = 3.15 * mm;
-const W_SW_FROM_USB = 3.63 * mm;        // reset switch centre, along the board from the USB end
-const W_SW_L = 6.33 * mm;
-const W_SW_T = 3.69 * mm;               // inward from 0.19 mm inside the edge
-const W_SW_H = 2.5 * mm;
-const W_SW_SLOT_Z = 1.25 * mm;          // slot centre height above the board
+const W_I2C_FROM_USB = 3.63 * mm;       // I2C connector (6.33 long, open toward its long edge), centre along the board
+const W_I2C_L = 6.33 * mm;
+const W_I2C_T = 3.69 * mm;              // inward from 0.19 mm inside the edge
+const W_I2C_H = 2.5 * mm;
+const W_I2C_SLOT_Z = 1.25 * mm;
+// reset switch (measured from the STL): body along 1.283..5.647 from the USB end, 8.380..10.472 from the centre line, 1.5 tall;
+// actuator along 2.606..4.324, tip 11.222 from the centre line (1.53 inside the board edge), 0.419..1.070 above the board
+const W_RST_ALONG = 3.465 * mm;         // actuator centre, along the board from the USB end
+const W_RST_BODY_X0 = 1.283 * mm;
+const W_RST_BODY_X1 = 5.647 * mm;
+const W_RST_BODY_IN = 8.380 * mm;
+const W_RST_BODY_OUT = 10.472 * mm;
+const W_RST_BODY_H = 1.5 * mm;
+const W_RST_ACT_X0 = 2.606 * mm;
+const W_RST_ACT_X1 = 4.324 * mm;
+const W_RST_ACT_TIP = 11.222 * mm;
+const W_RST_ACT_Z0 = 0.419 * mm;
+const W_RST_ACT_Z1 = 1.070 * mm;
+const NUB_GAP = 0.4 * mm;               // nub tip to actuator tip at rest (the switch is never held pressed by tolerance)
+const NUB_W = 2.8 * mm;                 // along the board: wider than the 1.72 actuator, stops on the switch body
+const NUB_H = 1.0 * mm;
 const W_PAD_FIRST = 8.2 * mm;           // first header pad, from the USB end
 const W_CORNER = 3.5 * mm;              // antenna-end corner radius
 
@@ -80,7 +97,7 @@ const SW_ACT_H = 0.8 * mm;
 const BEZEL_T = 1.6 * mm;
 const LID_T = 1.6 * mm;
 const BAY_START = 1.6 * mm;
-const BAY_H = 10.8 * mm;
+const BAY_H = 11.8 * mm;               // 10.0 mm cell + 1.0 mm for swelling and tolerance
 const LIP_D = 2.4 * mm;                 // shallow enough that boards slide in beneath it (the Wemos reset switch clears it by 0.3 mm)
 const LIP_T = 1.2 * mm;
 const LIP_GAP = 0.15 * mm;
@@ -93,7 +110,7 @@ const POD_IN = 9.4 * mm;                // inner width of the button pod beyond 
 const TAB = 8.0 * mm;                   // front button tab
 const SLOT = 0.5 * mm;                  // flex-tab U slot
 const RAIL_T = 1.8 * mm;
-const RAIL_SLOT = 0.8 * mm;             // how far the slot cuts into a rail
+const RAIL_SLOT = 0.9 * mm;             // how far the slot cuts into a rail (boards engage 0.6, so 0.3 lateral clearance)
 
 function bx(context is Context, id is Id, x0, x1, y0, y1, z0, z1)
 {
@@ -164,26 +181,28 @@ function buildWemos(context is Context, id is Id, x0, cy, zTop, side)
     // USB-C
     roundedBox(context, id + "usb", x0 - 0.15 * mm, x0 - 0.15 * mm + W_USB_L, cy - W_USB_W / 2, cy + W_USB_W / 2, zTop, zTop + W_USB_H, 0.8 * mm);
 
-    // reset switch: a box on the `side` edge with a slot opening out of that edge
-    const edgeY = cy + side * halfW;
-    const swA = edgeY - side * 0.19 * mm;
-    const swB = edgeY - side * (0.19 * mm + W_SW_T);
-    bx(context, id + "sw", x0 + W_SW_FROM_USB - W_SW_L / 2, x0 + W_SW_FROM_USB + W_SW_L / 2, min(swA, swB), max(swA, swB), zTop, zTop + W_SW_H);
-    const sa = swA + side * 0.1 * mm;
-    const sb = swA - side * 2.3 * mm;
-    bx(context, id + "swP", x0 + W_SW_FROM_USB - 2.865 * mm, x0 + W_SW_FROM_USB + 2.865 * mm, min(sa, sb), max(sa, sb), zTop + W_SW_SLOT_Z - 0.95 * mm, zTop + W_SW_SLOT_Z + 0.95 * mm);
-    cut(context, id + "swCut", qCreatedBy(id + "sw", EntityType.BODY), qCreatedBy(id + "swP", EntityType.BODY));
+    // I2C connector (the big slotted box) on the edge opposite the reset switch, its slot opening out of that edge
+    const bigSide = -side;
+    const edgeY = cy + bigSide * halfW;
+    const swA = edgeY - bigSide * 0.19 * mm;
+    const swB = edgeY - bigSide * (0.19 * mm + W_I2C_T);
+    bx(context, id + "i2c", x0 + W_I2C_FROM_USB - W_I2C_L / 2, x0 + W_I2C_FROM_USB + W_I2C_L / 2, min(swA, swB), max(swA, swB), zTop, zTop + W_I2C_H);
+    const sa = swA + bigSide * 0.1 * mm;
+    const sb = swA - bigSide * 2.3 * mm;
+    bx(context, id + "i2cP", x0 + W_I2C_FROM_USB - 2.865 * mm, x0 + W_I2C_FROM_USB + 2.865 * mm, min(sa, sb), max(sa, sb), zTop + W_I2C_SLOT_Z - 0.95 * mm, zTop + W_I2C_SLOT_Z + 0.95 * mm);
+    cut(context, id + "i2cCut", qCreatedBy(id + "i2c", EntityType.BODY), qCreatedBy(id + "i2cP", EntityType.BODY));
 
-    // I2C connector on the other edge, plus its mouth
-    const iA = cy - side * (halfW - 2.28 * mm);
-    const iB = cy - side * (halfW - 4.37 * mm);
-    bx(context, id + "i2c", x0 + 1.29 * mm, x0 + 5.65 * mm, min(iA, iB), max(iA, iB), zTop, zTop + 1.5 * mm);
-    const mA = cy - side * (halfW - 1.53 * mm);
-    bx(context, id + "i2cm", x0 + 2.6 * mm, x0 + 4.32 * mm, min(mA, iA), max(mA, iA), zTop, zTop + 1.07 * mm);
+    // reset switch on the `side` edge: a small body and its actuator, which pokes out toward the board edge
+    const rA = cy + side * W_RST_BODY_IN;
+    const rB = cy + side * W_RST_BODY_OUT;
+    bx(context, id + "sw", x0 + W_RST_BODY_X0, x0 + W_RST_BODY_X1, min(rA, rB), max(rA, rB), zTop, zTop + W_RST_BODY_H);
+    const tA = cy + side * W_RST_BODY_OUT;
+    const tB = cy + side * W_RST_ACT_TIP;
+    bx(context, id + "swAct", x0 + W_RST_ACT_X0, x0 + W_RST_ACT_X1, min(tA, tB) - 0.05 * mm, max(tA, tB), zTop + W_RST_ACT_Z0, zTop + W_RST_ACT_Z1);
 
     // everything else on the board is under 1 mm: one envelope (approximate)
     bx(context, id + "chips", x0 + 9.5 * mm, x1 - 4 * mm, cy - 7.5 * mm, cy + 7.5 * mm, zTop, zTop + 1.0 * mm);
-    mergeInto(context, id, id + "merge", pcb, ["usb", "sw", "i2c", "i2cm", "chips"]);
+    mergeInto(context, id, id + "merge", pcb, ["usb", "i2c", "sw", "swAct", "chips"]);
 }
 
 // TP4056 module. Micro-USB at the +X end, input pads there; battery and output pads at the -X end. Parts face +Z.
@@ -261,7 +280,7 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         annotation { "Name" : "Window margin around the active area" }
         isLength(definition.winMargin, { (millimeter) : [0.0, 1.5, 4.0] } as LengthBoundSpec);
 
-        annotation { "Name" : "Reset switch is on the +Y side of the Wemos" }
+        annotation { "Name" : "Reset switch is on the +Y side of the Wemos", "Default" : true }
         definition.rstPlus is boolean;
 
         annotation { "Name" : "Remove the WeAct pin header (wires are soldered straight to the board)", "Default" : true }
@@ -326,10 +345,8 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         const bx0 = wx1 + 4.0 * mm;
         const bzB = zRim - rest;
         const rstSide = definition.rstPlus ? 1 : -1;
-        const rstX = wx0 + W_SW_FROM_USB;
-        const nubX = rstX + 1.0 * mm;                     // 1 mm along the 5.7 mm slot, clear of the lid's corner boss
-        const edgeY = pcbCy + rstSide * (W_W / 2);
-        const plungerZ = wTop + W_SW_SLOT_Z;              // centre height of the switch slot
+        const nubX = wx0 + W_RST_ALONG;                   // centred on the switch actuator
+        const plungerZ = wTop + (W_RST_ACT_Z0 + W_RST_ACT_Z1) / 2;   // centre height of the actuator
 
         // =================== FRONT TRAY
         roundedBox(context, id + "tray", outX0, outX1, outY0, outY1, zFront, zRim, 3 * mm);
@@ -392,9 +409,9 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         }
 
         // reset button: a flex tab in the long wall on the switch side, hinged at its panel-side (-Z) edge, with a bar-shaped
-        // nub that presses the switch through the slot in its edge face. The slot is 5.7 mm long, so alignment along the edge
-        // is forgiving. The nub stops 0.6 mm short of the slot opening (the plunger is not in the STEP), so the switch is
-        // never held pressed by assembly tolerance.
+        // nub aimed at the switch's actuator (dimensions measured from the Wemos STL). The nub stops NUB_GAP short of the
+        // actuator tip, so the switch is never held pressed by tolerance, and it is wider than the actuator so it lands
+        // on the switch body after 0.75 mm more, which is a hard stop.
         const rt = 4.6 * mm;
         const wy0 = rstSide > 0 ? cavY1 - 0.1 * mm : outY0 - 0.1 * mm;
         const wy1 = rstSide > 0 ? outY1 + 0.1 * mm : cavY0 + 0.1 * mm;
@@ -404,9 +421,11 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         const hy0 = rstSide > 0 ? outY1 - 0.7 * mm : outY0 - 0.1 * mm;
         const hy1 = rstSide > 0 ? outY1 + 0.1 * mm : outY0 + 0.7 * mm;
         bx(context, id + "rtH", nubX - rt / 2, nubX + rt / 2, hy0, hy1, plungerZ - rt / 2 - 0.7 * mm, plungerZ - rt / 2 + 0.7 * mm);
-        const nubTip = edgeY + rstSide * (-0.19 * mm + 0.6 * mm);        // slot opening plane + 0.6 mm
+        const nubTip = pcbCy + rstSide * (W_RST_ACT_TIP + NUB_GAP);
         const nubRoot = (rstSide > 0 ? cavY1 : cavY0) + rstSide * 0.1 * mm;
-        bx(context, id + "rtN", nubX - 1.5 * mm, nubX + 1.5 * mm, min(nubTip, nubRoot), max(nubTip, nubRoot), plungerZ - 0.6 * mm, plungerZ + 0.6 * mm);
+        // the bar's near edge is trimmed to clear the lid's corner boss (centre 2.8 mm from the board end, radius POST_R)
+        const nubX0 = max(nubX - NUB_W / 2, PCB_X0 + 2.8 * mm + POST_R + 0.35 * mm);
+        bx(context, id + "rtN", nubX0, nubX + NUB_W / 2 + 0.5 * mm, min(nubTip, nubRoot), max(nubTip, nubRoot), plungerZ - NUB_H / 2, plungerZ + NUB_H / 2);
         cut(context, id + "rtCut", tray, qUnion([qCreatedBy(id + "rtL", EntityType.BODY), qCreatedBy(id + "rtR", EntityType.BODY), qCreatedBy(id + "rtT", EntityType.BODY), qCreatedBy(id + "rtH", EntityType.BODY)]));
         join(context, id + "rtJoin", tray, qCreatedBy(id + "rtN", EntityType.BODY));
         nameBody(context, tray, "Case Front");
@@ -442,9 +461,9 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         // Wemos: two closed segments at the antenna end (the stop), and one open segment on the I2C side just past
         // the notch the board has there. The switch side has no rail near the USB end, where the reset nub works.
         const wYin = W_W / 2 - 0.6 * mm;
-        const wLow = zRim - 7.8 * mm;
-        const wS0 = zRim - 7.3 * mm;
-        const wS1 = zRim - 6.1 * mm;
+        const wLow = zRim - 8.2 * mm;
+        const wS0 = zRim - 7.5 * mm;                  // slide fit: 1.0 mm board in a 1.6 mm slot, 0.3 mm each side
+        const wS1 = zRim - 5.9 * mm;
         var railQs = [];
         for (var s = 0; s < 2; s += 1)
         {
@@ -459,12 +478,12 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         for (var s = 0; s < 2; s += 1)
         {
             const side = s == 0 ? 1 : -1;
-            groove(context, id + ("tA" ~ s), tx1 - 10.3 * mm, tx1 + 1.0 * mm, side, pcbCy, tYin, zRim, zRim - 5.4 * mm, zRim - 4.9 * mm, zRim - 3.5 * mm, true);
+            groove(context, id + ("tA" ~ s), tx1 - 10.3 * mm, tx1 + 1.0 * mm, side, pcbCy, tYin, zRim, zRim - 5.6 * mm, zRim - 5.0 * mm, zRim - 3.2 * mm, true);   // 1.8 mm slot: TP4056 PCBs are 1.0 to 1.4 mm
             railQs = append(railQs, railQ(id + ("tA" ~ s)));
         }
 
         // battery cradle, open on the Wemos side for the lead
-        const cr = 0.4 * mm;
+        const cr = 0.7 * mm;                          // LiPo cells vary by about 0.5 mm in length and width
         const bx1 = bx0 + BAT_L;
         roundedBox(context, id + "cradO", bx0 - cr - 1.2 * mm, bx1 + cr + 1.2 * mm, pcbCy - BAT_W / 2 - cr - 1.2 * mm, pcbCy + BAT_W / 2 + cr + 1.2 * mm, zRim - 6 * mm, zRim + 0.1 * mm, 0 * mm);
         bx(context, id + "cradI", bx0 - cr, bx1 + cr, pcbCy - BAT_W / 2 - cr, pcbCy + BAT_W / 2 + cr, zRim - 6.1 * mm, zRim + 0.2 * mm);

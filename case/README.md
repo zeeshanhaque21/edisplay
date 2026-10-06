@@ -1,14 +1,18 @@
 # Case for the Wemos D1 mini + WeAct 2.9" e-paper + LiPo
 
 A two-part 3D-printed case: a front tray with a window for the panel and two front buttons, and a back lid with grooved rails that the electronics slide into.
-Outer size 105.0 x 41.3 mm, 17.2 mm deep for the tray and 15.7 mm for the lid, with 3 mm rounded corners.
+Outer size 105.0 x 41.3 mm, 18.2 mm deep for the tray and 16.7 mm for the lid, with 3 mm rounded corners.
 It was built in Onshape from a FeatureScript, around the manufacturer's own 3D model of the display board.
 
 - Onshape document (public, because the free plan allows nothing else): <https://cad.onshape.com/documents/ac1dc627de1a42709f4c168a/w/0d73581df4ccbb87c9dc800f>
 - Source of truth: [`model.fs`](model.fs). Every dimension is a named constant at the top.
 - Print files: [`stl/`](stl) (each part as modelled) and [`print/`](print) (oriented for printing, with a combined `plate.stl`).
 
-Status: the model builds, the parts are watertight, a clash check against the stand-in boards found nothing overlapping, and the Wemos and TP4056 stand-ins slide out of the lid along a 50 mm path without touching it.
+Status: the model builds, the parts are watertight, and the fit is checked against real geometry where it exists:
+
+- The WeAct board is the manufacturer's STEP, checked for clashes inside Onshape.
+- The Wemos is the real STL that ships with the Amazon listing, checked by [`verify_fit.py`](verify_fit.py): no penetration, slides out along a 50 mm path, and the reset nub lands on the real switch actuator.
+- The TP4056, tactile switches and battery are stand-ins built from listing dimensions, so they carry extra clearance (see below).
 **It has not been printed or test-fitted.** The "assumed" list below is where a first print is most likely to need a tweak.
 
 ## What is in the box
@@ -29,9 +33,12 @@ Buttons:
   Each tab has a nub that presses a 6 x 6 mm tactile switch, and each switch sits in a sleeve on the lid.
   Wiring is in [the wiring guide](../docs/hardware/wiring.md).
 - **Reset button.**
-  A flex tab in the long wall near the USB end, with a bar-shaped nub that reaches through the slot in the Wemos's side-actuated reset switch.
-  The nub stops 0.6 mm short of the opening, so assembly tolerance cannot hold the switch pressed.
-  The `rstPlus` parameter picks which long side carries it (default off, matching the Wemos STEP).
+  A flex tab in the +Y long wall near the USB end, with a bar-shaped nub aimed at the Wemos's reset switch.
+  The switch is a small side-facing tactile switch whose actuator (1.72 x 0.65 mm) pokes out 0.75 mm toward the board edge, 3.47 mm from the USB end.
+  The nub stops 0.4 mm short of the actuator tip, so tolerance cannot hold the switch pressed.
+  The nub is wider than the actuator, so after 1.15 mm of travel it lands on the switch body, which is a hard stop that cannot crush the switch.
+  `rstPlus` picks which long side carries it (default on, from the Wemos STL).
+  The big white box with a slot on the other edge is the I2C connector, not the switch.
 
 Inside the back bay, from the panel outward:
 
@@ -42,6 +49,8 @@ Inside the back bay, from the panel outward:
 
 The Wemos and TP4056 slide into their rails from the USB end of the lid, before the front is closed.
 The rails are 1.8 mm thick and the lid's lip is only 2.4 mm deep so the boards slide in beneath it.
+Slide fits: the Wemos (1.0 mm board) sits in a 1.6 mm slot, the TP4056 in a 1.8 mm slot because those PCBs vary, with 0.3 mm of side clearance.
+The Wemos can slide back about 3 mm toward the USB end once the case is closed, so a cable pulled out cannot drag it far.
 
 ## Measured, taken from datasheets, and assumed
 
@@ -55,11 +64,11 @@ The rails are 1.8 mm thick and the lid's lip is only 2.4 mm deep so the boards s
 | **Glass sits centred on the board** | | **Assumed.** It matches a rough measurement of WeAct's outline drawing (6.4 mm margins). |
 | **Active area is centred on the glass** | | **Assumed.** The window is 1.5 mm larger than the active area on every side to allow for error. If the picture looks off-centre, change `winMargin` or shift the window. |
 | **Gap between glass and board** | 0.5 mm | **Assumed** (foam). It sets how tall the posts' shoulders are. |
-| Wemos D1 mini v4 | 33.5 x 25.5 x 1.0 mm board, USB-C 9.64 wide and 3.15 above the board, reset switch 6.33 x 3.69 x 2.5 mm with a 5.7 mm slot open toward its edge | Measured from the Wemos STEP supplied with the Amazon listing |
-| Which long edge carries the reset switch | -Y, with the parts facing +Z and the USB end at -X | Worked out from the Wemos STEP (USB-C at +Z, switch at +X in its frame). Assumes the STEP is not mirrored. If your board turns out to be the other way round, deploy with `-p rstPlus=true`. |
-| **Where the switch's plunger rests in its slot** | | **Assumed.** The STEP has no plunger. The nub aims at the middle of the slot with 0.6 mm to spare. |
+| Wemos D1 mini v4 | 33.5 x 25.5 x 1.0 mm board, USB-C 9.64 wide and 3.15 above the board | Measured from the real Wemos STEP and STL supplied with the Amazon listing |
+| Wemos reset switch | Body 4.37 x 2.09 x 1.5 mm on the +Y edge, actuator 1.72 x 0.65 mm, tip 1.53 mm inside the board edge | Measured from the STL. The nub is verified against the real mesh. |
 | **TP4056 module** | 26.3 x 17.1 x 1.0 mm, 3.3 mm tall | Length and width from the listing, layout from the Handsontec datasheet. Height **assumed**. |
 | **Tactile switches** | 6 x 6 x 3.5 mm body, 0.8 mm actuator | **Assumed**, the common size. |
+| **Battery** | 25 x 10 x 42 mm listed. The pocket takes up to 43.4 x 26.4 x 11.2 mm | Cradle has 0.7 mm clearance per side and the pocket is 1.0 mm deeper than the listed thickness, because LiPo cells swell and vary. |
 | **USB notch** | 14 wide x 8.0 tall | Generous guess for a USB-C plug with its moulded boot. |
 
 Print the front tray first.
@@ -71,7 +80,7 @@ It should print in around an hour (an estimate) and answers the questions that m
   The header stands 8.5 mm tall and would hit the Wemos.
   The model has it removed (`removeHeader`, on by default).
 - Use short flexible wire. There is no room for connectors. See [the wiring guide](../docs/hardware/wiring.md).
-- Check that your Wemos has its reset switch on the edge the model expects (see the table below).
+- Check that your Wemos is the LOLIN D1 mini v4 with USB-C. A v3 or a clone has the switch elsewhere; deploy with `-p rstPlus=false` and re-run `verify_fit.py` against its model.
 - Measure your own TP4056 and tactile switches. If they differ, edit the constants at the top of `model.fs` and redeploy (below).
 - The battery's plug and polarity need checking before anything is connected. See the wiring guide.
 
@@ -100,10 +109,23 @@ The feature has seven parameters: three lengths (wall thickness, clearance aroun
 
 ```sh
 cd case
-onshape deploy model.fs --into ref -p winMargin="1.5 mm" -p rstPlus=false -p removeHeader=true   # rebuild in Onshape
-onshape clash ref --only "Case,Ref"                        # prove nothing overlaps
+onshape deploy model.fs --into ref -p wall="1.6 mm" -p clr="0.3 mm" -p winMargin="1.5 mm" -p rstPlus=true -p removeHeader=true -p showRef=true -p explode=false
+onshape clash ref --only "Case,Ref"                        # nothing overlaps in Onshape
 onshape stl ref stl/ --parts "Case Front,Case Back"        # export
+onshape stl ref reference/standins/ --parts "Ref TP4056,Ref Battery"
+./verify_fit.py                                            # real-mesh fit check, see below
 ```
+
+Onshape's free plan throttles API calls hard (HTTP 429 after a handful, recovering after several minutes).
+Leave a minute between steps if you hit it.
+
+`verify_fit.py` needs the Wemos STL from the Amazon listing in `reference/amazon-wemos/model/`, which is gitignored.
+It checks, against the real mesh:
+
+1. No Wemos surface point lies inside either case part, and the closest approach.
+2. The Wemos slides out along a 50 mm path under the lid without touching it.
+3. The reset nub's first contact is on the switch actuator, at the designed 0.4 mm, with a hard stop on the switch body after 1.15 mm.
+4. The TP4056 stand-in slides out clear, and a battery up to 1.0 mm oversize in every dimension still fits.
 
 `ref` is the part studio that holds the imported WeAct board.
 Turn on the exploded view (`-p explode=true`) to slide the lid aside and see both inner faces.
