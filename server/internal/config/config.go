@@ -42,6 +42,27 @@ type Interactive struct {
 	Calendars []string `yaml:"calendars"`
 	// FocusLogCalendar is the dedicated Focus Log calendar ID, if provisioned.
 	FocusLogCalendar string `yaml:"focus_log_calendar"`
+
+	// CalendarCredential is the operator-written, Calendar-only OAuth token
+	// file the runtime reads once at startup. It is never a device credential
+	// and is never serialized back into a response. Empty leaves the calendar
+	// provider unwired (its routes stay an honest 503).
+	CalendarCredential string `yaml:"calendar_credential"`
+	// CalendarClientID and CalendarClientSecret are the server's own OAuth
+	// client used only to refresh the Calendar token. They are separate from,
+	// and never the same as, any device key or admin token.
+	CalendarClientID     string `yaml:"calendar_client_id"`
+	CalendarClientSecret string `yaml:"calendar_client_secret"`
+	// CalendarAccount, when set, must match the token file's account so a
+	// credential for the wrong account fails closed at startup.
+	CalendarAccount string `yaml:"calendar_account"`
+	// CalendarAPIBase overrides the Google Calendar API root. It exists so
+	// tests can point the adapter at a fake server; production leaves it empty.
+	CalendarAPIBase string `yaml:"calendar_api_base"`
+	// ReconcileIntervalSeconds is how often the durable Focus Log outbox is
+	// drained. Zero uses the built-in default. It never sleeps inside the
+	// reconciler; the ticker lives in the command.
+	ReconcileIntervalSeconds int `yaml:"reconcile_interval_seconds"`
 	// Trackers names the trackers. Check-ins stay disabled until CheckIns is
 	// true and initial counts are confirmed.
 	Trackers []TrackerConf `yaml:"trackers"`
@@ -93,7 +114,6 @@ func (c *Config) CalendarAllowed(calID string) bool {
 	}
 	return false
 }
-
 
 type Screen struct {
 	Refresh  int                    `yaml:"refresh"` // overrides the device refresh while this screen is shown
@@ -378,6 +398,17 @@ func (c *Config) validateInteractive() error {
 	}
 	if in.CheckIns && in.PromptTime == "" {
 		return errors.New("interactive.tracker_check_ins requires tracker_prompt_time")
+	}
+	// A partially configured credential is a configuration mistake that would
+	// otherwise fail opaquely at first request; refuse it at load time. Empty
+	// everywhere is the honest "calendar not wired" state and is allowed.
+	if in.CalendarCredential != "" {
+		if (in.CalendarClientID == "") != (in.CalendarClientSecret == "") {
+			return errors.New("interactive: calendar_client_id and calendar_client_secret must be set together")
+		}
+	}
+	if in.ReconcileIntervalSeconds < 0 || in.ReconcileIntervalSeconds > 3600 {
+		return errors.New("interactive.reconcile_interval_seconds must be 0..3600")
 	}
 	return nil
 }

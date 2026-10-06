@@ -90,11 +90,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/dashboard", s.dashboardState)
 	mux.HandleFunc("POST /api/dashboard/timer", s.timer)
 	mux.HandleFunc("POST /api/dashboard/trackers/check-in", s.trackersCheckIn)
-	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
-	mux.HandleFunc("POST /api/dashboard/calendar/events", s.providerUnavailable("calendar"))
-	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
-	mux.HandleFunc("DELETE /api/dashboard/calendar/events/{id}", s.providerUnavailable("calendar"))
-	mux.HandleFunc("POST /api/dashboard/thermostat", s.providerUnavailable("thermostat"))
+	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.calendarEvent)
+	mux.HandleFunc("POST /api/dashboard/calendar/events", s.calendarCreate)
+	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.calendarUpdate)
+	mux.HandleFunc("DELETE /api/dashboard/calendar/events/{id}", s.calendarDelete)
+	mux.HandleFunc("POST /api/dashboard/thermostat", s.thermostatApply)
 
 	// Web UI (static; every call it makes is an authenticated admin call).
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusFound) })

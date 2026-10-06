@@ -55,7 +55,14 @@ func (r AccessRole) CanWrite() bool {
 // EventInput is the bounded set of fields a dashboard create or edit may set.
 // request_id is carried by the caller; provider methods are idempotent on their
 // own deterministic identifiers rather than on request_id.
+//
+// ID, when non-empty, is a caller-supplied deterministic event id used to make
+// an ordinary create retry-safe: a repeated create with the same id is a
+// conflict the caller can read back rather than a second event. It must be a
+// valid Google event id (lowercase base32hex characters); an invalid value is
+// rejected before any request is sent.
 type EventInput struct {
+	ID          string
 	Name        string
 	Description string
 	Start       time.Time

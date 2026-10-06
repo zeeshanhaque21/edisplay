@@ -68,6 +68,10 @@ var (
 	// ErrConflict is returned when a request_id is reused with a different
 	// action or body; the API maps it to HTTP 409.
 	ErrConflict = errors.New("conflicting request")
+	// ErrForbidden is returned when a caller is not permitted to touch the
+	// requested resource (for example a calendar off the allowlist, or a
+	// read-only calendar); the API maps it to HTTP 403.
+	ErrForbidden = errors.New("forbidden")
 )
 
 var trackerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -119,9 +123,9 @@ type checkIn struct {
 
 // trackerState is the durable per-tracker record.
 type trackerState struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Answers  []checkIn `json:"answers"`
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	Answers []checkIn `json:"answers"`
 	// PendingDates are local dates that passed without an explicit answer.
 	PendingDates []string `json:"pending_dates"`
 }
@@ -142,11 +146,11 @@ type outboxItem struct {
 
 // State is the full durable state for one device.
 type State struct {
-	Revision    int64        `json:"revision"`
-	Timer       timerState   `json:"timer"`
-	RecentNames []string     `json:"recent_names"`
-	Ledger      []LedgerEntry `json:"ledger"`
-	Outbox      []outboxItem `json:"outbox"`
+	Revision    int64          `json:"revision"`
+	Timer       timerState     `json:"timer"`
+	RecentNames []string       `json:"recent_names"`
+	Ledger      []LedgerEntry  `json:"ledger"`
+	Outbox      []outboxItem   `json:"outbox"`
 	Trackers    []trackerState `json:"trackers"`
 	// RequestIDs records mutation request ids for idempotency, capped LRU.
 	RequestIDs []string `json:"request_ids"`
@@ -440,6 +444,15 @@ func containsLedger(ledger []LedgerEntry, id string) bool {
 // plain GET cannot advance durable state only in memory.
 func (s *Store) snapshotLocked(st *State, now time.Time) (Snapshot, bool) {
 	changed := s.reconcileLocked(st, now)
+	return s.buildViewLocked(st, now), changed
+}
+
+// buildViewLocked renders the read model from the state as it stands. It never
+// mutates st: callers that want a read-triggered reconcile must call
+// snapshotLocked, which reconciles first. This split lets the failed-persist
+// rollback path render the RESTORED state without re-applying the very
+// transition it just rolled back.
+func (s *Store) buildViewLocked(st *State, now time.Time) Snapshot {
 	t := st.Timer
 	out := Snapshot{
 		Revision:    st.Revision,
@@ -462,7 +475,7 @@ func (s *Store) snapshotLocked(st *State, now time.Time) (Snapshot, bool) {
 	out.Timer.RemainingSeconds = s.remainingLocked(&t, now)
 	out.FocusLog = s.focusLogViewLocked(st)
 	out.Trackers = s.trackersViewLocked(st, now)
-	return out, changed
+	return out
 }
 
 // focusLogViewLocked reports sync status honestly: ok only when every ledger
@@ -513,17 +526,17 @@ func (s *Store) remainingLocked(t *timerState, now time.Time) int {
 // Snapshot is the typed read model for GET /dashboard, before providers fill in
 // calendar, thermostat, weather and picture.
 type Snapshot struct {
-	Revision       int64          `json:"revision"`
-	ServerTime     time.Time      `json:"server_time"`
-	Timezone       string         `json:"timezone"`
-	Timer          TimerView      `json:"timer"`
-	RecentNames    []string       `json:"recent_names"`
-	FocusLog       FocusLogView   `json:"focus_log"`
-	Trackers       TrackersView   `json:"trackers"`
-	Calendar       any            `json:"calendar"`
-	Thermostat     any            `json:"thermostat"`
-	Weather        any            `json:"weather"`
-	Picture        any            `json:"picture"`
+	Revision    int64        `json:"revision"`
+	ServerTime  time.Time    `json:"server_time"`
+	Timezone    string       `json:"timezone"`
+	Timer       TimerView    `json:"timer"`
+	RecentNames []string     `json:"recent_names"`
+	FocusLog    FocusLogView `json:"focus_log"`
+	Trackers    TrackersView `json:"trackers"`
+	Calendar    any          `json:"calendar"`
+	Thermostat  any          `json:"thermostat"`
+	Weather     any          `json:"weather"`
+	Picture     any          `json:"picture"`
 }
 
 // TimerView is the client-facing timer.
@@ -565,11 +578,11 @@ type TrackersView struct {
 // TrackerView is one tracker as shown to the client. Days is the confirmed
 // count; nil while configuration is unconfirmed.
 type TrackerView struct {
-	ID           string        `json:"id"`
-	Name         string        `json:"name"`
-	Days         *int          `json:"days"`
-	DueDates     []string      `json:"due_dates"`
-	Answers      []AnswerView  `json:"answers"`
+	ID       string       `json:"id"`
+	Name     string       `json:"name"`
+	Days     *int         `json:"days"`
+	DueDates []string     `json:"due_dates"`
+	Answers  []AnswerView `json:"answers"`
 }
 
 // AnswerView is one explicit answer.
@@ -596,7 +609,26 @@ func (s *Store) trackersViewLocked(st *State, now time.Time) TrackersView {
 
 // Snapshot returns the current read model. Duration and tracker configuration
 // remain disabled (nil days, unconfigured) until explicitly set.
+//
+// It is the best-effort read used by callers that cannot surface an error. When
+// a read-triggered reconcile (natural expiry) fails to persist, it returns the
+// pre-read state's view so it never acknowledges an unpersisted transition; the
+// next read retries the same deadline. Callers that can surface the failure
+// must use SnapshotWithError instead.
 func (s *Store) Snapshot() Snapshot {
+	snap, _ := s.SnapshotWithError()
+	return snap
+}
+
+// SnapshotWithError returns the current read model and reports whether a
+// read-triggered reconcile (natural expiry) failed to persist durably.
+//
+// On such a failure the in-memory state is rolled back to the pre-read state
+// (so the deadline is retried exactly once against the same deadline) and the
+// returned snapshot is recomputed from the rolled-back state, so the body the
+// caller renders never shows a transition that is not on disk. The error is
+// non-nil so an HTTP layer can answer 503 rather than a false 200.
+func (s *Store) SnapshotWithError() (Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	backup := s.state
@@ -606,11 +638,15 @@ func (s *Store) Snapshot() Snapshot {
 		if err := s.persist(); err != nil {
 			// A GET must never leave durable state advanced only in memory.
 			// Restore the pre-read state so the next call retries the same
-			// reconciliation against the same deadline.
+			// reconciliation against the same deadline, and rebuild the view
+			// from that restored state so the caller never sees an
+			// unpersisted expiry acknowledged as success.
 			s.state = backup
+			snap = s.buildViewLocked(&s.state, s.clock())
+			return snap, err
 		}
 	}
-	return snap
+	return snap, nil
 }
 
 // ---- Timer mutations ----

@@ -38,6 +38,16 @@ homeassistant:
 #   climate_entity: climate.thermostat
 #   calendars: [primary, layla, akkasuddin]
 #   focus_log_calendar: ""            # dedicated Focus Log calendar id, once provisioned
+#   # Calendar credential (server-owned, read once at startup). Leave unset to keep
+#   # the calendar section an explicit unavailable state. The token file is
+#   # Calendar-only and must be owner-readable only (mode 0600). Client id/secret
+#   # are the server's own OAuth client, used only to refresh the token.
+#   calendar_credential: ${EDISPLAY_CALENDAR_TOKEN_FILE}
+#   calendar_client_id: ${EDISPLAY_CALENDAR_CLIENT_ID}
+#   calendar_client_secret: ${EDISPLAY_CALENDAR_CLIENT_SECRET}
+#   calendar_account: ""              # optional: refuse a token for another account
+#   calendar_api_base: ""             # test-only override; leave empty in production
+#   reconcile_interval_seconds: 60    # how often the Focus Log outbox is drained
 #   focus_minutes: 25
 #   break_minutes: 5
 #   tracker_check_ins: false          # leave false until counts/prompt are confirmed

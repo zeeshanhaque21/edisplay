@@ -298,21 +298,31 @@ func (s *Server) dashboardState(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "internal", "Could not load dashboard state.")
 		return
 	}
-	snap := store.Snapshot()
+	snap, err := store.SnapshotWithError()
+	if err != nil {
+		// The read triggered a durable transition (natural expiry) that could
+		// not be persisted. Never answer 200 with a body the disk does not
+		// hold; the deadline is retried on the next read.
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Could not persist dashboard state.")
+		return
+	}
 	out := s.dashboardResponse(snap)
 	writeJSON(w, http.StatusOK, out)
 }
 
-// dashboardResponse renders the typed read model, substituting explicit
-// unavailable states for unwired calendar, thermostat, weather and picture.
+// dashboardResponse renders the typed read model. Calendar and thermostat are
+// filled from the injected providers; when a provider is absent, errors, or
+// returns an unexpected type, that section is an explicit unavailable state
+// rather than synthetic data. weather and picture remain honest placeholders
+// until a real configured source exists.
 func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 	cal := any(snap.Calendar)
 	if cal == nil {
-		cal = map[string]any{"status": dashboard.StatusUnavailable, "calendars": []any{}, "events": []any{}}
+		cal = s.calendarSection()
 	}
 	th := any(snap.Thermostat)
 	if th == nil {
-		th = unavailableState("thermostat")
+		th = s.thermostatSection()
 	}
 	weather := any(snap.Weather)
 	if weather == nil {
@@ -335,6 +345,52 @@ func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 		"weather":      weather,
 		"picture":      pic,
 	}
+}
+
+// calendarSection reads the injected calendar provider for the dashboard GET.
+// It never fails the whole response: a nil provider, an error, or an unexpected
+// type yields the explicit unavailable calendar section.
+func (s *Server) calendarSection() any {
+	if s.prov == nil || s.prov.cal == nil {
+		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is not configured."}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
+	defer cancel()
+	v, err := s.prov.cal.Events(ctx)
+	if err != nil {
+		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is temporarily unavailable."}
+	}
+	if cv, ok := v.(CalendarView); ok {
+		if cv.Calendars == nil {
+			cv.Calendars = []CalendarMetaView{}
+		}
+		if cv.Events == nil {
+			cv.Events = []CalendarEventView{}
+		}
+		return cv
+	}
+	return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar returned an unexpected response."}
+}
+
+// thermostatSection reads the injected thermostat provider for the dashboard
+// GET. Like calendarSection it degrades to an honest unavailable state.
+func (s *Server) thermostatSection() any {
+	if s.prov == nil || s.prov.th == nil {
+		return unavailableState("thermostat")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
+	defer cancel()
+	v, err := s.prov.th.Read(ctx)
+	if err != nil {
+		return ThermostatView{Status: dashboard.StatusUnavailable, Reason: "Thermostat is temporarily unavailable."}
+	}
+	if tv, ok := v.(ThermostatView); ok {
+		if tv.Modes == nil {
+			tv.Modes = []string{}
+		}
+		return tv
+	}
+	return ThermostatView{Status: dashboard.StatusUnavailable, Reason: "Thermostat returned an unexpected response."}
 }
 
 // timerRequest is the POST /dashboard/timer payload.
@@ -421,21 +477,314 @@ func (s *Server) trackersCheckIn(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.dashboardResponse(snap))
 }
 
-// providerUnavailable answers calendar/thermostat routes until a real provider
-// is injected. Security (allowlist, method, body) is still enforced first.
-func (s *Server) providerUnavailable(kind string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := s.interactiveDevice(w, r); !ok {
-			return
-		}
-		writeErr(w, http.StatusServiceUnavailable, "unavailable", providerLabel(kind)+" is not configured.")
+// ---- Provider-backed calendar and thermostat routes ----
+//
+// Every route authenticates the allowlisted device first. A nil provider keeps
+// the honest 503 unavailable response; a wired provider performs the write and
+// the API maps its provider-owned result to the shared DTO. Provider calls never
+// run under the dashboard store lock.
+
+// providerTimeout bounds one provider call so a slow or wedged Google/HA server
+// cannot pin a request handler indefinitely.
+const providerTimeout = 12 * time.Second
+
+// CalendarEventView is one event in the calendar section of the dashboard DTO.
+type CalendarEventView struct {
+	ID               string `json:"id"`
+	CalendarID       string `json:"calendar_id"`
+	Name             string `json:"name"`
+	Description      string `json:"description"`
+	Start            string `json:"start"`
+	End              string `json:"end"`
+	AllDay           bool   `json:"all_day"`
+	ETag             string `json:"etag"`
+	RecurringEventID string `json:"recurring_event_id"`
+	Writable         bool   `json:"writable"`
+}
+
+// CalendarView is the calendar section of the dashboard DTO.
+type CalendarView struct {
+	Status    string              `json:"status"`
+	Calendars []CalendarMetaView  `json:"calendars"`
+	Events    []CalendarEventView `json:"events"`
+	Reason    string              `json:"reason,omitempty"`
+}
+
+type CalendarMetaView struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Writable bool   `json:"writable"`
+}
+
+// ThermostatView is the thermostat section of the dashboard DTO.
+type ThermostatView struct {
+	Status            string   `json:"status"`
+	IndoorTemperature *float64 `json:"indoor_temperature"`
+	Unit              string   `json:"unit"`
+	Mode              string   `json:"mode"`
+	Target            *float64 `json:"target"`
+	TargetLow         *float64 `json:"target_low"`
+	TargetHigh        *float64 `json:"target_high"`
+	MinTemp           float64  `json:"min_temp"`
+	MaxTemp           float64  `json:"max_temp"`
+	Step              float64  `json:"step"`
+	Modes             []string `json:"modes"`
+	ObservedAt        string   `json:"observed_at"`
+	Pending           bool     `json:"pending"`
+	Reason            string   `json:"reason,omitempty"`
+}
+
+// calendarWriteRequest is the POST/PATCH calendar payload. DisallowUnknownFields
+// rejects anything outside this bounded set.
+type calendarWriteRequest struct {
+	RequestID   string `json:"request_id"`
+	Revision    int64  `json:"revision"`
+	CalendarID  string `json:"calendar_id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Start       string `json:"start"`
+	End         string `json:"end"`
+	AllDay      bool   `json:"all_day"`
+	ETag        string `json:"etag"`
+}
+
+// thermostatWriteRequest is the POST /dashboard/thermostat payload.
+type thermostatWriteRequest struct {
+	RequestID  string   `json:"request_id"`
+	Mode       string   `json:"mode"`
+	Target     *float64 `json:"target"`
+	TargetLow  *float64 `json:"target_low"`
+	TargetHigh *float64 `json:"target_high"`
+}
+
+// calendarProviderOr503 returns the injected calendar provider or writes the
+// honest 503 and reports false.
+func (s *Server) calendarProviderOr503(w http.ResponseWriter) (CalendarProvider, bool) {
+	if s.prov == nil || s.prov.cal == nil {
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Calendar is not configured.")
+		return nil, false
+	}
+	return s.prov.cal, true
+}
+
+// thermostatProviderOr503 returns the injected thermostat provider or writes the
+// honest 503 and reports false.
+func (s *Server) thermostatProviderOr503(w http.ResponseWriter) (ThermostatProvider, bool) {
+	if s.prov == nil || s.prov.th == nil {
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Thermostat is not configured.")
+		return nil, false
+	}
+	return s.prov.th, true
+}
+
+// providerErr maps a provider error to the shared envelope. A conflict (ETag
+// mismatch) becomes 409 with the reload message; everything else is a 503 so a
+// provider outage never looks like a client error. Provider bodies are never
+// echoed to the device.
+func providerErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, dashboard.ErrConflict):
+		writeErr(w, http.StatusConflict, "conflict", "Reload the latest state.")
+	case errors.Is(err, dashboard.ErrForbidden):
+		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is read-only or not allowed.")
+	case errors.Is(err, dashboard.ErrInvalid):
+		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
+	case errors.Is(err, dashboard.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "Unknown calendar event.")
+	default:
+		writeErr(w, http.StatusServiceUnavailable, "unavailable", "The provider could not complete the request.")
 	}
 }
 
-// providerLabel returns a capitalised provider name for the error message.
-func providerLabel(kind string) string {
-	if kind == "" {
-		return "Provider"
+// calendarEvent handles GET /dashboard/calendar/events/{id}?calendar_id=...
+func (s *Server) calendarEvent(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.interactiveDevice(w, r); !ok {
+		return
 	}
-	return strings.ToUpper(kind[:1]) + kind[1:]
+	cal, ok := s.calendarProviderOr503(w)
+	if !ok {
+		return
+	}
+	calID := r.URL.Query().Get("calendar_id")
+	if !s.cfg.CalendarAllowed(calID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is not allowed.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	ev, err := cal.Event(ctx, calID, r.PathValue("id"))
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+// calendarCreate handles POST /dashboard/calendar/events.
+func (s *Server) calendarCreate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.interactiveDevice(w, r); !ok {
+		return
+	}
+	cal, ok := s.calendarProviderOr503(w)
+	if !ok {
+		return
+	}
+	var req calendarWriteRequest
+	if !dashboardState(w, r, &req, maxDashboardBody) {
+		return
+	}
+	if !s.cfg.CalendarAllowed(req.CalendarID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is not allowed.")
+		return
+	}
+	cw, err := writeRequestToCalendar(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	ev, err := cal.CreateEvent(ctx, cw)
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+// calendarUpdate handles PATCH /dashboard/calendar/events/{id}.
+func (s *Server) calendarUpdate(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.interactiveDevice(w, r); !ok {
+		return
+	}
+	cal, ok := s.calendarProviderOr503(w)
+	if !ok {
+		return
+	}
+	var req calendarWriteRequest
+	if !dashboardState(w, r, &req, maxDashboardBody) {
+		return
+	}
+	if !s.cfg.CalendarAllowed(req.CalendarID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is not allowed.")
+		return
+	}
+	if req.ETag == "" {
+		writeErr(w, http.StatusBadRequest, "invalid", "An etag is required to update an event.")
+		return
+	}
+	cw, err := writeRequestToCalendar(req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	ev, err := cal.UpdateEvent(ctx, r.PathValue("id"), cw)
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ev)
+}
+
+// calendarDelete handles DELETE /dashboard/calendar/events/{id}?calendar_id=...
+// with an If-Match ETag.
+func (s *Server) calendarDelete(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.interactiveDevice(w, r); !ok {
+		return
+	}
+	cal, ok := s.calendarProviderOr503(w)
+	if !ok {
+		return
+	}
+	calID := r.URL.Query().Get("calendar_id")
+	if !s.cfg.CalendarAllowed(calID) {
+		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is not allowed.")
+		return
+	}
+	etag := r.Header.Get("If-Match")
+	if etag == "" {
+		writeErr(w, http.StatusBadRequest, "invalid", "An If-Match etag is required to delete an event.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	if err := cal.DeleteEvent(ctx, calID, r.PathValue("id"), etag); err != nil {
+		providerErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// thermostatApply handles POST /dashboard/thermostat.
+func (s *Server) thermostatApply(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.interactiveDevice(w, r); !ok {
+		return
+	}
+	th, ok := s.thermostatProviderOr503(w)
+	if !ok {
+		return
+	}
+	if !s.timerLimiter.allow("thermostat") {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Too many thermostat requests.")
+		return
+	}
+	var req thermostatWriteRequest
+	if !dashboardState(w, r, &req, maxDashboardBody) {
+		return
+	}
+	if req.Mode == "" {
+		writeErr(w, http.StatusBadRequest, "invalid", "A mode is required.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	view, err := th.Apply(ctx, ThermostatWrite{
+		RequestID: req.RequestID, Mode: req.Mode,
+		Target: req.Target, TargetLow: req.TargetLow, TargetHigh: req.TargetHigh,
+	})
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// writeRequestToCalendar validates and converts the wire payload to the
+// provider-facing CalendarWrite. Bounds are RFC3339 for timed and YYYY-MM-DD for
+// all-day events, matching the shared contract.
+func writeRequestToCalendar(req calendarWriteRequest) (CalendarWrite, error) {
+	if strings.TrimSpace(req.Name) == "" {
+		return CalendarWrite{}, errors.New("A name is required.")
+	}
+	start, end, err := parseEventBounds(req.Start, req.End, req.AllDay)
+	if err != nil {
+		return CalendarWrite{}, err
+	}
+	return CalendarWrite{
+		RequestID: req.RequestID, CalendarID: req.CalendarID, Name: req.Name,
+		Description: req.Description, Start: start, End: end, AllDay: req.AllDay, ETag: req.ETag,
+	}, nil
+}
+
+// parseEventBounds parses bounds by shape: all-day events use YYYY-MM-DD with an
+// exclusive end date, timed events use RFC3339 instants.
+func parseEventBounds(start, end string, allDay bool) (time.Time, time.Time, error) {
+	layout := time.RFC3339
+	if allDay {
+		layout = "2006-01-02"
+	}
+	st, err := time.Parse(layout, start)
+	if err != nil {
+		return time.Time{}, time.Time{}, errors.New("Start is not a valid time.")
+	}
+	en, err := time.Parse(layout, end)
+	if err != nil {
+		return time.Time{}, time.Time{}, errors.New("End is not a valid time.")
+	}
+	if !en.After(st) {
+		return time.Time{}, time.Time{}, errors.New("End must be after start.")
+	}
+	return st, en, nil
 }

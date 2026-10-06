@@ -423,6 +423,14 @@ func inputToWire(in EventInput) (*wireEvent, error) {
 		return nil, fmt.Errorf("event: end must be after start")
 	}
 	w := &wireEvent{Summary: in.Name, Description: in.Description}
+	if in.ID != "" {
+		// A caller-supplied deterministic id must be a valid Google event id, so
+		// a retry-safe create never sends an id Google will reject.
+		if len(in.ID) < 5 || len(in.ID) > maxGoogleIDLen || !googleIDRe.MatchString(in.ID) {
+			return nil, fmt.Errorf("event: supplied id %q is not a valid Google event id", in.ID)
+		}
+		w.ID = in.ID
+	}
 	if in.AllDay {
 		w.Start = &wireDateTime{Date: in.Start.Format("2006-01-02")}
 		// Google uses an exclusive end date for all-day events.

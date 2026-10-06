@@ -16,10 +16,12 @@ import (
 	_ "time/tzdata" // zone database for minimal containers
 
 	"edisplay/internal/api"
+	"edisplay/internal/calendar"
 	"edisplay/internal/config"
 	"edisplay/internal/device"
 	"edisplay/internal/hass"
 	"edisplay/internal/render"
+	"edisplay/internal/scribe"
 )
 
 var version = "dev"
@@ -122,6 +124,13 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 		pub = src
 	}
 	srvAPI := api.New(cfg, reg, src, pub, log)
+
+	// Wire the reviewed Calendar and Home Assistant climate providers. This is
+	// opt-in and off by default: with no calendar credential the calendar
+	// section stays an honest unavailable state, and with no HA client the
+	// thermostat section stays unavailable. Nothing here is a device credential.
+	scribeReconciler := wireScribe(log, cfg, srvAPI)
+
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srvAPI.Handler(),
@@ -131,18 +140,29 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 		IdleTimeout:       60 * time.Second,
 	}
 	// Reconcile interactive timers on a slow ticker so a running timer expires
-	// at its deadline independently of any Kindle poll.
+	// at its deadline independently of any Kindle poll. When a Focus Log
+	// reconciler is wired, the same ticker drains each device's durable outbox
+	// into the owned Focus Log calendar.
 	stopReconcile := make(chan struct{})
 	if cfg.Interactive.Enabled {
 		go func() {
 			t := time.NewTicker(15 * time.Second)
 			defer t.Stop()
+			interval := reconcileInterval(cfg)
+			var lastOutbox time.Time
 			for {
 				select {
 				case <-stopReconcile:
 					return
-				case <-t.C:
+				case now := <-t.C:
 					srvAPI.ReconcileAll()
+					if scribeReconciler != nil && now.Sub(lastOutbox) >= interval {
+						lastOutbox = now
+						// One bounded pass per interval; no sleeping inside.
+						ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+						scribeReconciler.RunOnce(ctx)
+						cancel()
+					}
 				}
 			}
 		}()
@@ -166,4 +186,81 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 		return err
 	}
 	return nil
+}
+
+// reconcileInterval is how often the Focus Log outbox is drained. Zero in
+// configuration means the built-in default of 60s; the reconciler never sleeps
+// itself, the caller controls cadence.
+func reconcileInterval(cfg *config.Config) time.Duration {
+	if s := cfg.Interactive.ReconcileIntervalSeconds; s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 60 * time.Second
+}
+
+// wireScribe builds the optional Calendar and climate adapters and the Focus Log
+// reconciler, installing the providers on the server. It returns nil when no
+// provider is configured, so the caller skips the outbox pass.
+//
+// Failure discipline: a provider that cannot be constructed fails CLOSED. The
+// calendar credential is validated (scopes, account, file mode) at load; any
+// error leaves the calendar provider unwired rather than half-wired. The
+// thermostat is wired only when Home Assistant itself is configured and a
+// climate entity is named. Neither path ever reads a device key or admin token.
+func wireScribe(log *slog.Logger, cfg *config.Config, srvAPI *api.Server) *scribe.Reconciler {
+	in := cfg.Interactive
+	if !in.Enabled {
+		return nil
+	}
+
+	var calProvider api.CalendarProvider
+	var focus *calendar.FocusLog
+	if in.CalendarCredential != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cc, err := scribe.LoadCalendarCredentials(ctx, scribe.CredentialOptions{
+			Path:            in.CalendarCredential,
+			ClientID:        in.CalendarClientID,
+			ClientSecret:    in.CalendarClientSecret,
+			BaseURL:         in.CalendarAPIBase,
+			ExpectedAccount: in.CalendarAccount,
+		})
+		cancel()
+		if err != nil {
+			log.Error("calendar credential rejected; calendar stays unavailable", "err", err)
+		} else {
+			adapter, aerr := scribe.NewAdapter(cc, scribe.Options{Calendars: in.Calendars, Loc: in.Loc})
+			if aerr != nil {
+				log.Error("calendar adapter could not be built; calendar stays unavailable", "err", aerr)
+			} else {
+				calProvider = adapter
+				focus = calendar.NewFocusLog(cc)
+			}
+		}
+	}
+
+	var thProvider api.ThermostatProvider
+	if in.ClimateEntity != "" && !cfg.HA.Demo && cfg.HA.URL != "" {
+		climate := hass.NewClimate(hass.New(cfg.HA.URL, cfg.HA.Token), in.ClimateEntity)
+		adapter, aerr := scribe.NewAdapter(nil, scribe.Options{Climate: climate, Loc: in.Loc})
+		if aerr != nil {
+			log.Error("climate adapter could not be built; thermostat stays unavailable", "err", aerr)
+		} else {
+			thProvider = adapter
+		}
+	}
+
+	if calProvider != nil || thProvider != nil {
+		srvAPI.SetProviders(calProvider, thProvider)
+	}
+	if focus == nil {
+		// No focus writer means nothing to drain; the reconciler is not started.
+		return nil
+	}
+	rec, err := scribe.NewReconciler(srvAPI, focus, scribe.ReconcilerOptions{Log: log})
+	if err != nil {
+		log.Error("focus reconciler could not be built; Focus Log sync stays off", "err", err)
+		return nil
+	}
+	log.Info("focus log reconciler enabled", "interval", reconcileInterval(cfg).String())
+	return rec
 }
