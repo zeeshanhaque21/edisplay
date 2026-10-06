@@ -317,13 +317,38 @@ func splitScopes(tok *oauth2.Token) ([]string, error) {
 	return strings.Fields(raw), nil
 }
 
+// writeToken writes the credential with O_CREATE|O_EXCL at 0600 so the write
+// itself refuses to touch an existing path or a symlink, rather than relying on
+// the caller's earlier stat. An existing file's contents and mode are never
+// changed. On a write error, only a file this call actually created is removed
+// (verified by inode identity), so a pre-existing user file is never deleted
+// and the original error is never masked.
 func writeToken(path string, tf tokenFile) error {
 	b, err := json.MarshalIndent(tf, "", "  ")
 	if err != nil {
 		return err
 	}
-	// 0600: the file carries a refresh token and must stay operator-only.
-	return os.WriteFile(path, b, 0o600)
+	// O_EXCL: fail if the path exists (including a symlink), so an existing
+	// credential is never truncated or re-chmodded.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, werr := f.Write(b); werr != nil {
+		// Remove only the file we just created, so a raced pre-existing file is
+		// not deleted. Verify identity via os.SameFile before removing. The
+		// original write error is always what we return.
+		created, statErr := f.Stat()
+		_ = f.Close()
+		if statErr == nil {
+			if cur, curErr := os.Stat(path); curErr == nil && os.SameFile(created, cur) {
+				_ = os.Remove(path)
+			}
+		}
+		return werr
+	}
+	// 0600 is applied by O_CREATE on creation; the mode is already correct.
+	return f.Close()
 }
 
 func randomState() string {
