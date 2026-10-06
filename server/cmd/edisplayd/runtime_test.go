@@ -1,0 +1,538 @@
+package main
+
+// Runtime wiring tests for the interactive Scribe dashboard. These exercise the
+// REAL startup path (buildRuntime, the same seam run() uses) and then drive the
+// resulting providers through the real authenticated HTTP API, so an untested
+// wiring seam cannot pass. They use fakes only: a fake Home Assistant and a fake
+// Google Calendar over httptest, plus a protected (0600) temp file holding a
+// synthetic token. No live provider, credential or device is ever contacted.
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"edisplay/internal/config"
+	"edisplay/internal/device"
+	"edisplay/internal/hass"
+)
+
+// --- fake Home Assistant -------------------------------------------------
+
+// fakeHA is a minimal Home Assistant fake that records climate service calls so
+// a test can assert exactly how many physical writes were issued.
+type fakeHA struct {
+	mu       sync.Mutex
+	calls    int
+	state    string
+	temp     float64
+	failRead bool
+	srv      *httptest.Server
+}
+
+func newFakeHA(t *testing.T) *fakeHA {
+	t.Helper()
+	f := &fakeHA{state: "heat", temp: 20}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/states/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.failRead {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, map[string]any{
+			"entity_id": "climate.thermostat",
+			"state":     f.state,
+			"attributes": map[string]any{
+				"temperature":         f.temp,
+				"current_temperature": 21.0,
+				"hvac_modes":          []string{"off", "heat", "cool"},
+				"min_temp":            10.0,
+				"max_temp":            30.0,
+				"target_temp_step":    0.5,
+				"supported_features":  1, // FeatureTargetTemperature
+			},
+			"last_updated": time.Now().UTC().Format(time.RFC3339),
+		})
+	})
+	mux.HandleFunc("/api/services/climate/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.calls++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if s, ok := body["hvac_mode"].(string); ok && s != "" {
+			f.state = s
+		}
+		if v, ok := body["temperature"].(float64); ok {
+			f.temp = v
+		}
+		f.mu.Unlock()
+		writeJSONStatus(w, http.StatusOK, []any{})
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeHA) callsCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// --- fake Google Calendar ------------------------------------------------
+
+type fakeEvent struct {
+	ID          string `json:"id"`
+	Summary     string `json:"summary"`
+	Description string `json:"description"`
+	Start       struct {
+		Date    string `json:"date"`
+		DateTime string `json:"dateTime"`
+	} `json:"start"`
+	End struct {
+		Date     string `json:"date"`
+		DateTime string `json:"dateTime"`
+	} `json:"end"`
+}
+
+type fakeGoogle struct {
+	mu     sync.Mutex
+	events map[string]fakeEvent
+	srv    *httptest.Server
+}
+
+func newFakeGoogle(t *testing.T) *fakeGoogle {
+	t.Helper()
+	f := &fakeGoogle{events: map[string]fakeEvent{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/calendars/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		switch r.Method {
+		case http.MethodPost:
+			var body fakeEvent
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if id := idFromPath(r.URL.Path); id != "" && body.ID == "" {
+				body.ID = id
+			}
+			if _, exists := f.events[body.ID]; exists {
+				writeJSONStatus(w, http.StatusConflict, map[string]any{
+					"error": map[string]any{"code": 409, "message": "duplicate"},
+				})
+				return
+			}
+			f.events[body.ID] = body
+			writeJSONStatus(w, http.StatusOK, body)
+		case http.MethodGet:
+			if id := idFromPath(r.URL.Path); id != "" {
+				ev, ok := f.events[id]
+				if !ok {
+					writeJSONStatus(w, http.StatusNotFound, map[string]any{
+						"error": map[string]any{"code": 404, "message": "not found"},
+					})
+					return
+				}
+				writeJSONStatus(w, http.StatusOK, ev)
+				return
+			}
+			items := []fakeEvent{}
+			for _, ev := range f.events {
+				items = append(items, ev)
+			}
+			writeJSONStatus(w, http.StatusOK, map[string]any{"items": items})
+		}
+	})
+	mux.HandleFunc("/users/me/calendarList", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONStatus(w, http.StatusOK, map[string]any{"items": []map[string]any{
+			{"id": "primary", "summary": "Primary", "accessRole": "owner", "primary": true},
+		}})
+	})
+	mux.HandleFunc("/users/me/calendarList/", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/users/me/calendarList/")
+		if id == "" || id == "primary" {
+			writeJSONStatus(w, http.StatusOK, map[string]any{
+				"id": "primary", "summary": "Primary", "accessRole": "owner", "primary": true,
+			})
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, map[string]any{"id": id, "summary": id, "accessRole": "owner"})
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGoogle) insertCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.events)
+}
+
+func (f *fakeGoogle) eventByID(id string) (fakeEvent, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ev, ok := f.events[id]
+	return ev, ok
+}
+
+func idFromPath(p string) string {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	for i, s := range parts {
+		if s == "events" && i+1 < len(parts) {
+			return parts[i+1]
+		}
+	}
+	return ""
+}
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// --- config fixtures -----------------------------------------------------
+
+// runtimeYAML builds a config fixture. %s is the data dir, %s the HA URL, %s
+// the calendar block (empty keeps calendar absent). Token files are real
+// protected temp files created by the test.
+const runtimeYAML = `
+listen: "127.0.0.1:0"
+data_dir: %q
+admin_token: ""
+default_profile: scribe
+homeassistant:
+  demo: false
+  url: %s
+  token: fake-ha-token
+  publish_telemetry: false
+interactive:
+  enabled: true
+  devices: [scribe]
+  timezone: UTC
+  climate_entity: climate.thermostat
+  calendars: [primary]
+  focus_minutes: 25
+  break_minutes: 5
+  tracker_check_ins: false
+%s
+devices:
+  - id: scribe
+    mac: "AA:BB:CC:DD:EE:10"
+    api_key: scribe-key-123456
+    profile: scribe
+    playlist: [home]
+screens:
+  home: {root: {type: text, text: hi}}
+`
+
+// newRuntimeEnv builds the real runtime over fakes and returns a started
+// httptest server wrapping the real handler. calendarBlock is spliced into the
+// config; pass "" for "calendar absent".
+func newRuntimeEnv(t *testing.T, haURL, calendarBlock string) (string, *fakeGoogle) {
+	t.Helper()
+	dir := t.TempDir()
+	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock)
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	reg, err := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{
+		Auto: cfg.AutoRegister, DefaultProfile: cfg.DefaultProfile, DefaultPlaylist: cfg.DefaultPlaylist,
+		DefaultRefresh: cfg.DefaultRefresh, ProfileOK: func(n string) bool { _, ok := cfg.AllProfiles[n]; return ok },
+	})
+	if err != nil {
+		t.Fatalf("device.Open: %v", err)
+	}
+	srvAPI, rec, err := buildRuntime(cfg, reg, hass.Demo{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildRuntime: %v", err)
+	}
+	_ = rec
+	srv := httptest.NewServer(srvAPI.Handler())
+	t.Cleanup(srv.Close)
+	return srv.URL, nil
+}
+
+// writeToken writes a protected (0600) fake calendar token file. The token is
+// synthetic; no real credential is read or written. It carries the exact
+// Calendar-only scope set the runtime requires, so the credential load fails
+// only for the reasons a test intends.
+func writeToken(t *testing.T, dir string) string {
+	t.Helper()
+	p := filepath.Join(dir, "calendar-token.json")
+	body := `{"access_token":"fake-access","refresh_token":"fake-refresh","token_type":"Bearer","expiry":"2999-01-01T00:00:00Z","scopes":["https://www.googleapis.com/auth/calendar.events.owned","https://www.googleapis.com/auth/calendar.calendarlist.readonly","https://www.googleapis.com/auth/calendar.app.created"]}`
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	return p
+}
+
+const calendarBlock = `  calendar_credential: %q
+  calendar_client_id: fake-client
+  calendar_client_secret: fake-secret
+  calendar_api_base: %q`
+
+// --- API driver ----------------------------------------------------------
+
+// dashReq issues one authenticated dashboard request over the real handler
+// using the device key header the interactive routes require.
+func dashReq(t *testing.T, base, method, path, key, body string) (int, map[string]any) {
+	t.Helper()
+	req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
+	if key != "" {
+		req.Header.Set("Access-Token", key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	var out map[string]any
+	if len(b) > 0 {
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("decode %s %s: %v (%s)", method, path, err, b)
+		}
+	}
+	return resp.StatusCode, out
+}
+
+const scribeKey = "scribe-key-123456"
+
+// --- F1: climate-only startup must serve thermostat ----------------------
+
+// TestRuntimeClimateOnlyServesThermostat is the F1 red sample. It builds the
+// real runtime providers with ONLY a climate entity configured (no calendar
+// credential) and drives the real authenticated thermostat read and apply
+// routes. Before the fix, NewAdapter(nil, ...) rejects the calendar-less
+// adapter and every thermostat route is an honest 503.
+func TestRuntimeClimateOnlyServesThermostat(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "") // no calendar block
+
+	// The dashboard read must report the thermostat as available, not
+	// unavailable, and the apply must reach HA.
+	code, dash := dashReq(t, base, http.MethodGet, "/api/dashboard", scribeKey, "")
+	if code != http.StatusOK {
+		t.Fatalf("dashboard GET = %d", code)
+	}
+	th, _ := dash["thermostat"].(map[string]any)
+	if th == nil {
+		t.Fatalf("dashboard GET has no thermostat section: %v", dash)
+	}
+	if th["status"] == "unavailable" {
+		t.Fatalf("thermostat unavailable in climate-only config: %v", th)
+	}
+
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey,
+		`{"request_id":"rc-1","mode":"heat","target":22}`)
+	if code != http.StatusOK {
+		t.Fatalf("thermostat apply = %d body=%v", code, out)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA service calls = %d, want exactly 1", ha.callsCount())
+	}
+}
+
+// TestRuntimeNeitherSourceIsUnavailable proves both-absent is an honest 503 and
+// neither a nil panic nor a phony success.
+func TestRuntimeNeitherSourceIsUnavailable(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+	// Note: this env still has climate_entity set. Build a separate env with no
+	// climate entity to prove the neither case.
+	dir := t.TempDir()
+	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "")
+	y = strings.Replace(y, "climate_entity: climate.thermostat", "climate_entity: \"\"", 1)
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	reg, err := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{
+		Auto: cfg.AutoRegister, DefaultProfile: cfg.DefaultProfile, DefaultPlaylist: cfg.DefaultPlaylist,
+		DefaultRefresh: cfg.DefaultRefresh, ProfileOK: func(n string) bool { _, ok := cfg.AllProfiles[n]; return ok },
+	})
+	if err != nil {
+		t.Fatalf("device.Open: %v", err)
+	}
+	srvAPI, rec, err := buildRuntime(cfg, reg, hass.Demo{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildRuntime: %v", err)
+	}
+	if rec != nil {
+		t.Fatalf("reconciler should be nil with no provider")
+	}
+	srv := httptest.NewServer(srvAPI.Handler())
+	t.Cleanup(srv.Close)
+	_ = base
+
+	code, _ := dashReq(t, srv.URL, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"n-1","mode":"heat"}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("no-provider thermostat = %d, want 503", code)
+	}
+}
+
+// TestRuntimeDisabledInteractiveNoProvider proves interactive.enabled=false
+// installs nothing and never calls HA.
+func TestRuntimeDisabledInteractiveNoProvider(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "")
+	y = strings.Replace(y, "enabled: true", "enabled: false", 1)
+	cfg, err := config.Parse([]byte(y))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	reg, err := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{
+		Auto: cfg.AutoRegister, DefaultProfile: cfg.DefaultProfile, DefaultPlaylist: cfg.DefaultPlaylist,
+		DefaultRefresh: cfg.DefaultRefresh, ProfileOK: func(n string) bool { _, ok := cfg.AllProfiles[n]; return ok },
+	})
+	if err != nil {
+		t.Fatalf("device.Open: %v", err)
+	}
+	srvAPI, rec, err := buildRuntime(cfg, reg, hass.Demo{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildRuntime: %v", err)
+	}
+	if rec != nil {
+		t.Fatalf("reconciler should be nil when interactive is disabled")
+	}
+	srv := httptest.NewServer(srvAPI.Handler())
+	t.Cleanup(srv.Close)
+	code, _ := dashReq(t, srv.URL, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"d-1","mode":"heat"}`)
+	// With interactive disabled the device is not allowlisted, so the route is
+	// forbidden (403) rather than leaking that the feature exists. Either way it
+	// is never a provider call.
+	if code != http.StatusForbidden {
+		t.Fatalf("disabled interactive thermostat = %d, want 403", code)
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA called %d times with interactive disabled", ha.callsCount())
+	}
+}
+
+// TestRuntimeInvalidCalendarCredentialKeepsClimate proves F1's fail-closed
+// discipline: a rejected calendar credential must NOT disable an otherwise
+// valid climate provider.
+func TestRuntimeInvalidCalendarCredentialKeepsClimate(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing-token.json") // never created
+	block := fmt.Sprintf(calendarBlock, missing, "http://example.invalid")
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	// Thermostat still works.
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey,
+		`{"request_id":"ic-1","mode":"heat","target":21}`)
+	if code != http.StatusOK {
+		t.Fatalf("thermostat apply = %d body=%v, want 200", code, out)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA service calls = %d, want exactly 1", ha.callsCount())
+	}
+	// Calendar is an honest 503, never a phony success.
+	code, _ = dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey,
+		`{"request_id":"ic-2","calendar_id":"primary","name":"x","start":"2026-01-01T10:00:00Z","end":"2026-01-01T11:00:00Z"}`)
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("calendar create with rejected credential = %d, want 503", code)
+	}
+}
+
+// --- F2: changed-body calendar create replay must 409, not fake success ---
+
+// TestRuntimeCalendarCreateChangedBodyConflicts drives the real calendar create
+// route twice with the same request_id but different content. The first create
+// succeeds; the second must be a 409, not a 200 carrying the first event's
+// title. A same-body retry stays a safe 200 with exactly one remote insert.
+func TestRuntimeCalendarCreateChangedBodyConflicts(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	body := `{"request_id":"cr-1","calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("first create = %d body=%v", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after first create = %d, want 1", fg.insertCount())
+	}
+
+	// Same request_id, SAME body: safe idempotent replay, still 200, one insert.
+	code, out = dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("same-body replay = %d body=%v, want 200", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after same-body replay = %d, want 1 (no duplicate)", fg.insertCount())
+	}
+
+	// Same request_id, DIFFERENT body: must be a conflict, not a silent success.
+	changed := `{"request_id":"cr-1","calendar_id":"primary","name":"Beta-DIFFERENT","start":"2026-02-01T12:00:00Z","end":"2026-02-01T13:00:00Z"}`
+	code, out = dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, changed)
+	if code != http.StatusConflict {
+		t.Fatalf("changed-body replay = %d body=%v, want 409", code, out)
+	}
+	if name, _ := out["name"].(string); name == "Alpha" {
+		t.Fatalf("changed-body replay returned the FIRST event as success: %v", out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after changed-body replay = %d, want 1 (no duplicate)", fg.insertCount())
+	}
+}
+
+// --- F3: ambiguous thermostat retry must not repeat the HA write ----------
+
+// TestRuntimeThermostatRetrySameBodyNoRepeatWrite proves a same request_id
+// retry with the same target does not issue a second HA service call.
+func TestRuntimeThermostatRetrySameBodyNoRepeatWrite(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	body := `{"request_id":"th-1","mode":"heat","target":22}`
+	code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("first apply = %d", code)
+	}
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("retry apply = %d body=%v, want 200 cached", code, out)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA service calls = %d after identical retry, want exactly 1", ha.callsCount())
+	}
+}
+
+// TestRuntimeThermostatChangedBodyConflicts proves the same request_id with a
+// different target is a 409 and never a second HA write.
+func TestRuntimeThermostatChangedBodyConflicts(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"th-2","mode":"heat","target":22}`)
+	if code != http.StatusOK {
+		t.Fatalf("first apply = %d", code)
+	}
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"th-2","mode":"cool","target":25}`)
+	if code != http.StatusConflict {
+		t.Fatalf("changed-body apply = %d body=%v, want 409", code, out)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA service calls = %d after changed-body retry, want exactly 1", ha.callsCount())
+	}
+}

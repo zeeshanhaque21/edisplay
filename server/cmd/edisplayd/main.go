@@ -119,17 +119,10 @@ func run(log *slog.Logger, cfgPath string, checkOnly bool) error {
 		return err
 	}
 
-	var pub api.Publisher
-	if cfg.HA.PublishTelemetry && !cfg.HA.Demo && cfg.HA.URL != "" {
-		pub = src
+	srvAPI, scribeReconciler, err := buildRuntime(cfg, reg, src, log)
+	if err != nil {
+		return err
 	}
-	srvAPI := api.New(cfg, reg, src, pub, log)
-
-	// Wire the reviewed Calendar and Home Assistant climate providers. This is
-	// opt-in and off by default: with no calendar credential the calendar
-	// section stays an honest unavailable state, and with no HA client the
-	// thermostat section stays unavailable. Nothing here is a device credential.
-	scribeReconciler := wireScribe(log, cfg, srvAPI)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -198,15 +191,40 @@ func reconcileInterval(cfg *config.Config) time.Duration {
 	return 60 * time.Second
 }
 
+// buildRuntime constructs the HTTP server and, when configured, the interactive
+// Scribe providers and Focus Log reconciler. It is the single seam run() calls,
+// so the runtime wiring is exercised by tests over the real server and routes.
+//
+// The calendar and climate sources are INDEPENDENT opt-ins. A configured climate
+// entity wires the thermostat even when no calendar credential exists (the
+// documented example config), and a rejected calendar credential never disables
+// an otherwise valid climate provider. A nil provider stays an honest
+// unavailable section, never a fabricated success. Nothing here reads or emits a
+// device key, admin token or provider credential.
+func buildRuntime(cfg *config.Config, reg *device.Registry, src dataSource, log *slog.Logger) (*api.Server, *scribe.Reconciler, error) {
+	srvAPI := api.New(cfg, reg, src, publisher(src, cfg), log)
+	rec := wireScribe(log, cfg, srvAPI)
+	return srvAPI, rec, nil
+}
+
+// publisher returns the telemetry publisher only when HA is a real source.
+func publisher(src dataSource, cfg *config.Config) api.Publisher {
+	if cfg.HA.PublishTelemetry && !cfg.HA.Demo && cfg.HA.URL != "" {
+		return src
+	}
+	return nil
+}
+
 // wireScribe builds the optional Calendar and climate adapters and the Focus Log
 // reconciler, installing the providers on the server. It returns nil when no
 // provider is configured, so the caller skips the outbox pass.
 //
-// Failure discipline: a provider that cannot be constructed fails CLOSED. The
-// calendar credential is validated (scopes, account, file mode) at load; any
-// error leaves the calendar provider unwired rather than half-wired. The
-// thermostat is wired only when Home Assistant itself is configured and a
-// climate entity is named. Neither path ever reads a device key or admin token.
+// Failure discipline: each source fails CLOSED and INDEPENDENTLY. The calendar
+// credential is validated (scopes, account, file mode) at load; any error leaves
+// the calendar provider unwired rather than half-wired, and does NOT disable the
+// thermostat. The thermostat is wired only when Home Assistant itself is
+// configured and a climate entity is named. Neither path ever reads a device key
+// or admin token.
 func wireScribe(log *slog.Logger, cfg *config.Config, srvAPI *api.Server) *scribe.Reconciler {
 	in := cfg.Interactive
 	if !in.Enabled {
@@ -238,6 +256,8 @@ func wireScribe(log *slog.Logger, cfg *config.Config, srvAPI *api.Server) *scrib
 		}
 	}
 
+	// The climate provider is INDEPENDENT of the calendar source. A nil calendar
+	// client is accepted here: the adapter serves the thermostat on its own.
 	var thProvider api.ThermostatProvider
 	if in.ClimateEntity != "" && !cfg.HA.Demo && cfg.HA.URL != "" {
 		climate := hass.NewClimate(hass.New(cfg.HA.URL, cfg.HA.Token), in.ClimateEntity)

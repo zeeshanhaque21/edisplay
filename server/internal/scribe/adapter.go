@@ -28,6 +28,12 @@ import (
 	"edisplay/internal/hass"
 )
 
+// errCalendarNotConfigured is returned by the calendar methods of an adapter
+// built without a calendar client (climate-only). The API maps an unmapped
+// provider error to an honest 503, so a missing calendar never looks like a
+// client error or a fabricated success.
+var errCalendarNotConfigured = errors.New("scribe: calendar is not configured")
+
 // Calendar is the slice of calendar.Client the Adapter uses. It is an interface
 // so tests can drive the adapter over a fake HTTP transport without a live
 // Google server.
@@ -81,9 +87,14 @@ type Options struct {
 }
 
 // NewAdapter returns an Adapter over the given calendar client and options.
+//
+// Either source may be absent: a nil calendar client yields an adapter that
+// serves only the thermostat, and a nil Climate yields an adapter that serves
+// only the calendar. At least one must be present, otherwise there is nothing to
+// serve and the call is an error.
 func NewAdapter(cal Calendar, opt Options) (*Adapter, error) {
-	if cal == nil {
-		return nil, errors.New("scribe: a calendar client is required")
+	if cal == nil && opt.Climate == nil {
+		return nil, errors.New("scribe: a calendar client or a climate source is required")
 	}
 	allowed := make(map[string]bool, len(opt.Calendars))
 	order := make([]string, 0, len(opt.Calendars))
@@ -117,6 +128,9 @@ func NewAdapter(cal Calendar, opt Options) (*Adapter, error) {
 // allowlisted calendars only, with each calendar's server-side role resolved
 // from the account (so a READER calendar is reported read-only).
 func (a *Adapter) Events(ctx context.Context) (any, error) {
+	if a.cal == nil {
+		return nil, errCalendarNotConfigured
+	}
 	cals, err := a.cal.ListCalendars(ctx)
 	if err != nil {
 		return nil, err
@@ -168,6 +182,9 @@ func (a *Adapter) Events(ctx context.Context) (any, error) {
 // forbidden conflict the API maps to 403; the event's plain-text description is
 // included.
 func (a *Adapter) Event(ctx context.Context, calendarID, eventID string) (any, error) {
+	if a.cal == nil {
+		return nil, errCalendarNotConfigured
+	}
 	if !a.allowed[calendarID] {
 		return nil, fmt.Errorf("%w: calendar is not allowed", dashboard.ErrForbidden)
 	}
@@ -187,6 +204,9 @@ func (a *Adapter) Event(ctx context.Context, calendarID, eventID string) (any, e
 // carries a request id, a deterministic event id is derived from it so a retry
 // after an ambiguous transport failure cannot create a second event.
 func (a *Adapter) CreateEvent(ctx context.Context, req api.CalendarWrite) (any, error) {
+	if a.cal == nil {
+		return nil, errCalendarNotConfigured
+	}
 	if !a.allowed[req.CalendarID] {
 		return nil, fmt.Errorf("%w: calendar is not allowed", dashboard.ErrForbidden)
 	}
@@ -225,6 +245,9 @@ func (a *Adapter) CreateEvent(ctx context.Context, req api.CalendarWrite) (any, 
 // conflict rather than a silent overwrite. The event id comes from the URL; the
 // body's calendar id selects the calendar.
 func (a *Adapter) UpdateEvent(ctx context.Context, eventID string, req api.CalendarWrite) (any, error) {
+	if a.cal == nil {
+		return nil, errCalendarNotConfigured
+	}
 	if !a.allowed[req.CalendarID] {
 		return nil, fmt.Errorf("%w: calendar is not allowed", dashboard.ErrForbidden)
 	}
@@ -251,6 +274,9 @@ func (a *Adapter) UpdateEvent(ctx context.Context, eventID string, req api.Calen
 // DeleteEvent implements api.CalendarProvider. It re-checks the write role
 // freshly and deletes with the caller's If-Match ETag.
 func (a *Adapter) DeleteEvent(ctx context.Context, calendarID, eventID, etag string) error {
+	if a.cal == nil {
+		return errCalendarNotConfigured
+	}
 	if !a.allowed[calendarID] {
 		return fmt.Errorf("%w: calendar is not allowed", dashboard.ErrForbidden)
 	}
