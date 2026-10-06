@@ -14,12 +14,12 @@
         "winMargin": "1.5 mm",
         "showRef": true,
         "explode": false,
-        "rstPlus": true,
+        "rstPlus": false,
         "rstOut": true,
         "removeHeader": true
       },
       "name": "edisplayCase",
-      "featureId": "FUdNIDWf9kz5UCn_180"
+      "featureId": "FZBlmAxJAaqTUTZ_180"
     }
   },
   "did": "ac1dc627de1a42709f4c168a",

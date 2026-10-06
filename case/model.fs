@@ -17,11 +17,11 @@ import(path : "onshape/std/geometry.fs", version : "2641.0");
 //                                     I2C connector on the opposite edge; header pads 8.2 mm from the USB end, 2.54 pitch.
 //  TP4056 module listing/datasheet:   26.3 x 17.1, 1 mm PCB, micro-USB at one end; layout from the Handsontec datasheet
 //  Amazon listing:                    battery 25 x 10 x 42
+//  Reset switch edge: in the supplied STEP the USB-C end is at +Z and the switch at +X; with the parts facing +Z and USB at
+//  -X that puts the switch on the -Y edge (rstPlus = false). This assumes the STEP is not mirrored.
 // NOT VERIFIED:
-//  Which long edge carries the reset switch (the Wemos STEP and Wemos's drawing put it on one side, the product photos on
-//  the other; the "+Y side" switch below follows the photos). Also: where the switch's plunger rests inside its slot (the
-//  STEP has no plunger), glass centred on the board, active area centred on the glass, TP4056 height 3.3 above the board,
-//  tact switch 6 x 6 x 3.5 body + 0.8 actuator.
+//  Where the switch's plunger rests inside its slot (the STEP has no plunger), glass centred on the board, active area
+//  centred on the glass, TP4056 height 3.3 above the board, tact switch 6 x 6 x 3.5 body + 0.8 actuator.
 
 const mm = millimeter;
 
@@ -264,7 +264,7 @@ export const edisplayCase = defineFeature(function(context is Context, id is Id,
         annotation { "Name" : "Reset switch is on the +Y side of the Wemos" }
         definition.rstPlus is boolean;
 
-        annotation { "Name" : "Remove the WeAct pin header (wires are soldered straight to the board)" }
+        annotation { "Name" : "Remove the WeAct pin header (wires are soldered straight to the board)", "Default" : true }
         definition.removeHeader is boolean;
 
         annotation { "Name" : "Show reference parts" }

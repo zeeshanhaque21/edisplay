@@ -31,7 +31,7 @@ Buttons:
 - **Reset button.**
   A flex tab in the long wall near the USB end, with a bar-shaped nub that reaches through the slot in the Wemos's side-actuated reset switch.
   The nub stops 0.6 mm short of the opening, so assembly tolerance cannot hold the switch pressed.
-  The `rstPlus` parameter picks which long side carries it (see "assumed" below).
+  The `rstPlus` parameter picks which long side carries it (default off, matching the Wemos STEP).
 
 Inside the back bay, from the panel outward:
 
@@ -56,7 +56,7 @@ The rails are 1.8 mm thick and the lid's lip is only 2.4 mm deep so the boards s
 | **Active area is centred on the glass** | | **Assumed.** The window is 1.5 mm larger than the active area on every side to allow for error. If the picture looks off-centre, change `winMargin` or shift the window. |
 | **Gap between glass and board** | 0.5 mm | **Assumed** (foam). It sets how tall the posts' shoulders are. |
 | Wemos D1 mini v4 | 33.5 x 25.5 x 1.0 mm board, USB-C 9.64 wide and 3.15 above the board, reset switch 6.33 x 3.69 x 2.5 mm with a 5.7 mm slot open toward its edge | Measured from the Wemos STEP supplied with the Amazon listing |
-| **Which long edge carries the reset switch** | | **Not verified.** The STEP, Wemos's drawing and the product photos disagree. The default follows the photos. If your board has it on the other side, deploy with `-p rstPlus=false`. |
+| Which long edge carries the reset switch | -Y, with the parts facing +Z and the USB end at -X | Worked out from the Wemos STEP (USB-C at +Z, switch at +X in its frame). Assumes the STEP is not mirrored. If your board turns out to be the other way round, deploy with `-p rstPlus=true`. |
 | **Where the switch's plunger rests in its slot** | | **Assumed.** The STEP has no plunger. The nub aims at the middle of the slot with 0.6 mm to spare. |
 | **TP4056 module** | 26.3 x 17.1 x 1.0 mm, 3.3 mm tall | Length and width from the listing, layout from the Handsontec datasheet. Height **assumed**. |
 | **Tactile switches** | 6 x 6 x 3.5 mm body, 0.8 mm actuator | **Assumed**, the common size. |
@@ -71,7 +71,7 @@ It should print in around an hour (an estimate) and answers the questions that m
   The header stands 8.5 mm tall and would hit the Wemos.
   The model has it removed (`removeHeader`, on by default).
 - Use short flexible wire. There is no room for connectors. See [the wiring guide](../docs/hardware/wiring.md).
-- Check where your Wemos has its reset switch, as described above.
+- Check that your Wemos has its reset switch on the edge the model expects (see the table below).
 - Measure your own TP4056 and tactile switches. If they differ, edit the constants at the top of `model.fs` and redeploy (below).
 - The battery's plug and polarity need checking before anything is connected. See the wiring guide.
 
@@ -100,7 +100,7 @@ The feature has seven parameters: three lengths (wall thickness, clearance aroun
 
 ```sh
 cd case
-onshape deploy model.fs --into ref -p winMargin="1.5 mm" -p rstPlus=true -p removeHeader=true   # rebuild in Onshape
+onshape deploy model.fs --into ref -p winMargin="1.5 mm" -p rstPlus=false -p removeHeader=true   # rebuild in Onshape
 onshape clash ref --only "Case,Ref"                        # prove nothing overlaps
 onshape stl ref stl/ --parts "Case Front,Case Back"        # export
 ```
