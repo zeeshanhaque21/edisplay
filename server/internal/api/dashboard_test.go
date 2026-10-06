@@ -324,3 +324,111 @@ func TestRateLimit(t *testing.T) {
 		t.Fatal("4th attempt should be rate limited")
 	}
 }
+
+// TestExpiryRecoveryWithoutPolling proves a running timer expires at its
+// deadline via the background reconciliation path, not a client read.
+func TestExpiryRecoveryWithoutPolling(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
+	e := setupInteractiveClock(t, clk)
+	key := "scribe-key-123456"
+	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	rev := int64(snap["revision"].(float64))
+	body := fmt.Sprintf(`{"action":"start","revision":%d,"request_id":"s1","name":"Focus"}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, body); code != 200 {
+		t.Fatalf("start = %d %v", code, out)
+	}
+	// Advance past the 25 minute deadline with no client polling at all.
+	clk.t = clk.t.Add(30 * time.Minute)
+	e.api.ReconcileAll()
+	_, snap = e.req(t, "GET", "/api/dashboard", key, "")
+	timer := snap["timer"].(map[string]any)
+	if timer["status"] != "completed" {
+		t.Fatalf("status = %v, want completed", timer["status"])
+	}
+	if int(timer["focused_seconds"].(float64)) != 25*60 {
+		t.Fatalf("focused = %v, want 1500", timer["focused_seconds"])
+	}
+}
+
+// TestTrackersCheckInPersistsAcrossRestart is the required one-tracker
+// check-in persistence smoke through close/reopen and a server restart.
+func TestTrackersCheckInPersistsAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	yaml := fmt.Sprintf(interactiveYAMLNoTracker, dir)
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Interactive.CheckIns = true
+	cfg.Interactive.PromptTime = "20:00"
+	reg, _ := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{Auto: true, DefaultProfile: "og", DefaultPlaylist: []string{"home"}, DefaultRefresh: 900, ProfileOK: func(string) bool { return true }})
+	a := New(cfg, reg, hass.Demo{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := httptest.NewServer(a.Handler())
+	defer srv.Close()
+	e := &ienv{srv: srv, api: a, dataDir: dir}
+	key := "scribe-key-123456"
+
+	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	rev := int64(snap["revision"].(float64))
+	body := fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"spaa","date":"2026-01-02","on_track":true}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/trackers/check-in", key, body); code != 200 {
+		t.Fatalf("check-in = %d %v", code, out)
+	}
+	// Duplicate must not count twice.
+	snap2 := mustDashboard(t, e, key)
+	rev = int64(snap2["revision"].(float64))
+	dup := fmt.Sprintf(`{"request_id":"c2","revision":%d,"tracker_id":"spaa","date":"2026-01-02","on_track":false}`, rev)
+	e.req(t, "POST", "/api/dashboard/trackers/check-in", key, dup)
+
+	// Restart: a fresh server over the same data dir must recover the answer.
+	reg2, _ := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{Auto: true, DefaultProfile: "og", DefaultPlaylist: []string{"home"}, DefaultRefresh: 900, ProfileOK: func(string) bool { return true }})
+	a2 := New(cfg, reg2, hass.Demo{}, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv2 := httptest.NewServer(a2.Handler())
+	defer srv2.Close()
+	e2 := &ienv{srv: srv2, api: a2, dataDir: dir}
+	snap3 := mustDashboard(t, e2, key)
+	items := snap3["trackers"].(map[string]any)["items"].([]any)
+	var spaa map[string]any
+	for _, it := range items {
+		m := it.(map[string]any)
+		if m["id"] == "spaa" {
+			spaa = m
+		}
+	}
+	answers := spaa["answers"].([]any)
+	if len(answers) != 1 || answers[0].(map[string]any)["on_track"] != true {
+		t.Fatalf("spaa answers after restart = %v", answers)
+	}
+}
+
+// interactiveYAMLNoTracker omits the tracker config so a test can enable
+// check-ins explicitly.
+const interactiveYAMLNoTracker = `
+homeassistant: {demo: true}
+data_dir: %s
+interactive:
+  enabled: true
+  devices: [scribe]
+  climate_entity: climate.thermostat
+  calendars: [primary]
+  trackers:
+    - {id: spaa, name: SPAA}
+    - {id: edge, name: Edge}
+    - {id: lying, name: Lying}
+devices:
+  - id: scribe
+    api_key: scribe-key-123456
+    profile: scribe
+    playlist: [home]
+screens:
+  home: {root: {type: text, text: hi}}
+`
+
+func mustDashboard(t *testing.T, e *ienv, key string) map[string]any {
+	t.Helper()
+	code, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	if code != 200 {
+		t.Fatalf("dashboard = %d", code)
+	}
+	return snap
+}
