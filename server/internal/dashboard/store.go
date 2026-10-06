@@ -158,6 +158,41 @@ type State struct {
 	// body. Reusing an id with a different request is a conflict, not a silent
 	// no-op replay. Kept alongside RequestIDs so both survive restart.
 	RequestFingerprints map[string]string `json:"request_fingerprints,omitempty"`
+	// Ops is the durable per-operation ledger for provider mutations (calendar
+	// writes and thermostat applies). A record reserves an intent BEFORE the
+	// remote call, so an ambiguous or restarted intent is never blindly
+	// repeated. Keyed by a scoped operation key that binds the operation name,
+	// the device and the target.
+	Ops map[string]OpRecord `json:"ops,omitempty"`
+}
+
+// OpStatus is the durable lifecycle of one provider mutation.
+type OpStatus string
+
+const (
+	// OpPending means the intent was reserved but no outcome is known yet. A
+	// retry must NOT reissue the remote call; it returns an honest pending
+	// result so the client can inspect state instead of double-writing.
+	OpPending OpStatus = "pending"
+	// OpDone means the remote call succeeded and its result is cached. A retry
+	// with the same fingerprint returns the cached result; a different
+	// fingerprint is a conflict.
+	OpDone OpStatus = "done"
+	// OpUnresolved means the call was made but its outcome could not be
+	// confirmed (transport error after send, or readback/persist failure). A
+	// retry must NOT reissue; it returns an honest unresolved result.
+	OpUnresolved OpStatus = "unresolved"
+)
+
+// OpRecord is one durable operation reservation/result.
+type OpRecord struct {
+	// Fingerprint binds the operation name, the target and the normalized
+	// payload. A reused operation key with a different fingerprint is a
+	// conflict, never a silent replay.
+	Fingerprint string    `json:"fingerprint"`
+	Status      OpStatus  `json:"status"`
+	Result      string    `json:"result,omitempty"` // cached provider result JSON
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // Store owns the state for one interactive device with serialized mutations.
@@ -348,6 +383,12 @@ func cloneState(in State) State {
 		out.RequestFingerprints = make(map[string]string, len(in.RequestFingerprints))
 		for k, v := range in.RequestFingerprints {
 			out.RequestFingerprints[k] = v
+		}
+	}
+	if in.Ops != nil {
+		out.Ops = make(map[string]OpRecord, len(in.Ops))
+		for k, v := range in.Ops {
+			out.Ops[k] = v
 		}
 	}
 	out.Timer.Intervals = append([]Interval(nil), in.Timer.Intervals...)
@@ -982,6 +1023,121 @@ func (s *Store) FailOutbox(id, errMsg string) error {
 		}
 		return nil
 	})
+}
+
+// ---- durable provider-operation ledger ----
+
+// OpDecision is what ReserveOperation tells a caller to do before any remote
+// call. Only Proceed authorizes a physical provider call.
+type OpDecision int
+
+const (
+	// OpProceed means the intent is freshly reserved and the caller may make the
+	// remote call exactly once.
+	OpProceed OpDecision = iota
+	// OpReplayDone means a prior call with the same fingerprint succeeded; the
+	// cached result is returned and no remote call is made.
+	OpReplayDone
+	// OpInFlight means a prior call with the same fingerprint is pending or
+	// unresolved; the caller must NOT reissue. It reports an honest pending or
+	// unresolved result instead.
+	OpInFlight
+)
+
+// ReserveOperation atomically records the intent to perform one provider
+// mutation before any remote I/O. It is the durable reservation the reviewer
+// requires so an ambiguous or restarted intent is never blindly repeated.
+//
+// It classifies a repeated key:
+//   - a new key reserves a pending record and returns (OpProceed, zero, nil);
+//   - an existing DONE record with the same fingerprint returns
+//     (OpReplayDone, cached, nil) and the caller returns the cached result;
+//   - an existing PENDING or UNRESOLVED record with the same fingerprint
+//     returns (OpInFlight, partial, nil) and the caller reports honest
+//     pending/unresolved rather than reissuing;
+//   - any existing record with a DIFFERENT fingerprint is a conflict
+//     (ErrConflict), so a changed body under a reused key never silently
+//     replays a stale result.
+func (s *Store) ReserveOperation(key, fingerprint string) (OpDecision, OpRecord, error) {
+	var decision OpDecision
+	var rec OpRecord
+	err := s.mutate(func(st *State) error {
+		if st.Ops == nil {
+			st.Ops = map[string]OpRecord{}
+		}
+		if prev, ok := st.Ops[key]; ok {
+			if prev.Fingerprint != fingerprint {
+				return fmt.Errorf("%w: operation key reused with a different request", ErrConflict)
+			}
+			switch prev.Status {
+			case OpDone:
+				decision, rec = OpReplayDone, prev
+				return nil
+			default: // pending or unresolved
+				decision, rec = OpInFlight, prev
+				return nil
+			}
+		}
+		rec = OpRecord{Fingerprint: fingerprint, Status: OpPending, UpdatedAt: s.clock()}
+		st.Ops[key] = rec
+		decision = OpProceed
+		return nil
+	})
+	if err != nil {
+		return 0, OpRecord{}, err
+	}
+	return decision, rec, nil
+}
+
+// CompleteOperation records the confirmed result of a reserved operation so a
+// later retry returns it without a second remote call. It fails if the key was
+// never reserved, which would mean the caller skipped the reservation step.
+func (s *Store) CompleteOperation(key, fingerprint, result string) error {
+	return s.mutate(func(st *State) error {
+		prev, ok := st.Ops[key]
+		if !ok {
+			return fmt.Errorf("%w: operation was not reserved", ErrInvalid)
+		}
+		if prev.Fingerprint != fingerprint {
+			return fmt.Errorf("%w: operation fingerprint changed before completion", ErrConflict)
+		}
+		st.Ops[key] = OpRecord{
+			Fingerprint: fingerprint, Status: OpDone, Result: result, UpdatedAt: s.clock(),
+		}
+		return nil
+	})
+}
+
+// MarkUnresolved records that a reserved operation's remote outcome could not be
+// confirmed. A later retry sees this and reports an honest unresolved result
+// instead of reissuing the physical call.
+func (s *Store) MarkUnresolved(key, fingerprint string) error {
+	return s.mutate(func(st *State) error {
+		prev, ok := st.Ops[key]
+		if !ok {
+			return fmt.Errorf("%w: operation was not reserved", ErrInvalid)
+		}
+		if prev.Fingerprint != fingerprint {
+			return fmt.Errorf("%w: operation fingerprint changed", ErrConflict)
+		}
+		if prev.Status == OpDone {
+			return nil // a confirmed result is never downgraded
+		}
+		st.Ops[key] = OpRecord{
+			Fingerprint: fingerprint, Status: OpUnresolved, Result: prev.Result, UpdatedAt: s.clock(),
+		}
+		return nil
+	})
+}
+
+// Operation returns the durable record for a key, if any. It is read-only and
+// takes the lock only to copy, so a caller can inspect state without a remote
+// call.
+func (s *Store) Operation(key string) (OpRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.state.Ops[key]
+	return rec, ok
 }
 
 // ---- helpers ----

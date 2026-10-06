@@ -2,10 +2,13 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -622,7 +625,8 @@ func (s *Server) calendarEvent(w http.ResponseWriter, r *http.Request) {
 
 // calendarCreate handles POST /dashboard/calendar/events.
 func (s *Server) calendarCreate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.interactiveDevice(w, r); !ok {
+	d, ok := s.interactiveDevice(w, r)
+	if !ok {
 		return
 	}
 	cal, ok := s.calendarProviderOr503(w)
@@ -642,19 +646,39 @@ func (s *Server) calendarCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
+	// Durable reservation before any remote call, so a changed-body replay is a
+	// conflict and a same-body retry is a safe replay instead of a false success.
+	res, err := s.reserveOp(d.ID, "calendar.create", req.CalendarID, req.RequestID,
+		hashOpPayload(req.CalendarID, req.Name, req.Description,
+			cw.Start.UTC().Format(time.RFC3339), cw.End.UTC().Format(time.RFC3339), boolStr(cw.AllDay)))
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	if !res.proceed {
+		opReplay(w, res, http.StatusOK)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
 	defer cancel()
 	ev, err := cal.CreateEvent(ctx, cw)
 	if err != nil {
+		// The intent was reserved but no confirmed outcome is known; mark it
+		// unresolved so a retry never blindly reissues the create.
+		s.markOpUnresolved(d.ID, res)
 		providerErr(w, err)
 		return
+	}
+	if b, merr := json.Marshal(ev); merr == nil {
+		s.completeOp(d.ID, res, string(b))
 	}
 	writeJSON(w, http.StatusOK, ev)
 }
 
 // calendarUpdate handles PATCH /dashboard/calendar/events/{id}.
 func (s *Server) calendarUpdate(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.interactiveDevice(w, r); !ok {
+	d, ok := s.interactiveDevice(w, r)
+	if !ok {
 		return
 	}
 	cal, ok := s.calendarProviderOr503(w)
@@ -678,12 +702,28 @@ func (s *Server) calendarUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
-	defer cancel()
-	ev, err := cal.UpdateEvent(ctx, r.PathValue("id"), cw)
+	eventID := r.PathValue("id")
+	res, err := s.reserveOp(d.ID, "calendar.update", req.CalendarID+"/"+eventID, req.RequestID,
+		hashOpPayload(req.CalendarID, eventID, req.ETag, req.Name, req.Description,
+			cw.Start.UTC().Format(time.RFC3339), cw.End.UTC().Format(time.RFC3339), boolStr(cw.AllDay)))
 	if err != nil {
 		providerErr(w, err)
 		return
+	}
+	if !res.proceed {
+		opReplay(w, res, http.StatusOK)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	ev, err := cal.UpdateEvent(ctx, eventID, cw)
+	if err != nil {
+		s.markOpUnresolved(d.ID, res)
+		providerErr(w, err)
+		return
+	}
+	if b, merr := json.Marshal(ev); merr == nil {
+		s.completeOp(d.ID, res, string(b))
 	}
 	writeJSON(w, http.StatusOK, ev)
 }
@@ -691,7 +731,8 @@ func (s *Server) calendarUpdate(w http.ResponseWriter, r *http.Request) {
 // calendarDelete handles DELETE /dashboard/calendar/events/{id}?calendar_id=...
 // with an If-Match ETag.
 func (s *Server) calendarDelete(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.interactiveDevice(w, r); !ok {
+	d, ok := s.interactiveDevice(w, r)
+	if !ok {
 		return
 	}
 	cal, ok := s.calendarProviderOr503(w)
@@ -708,18 +749,38 @@ func (s *Server) calendarDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid", "An If-Match etag is required to delete an event.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
-	defer cancel()
-	if err := cal.DeleteEvent(ctx, calID, r.PathValue("id"), etag); err != nil {
+	eventID := r.PathValue("id")
+	reqID := r.URL.Query().Get("request_id")
+	res, err := s.reserveOp(d.ID, "calendar.delete", calID+"/"+eventID, reqID,
+		hashOpPayload(calID, eventID, etag))
+	if err != nil {
 		providerErr(w, err)
 		return
 	}
+	if !res.proceed {
+		if res.rec.Status == dashboard.OpDone {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeErr(w, http.StatusConflict, "conflict",
+			"An operation with this id is still pending or unresolved; inspect state before retrying.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
+	defer cancel()
+	if err := cal.DeleteEvent(ctx, calID, eventID, etag); err != nil {
+		s.markOpUnresolved(d.ID, res)
+		providerErr(w, err)
+		return
+	}
+	s.completeOp(d.ID, res, `{"deleted":true}`)
 	w.WriteHeader(http.StatusNoContent)
 }
 
 // thermostatApply handles POST /dashboard/thermostat.
 func (s *Server) thermostatApply(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.interactiveDevice(w, r); !ok {
+	d, ok := s.interactiveDevice(w, r)
+	if !ok {
 		return
 	}
 	th, ok := s.thermostatProviderOr503(w)
@@ -738,6 +799,20 @@ func (s *Server) thermostatApply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid", "A mode is required.")
 		return
 	}
+	// Durable reservation before the physical HA write, so a retry after a lost
+	// acknowledgment never issues a second service call. The fingerprint binds
+	// the mode and every setpoint, so the same id with a changed target is a
+	// conflict rather than a blind repeat.
+	res, err := s.reserveOp(d.ID, "thermostat.apply", "climate", req.RequestID,
+		hashOpPayload(req.Mode, fptrStr(req.Target), fptrStr(req.TargetLow), fptrStr(req.TargetHigh)))
+	if err != nil {
+		providerErr(w, err)
+		return
+	}
+	if !res.proceed {
+		opReplay(w, res, http.StatusOK)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), providerTimeout)
 	defer cancel()
 	view, err := th.Apply(ctx, ThermostatWrite{
@@ -745,8 +820,14 @@ func (s *Server) thermostatApply(w http.ResponseWriter, r *http.Request) {
 		Target: req.Target, TargetLow: req.TargetLow, TargetHigh: req.TargetHigh,
 	})
 	if err != nil {
+		// The HA write may have been applied; mark unresolved so a retry never
+		// blindly repeats it. The client inspects state instead.
+		s.markOpUnresolved(d.ID, res)
 		providerErr(w, err)
 		return
+	}
+	if b, merr := json.Marshal(view); merr == nil {
+		s.completeOp(d.ID, res, string(b))
 	}
 	writeJSON(w, http.StatusOK, view)
 }
@@ -787,4 +868,124 @@ func parseEventBounds(start, end string, allDay bool) (time.Time, time.Time, err
 		return time.Time{}, time.Time{}, errors.New("End must be after start.")
 	}
 	return st, en, nil
+}
+
+// --- durable provider-operation guard ---
+
+// opResult is the outcome of reserving a provider operation before any remote
+// call. It is the durable idempotency guard for calendar writes and thermostat
+// applies, closing the false-success and blind-repeat gaps the review found.
+type opResult struct {
+	proceed bool         // true only when the caller may make the remote call now
+	rec     dashboard.OpRecord
+	key     string
+	fp      string
+}
+
+// reserveOp reserves one provider operation for this device. The key binds the
+// device, the operation name, the target and the caller's request id so the same
+// request id cannot collide across devices or operation names. The fingerprint
+// binds the normalized payload so a reused key with a changed body is a
+// conflict. A caller that sends no request id has no durable guard (nothing to
+// key on), which preserves the plain create/update behavior.
+//
+// It returns proceed=true only when the caller may make the remote call now. A
+// replay or in-flight decision is returned with proceed=false, and a conflict is
+// returned as an error the caller maps to 409.
+func (s *Server) reserveOp(deviceID, op, target, requestID, payload string) (*opResult, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return &opResult{proceed: true}, nil // no id to guard on
+	}
+	key := deviceID + "\x00" + op + "\x00" + target + "\x00" + requestID
+	sum := sha256.Sum256([]byte(op + "\x00" + target + "\x00" + requestID + "\x00" + payload))
+	fp := hex.EncodeToString(sum[:])
+
+	st, err := s.DashboardStore(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	dec, rec, err := st.ReserveOperation(key, fp)
+	if err != nil {
+		return nil, err
+	}
+	if dec != dashboard.OpProceed {
+		return &opResult{rec: rec, key: key, fp: fp}, nil
+	}
+	return &opResult{proceed: true, key: key, fp: fp}, nil
+}
+
+// completeOp records the confirmed remote result for a reserved operation.
+func (s *Server) completeOp(deviceID string, res *opResult, resultJSON string) {
+	if res.key == "" {
+		return
+	}
+	st, err := s.DashboardStore(deviceID)
+	if err != nil {
+		return
+	}
+	if err := st.CompleteOperation(res.key, res.fp, resultJSON); err != nil {
+		s.log.Warn("dashboard: complete operation", "err", err)
+	}
+}
+
+// markOpUnresolved records that a reserved operation's remote outcome could not
+// be confirmed, so a retry reports an honest unresolved result rather than
+// reissuing the physical call.
+func (s *Server) markOpUnresolved(deviceID string, res *opResult) {
+	if res.key == "" {
+		return
+	}
+	st, err := s.DashboardStore(deviceID)
+	if err != nil {
+		return
+	}
+	if err := st.MarkUnresolved(res.key, res.fp); err != nil {
+		s.log.Warn("dashboard: mark operation unresolved", "err", err)
+	}
+}
+
+// opReplay writes the decision for an already-known operation: a completed
+// replay returns the cached result, an in-flight/unresolved intent is an honest
+// 409 conflict telling the client to inspect state rather than double-write.
+func opReplay(w http.ResponseWriter, res *opResult, statusOK int) bool {
+	switch res.rec.Status {
+	case dashboard.OpDone:
+		var cached any
+		if err := json.Unmarshal([]byte(res.rec.Result), &cached); err != nil {
+			writeErr(w, http.StatusConflict, "conflict", "A prior operation with this id did not complete; inspect state.")
+			return true
+		}
+		writeJSON(w, statusOK, cached)
+		return true
+	default: // pending or unresolved
+		writeErr(w, http.StatusConflict, "conflict",
+			"An operation with this id is still pending or unresolved; inspect state before retrying.")
+		return true
+	}
+}
+
+// hashOpPayload builds a stable fingerprint for a request payload from the
+// caller-visible fields, so a reordered or re-serialized body still matches
+// while a changed field does not.
+func hashOpPayload(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x1f")))
+	return hex.EncodeToString(sum[:])
+}
+
+// boolStr renders a bool for a fingerprint without importing strconv at call
+// sites.
+func boolStr(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+// fptrStr renders an optional float for a fingerprint, distinguishing "unset"
+// from a set zero so a changed target is detected.
+func fptrStr(f *float64) string {
+	if f == nil {
+		return "-"
+	}
+	return strconv.FormatFloat(*f, 'g', -1, 64)
 }

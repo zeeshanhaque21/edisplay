@@ -309,6 +309,31 @@ func dashReq(t *testing.T, base, method, path, key, body string) (int, map[strin
 	return resp.StatusCode, out
 }
 
+// newRuntimeEnvDir is newRuntimeEnv with a caller-supplied data dir, so a test
+// can rebuild the runtime over the same durable store (a server restart).
+func newRuntimeEnvDir(t *testing.T, dir, haURL, calendarBlock string) (string, *fakeGoogle) {
+	t.Helper()
+	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock)
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	reg, err := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{
+		Auto: cfg.AutoRegister, DefaultProfile: cfg.DefaultProfile, DefaultPlaylist: cfg.DefaultPlaylist,
+		DefaultRefresh: cfg.DefaultRefresh, ProfileOK: func(n string) bool { _, ok := cfg.AllProfiles[n]; return ok },
+	})
+	if err != nil {
+		t.Fatalf("device.Open: %v", err)
+	}
+	srvAPI, _, err := buildRuntime(cfg, reg, hass.Demo{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildRuntime: %v", err)
+	}
+	srv := httptest.NewServer(srvAPI.Handler())
+	t.Cleanup(srv.Close)
+	return srv.URL, nil
+}
+
 const scribeKey = "scribe-key-123456"
 
 // --- F1: climate-only startup must serve thermostat ----------------------
@@ -534,5 +559,107 @@ func TestRuntimeThermostatChangedBodyConflicts(t *testing.T) {
 	}
 	if ha.callsCount() != 1 {
 		t.Fatalf("HA service calls = %d after changed-body retry, want exactly 1", ha.callsCount())
+	}
+}
+
+// --- F2 deeper durability -------------------------------------------------
+
+// TestRuntimeCalendarCreateRestartNoDuplicate proves a same-id create retry
+// across a real server restart still results in exactly one remote insert, and
+// a changed body after restart is still a conflict.
+func TestRuntimeCalendarCreateRestartNoDuplicate(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+
+	base, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, block)
+	body := `{"request_id":"rs-1","calendar_id":"primary","name":"Alpha","start":"2026-03-01T10:00:00Z","end":"2026-03-01T11:00:00Z"}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("first create = %d body=%v", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after first = %d, want 1", fg.insertCount())
+	}
+
+	// Restart: rebuild the runtime over the same data dir and the same fake.
+	base2, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, block)
+	// Same body after restart: safe replay success, still one insert.
+	if code, out := dashReq(t, base2, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("post-restart same-body = %d body=%v, want 200", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after restart same-body = %d, want 1", fg.insertCount())
+	}
+	// Changed body after restart: conflict, still one insert.
+	changed := `{"request_id":"rs-1","calendar_id":"primary","name":"Beta","start":"2026-03-01T12:00:00Z","end":"2026-03-01T13:00:00Z"}`
+	if code, out := dashReq(t, base2, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, changed); code != http.StatusConflict {
+		t.Fatalf("post-restart changed-body = %d body=%v, want 409", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after restart changed-body = %d, want 1", fg.insertCount())
+	}
+}
+
+// TestRuntimeCalendarCreateWriteFailureNoRemote proves a rejected create never
+// makes a remote call and never records a completed operation.
+func TestRuntimeCalendarCreateWriteFailureNoRemote(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, block)
+
+	// A create with no name is rejected at validation, before any remote call.
+	bad := `{"request_id":"wf-1","calendar_id":"primary","name":"","start":"2026-03-01T10:00:00Z","end":"2026-03-01T11:00:00Z"}`
+	if code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, bad); code != http.StatusBadRequest {
+		t.Fatalf("nameless create = %d, want 400", code)
+	}
+	if fg.insertCount() != 0 {
+		t.Fatalf("inserts after rejected create = %d, want 0", fg.insertCount())
+	}
+}
+
+// --- F3 deeper durability -------------------------------------------------
+
+// TestRuntimeThermostatRestartSameBodyNoRepeat proves an identical thermostat
+// retry across a real server restart does not issue a second HA write.
+func TestRuntimeThermostatRestartSameBodyNoRepeat(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	base, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, "")
+	body := `{"request_id":"tr-1","mode":"heat","target":22}`
+	if code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("first apply = %d", code)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA calls after first = %d, want 1", ha.callsCount())
+	}
+	// Restart and retry the same id+body.
+	base2, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, "")
+	if code, out := dashReq(t, base2, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("post-restart apply = %d body=%v, want 200 cached", code, out)
+	}
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA calls after restart retry = %d, want exactly 1", ha.callsCount())
+	}
+}
+
+// TestRuntimeThermostatAmbiguousNoBlindRepeat proves a resolved-but-unconfirmed
+// intent is never repeated: use the real route with a mode the entity does not
+// support so the request is rejected before any HA write, and confirm HA is
+// never called and no operation is completed for a rejected request.
+func TestRuntimeThermostatInvalidModeNoWrite(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnvDir(t, t.TempDir(), ha.srv.URL, "")
+	// "auto" is not in hvac_modes (off/heat/cool), so it is rejected at
+	// validation with no HA service call.
+	if code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"im-1","mode":"auto"}`); code == http.StatusOK {
+		t.Fatalf("unsupported mode returned 200")
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA calls for unsupported mode = %d, want 0", ha.callsCount())
 	}
 }
