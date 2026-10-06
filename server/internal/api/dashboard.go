@@ -61,10 +61,10 @@ type CalendarWrite struct {
 
 // ThermostatWrite is the provider-facing thermostat mutation input.
 type ThermostatWrite struct {
-	RequestID string
-	Mode      string
-	Target    *float64
-	TargetLow *float64
+	RequestID  string
+	Mode       string
+	Target     *float64
+	TargetLow  *float64
 	TargetHigh *float64
 }
 

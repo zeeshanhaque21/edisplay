@@ -67,8 +67,8 @@ func New(cfg *config.Config, reg *device.Registry, data render.Data, pub Publish
 }
 
 const (
-	renderTimeout   = 8 * time.Second
-	maxBody         = 64 << 10
+	renderTimeout    = 8 * time.Second
+	maxBody          = 64 << 10
 	maxDashboardBody = 32 << 10
 )
 
