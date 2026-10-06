@@ -19,3 +19,11 @@ firmware/include/secrets.h
 firmware/platformio_local*.ini
 server/data-dev/
 case/reference/
+
+# Kindle builds, test evidence and local credentials
+kindle/build*/
+kindle/dist/
+kindle/reference/
+kindle/edisplay-kindle/config.ini
+kindle/edisplay-kindle/data/
+kindle/edisplay-kindle/bin/edisplay-kindle

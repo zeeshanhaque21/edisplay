@@ -1,0 +1,9 @@
+{
+  "items": [
+    {
+      "name": "edisplay dashboard",
+      "action": "sh ./bin/launch.sh",
+      "exitmenu": true
+    }
+  ]
+}

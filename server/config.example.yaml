@@ -25,7 +25,7 @@ homeassistant:
   # token: ${HA_TOKEN}      # long-lived token from an ADMIN user (templates and telemetry need admin)
   publish_telemetry: true   # create sensor.edisplay_<device>_battery / _rssi / _last_seen in HA
 
-# Panels beyond the built-ins (weact29, og, nook). levels: 2 or 16. raw: also offer the packed
+# Panels beyond the built-ins (weact29, og, nook, scribe). levels: 2 or 16. raw: also offer the packed
 # 1-bit frame that the ESP firmware streams straight into the panel.
 # profiles:
 #   waveshare42:

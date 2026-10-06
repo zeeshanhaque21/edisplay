@@ -55,7 +55,7 @@ func TestDefaults(t *testing.T) {
 	if len(c.DefaultPlaylist) != 1 || c.DefaultPlaylist[0] != "home" {
 		t.Fatalf("default playlist = %v", c.DefaultPlaylist)
 	}
-	for _, p := range []string{"weact29", "og", "nook"} {
+	for _, p := range []string{"weact29", "og", "nook", "scribe"} {
 		if _, ok := c.AllProfiles[p]; !ok {
 			t.Errorf("missing builtin profile %s", p)
 		}

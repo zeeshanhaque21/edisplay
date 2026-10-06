@@ -1,0 +1,6 @@
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ libgtk2.0-dev libcjson-dev meson ninja-build pkg-config \
+    python3 curl ca-certificates xvfb xauth xdotool imagemagick \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace

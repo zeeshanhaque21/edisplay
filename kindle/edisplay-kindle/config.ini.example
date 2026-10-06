@@ -1,0 +1,4 @@
+# Copy to config.ini on Kindle, then edit values in app Settings.
+base_url=http://192.168.1.10:8080/api
+device_id=AA:BB:CC:DD:EE:03
+api_key=replace-with-a-long-key

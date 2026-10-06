@@ -12,19 +12,18 @@ It draws every screen itself in pure Go, with no headless browser, and ships as 
 | Server | `server/` | Renders screens from Home Assistant data, serves them over the TRMNL protocol, mirrors device battery and signal back into Home Assistant, and hosts the web UI. |
 | Web UI | `/ui/` on the server | Live emulators of every display, a layout editor, an image previewer and pusher, and OTA firmware uploads. See [web UI](docs/web-ui.md). |
 | Publisher | `edisp` (`server/cmd/edisp`) | Push pictures, screenshots or a watched file from your computer to any display. |
-| ESP firmware | `firmware/` | One PlatformIO codebase for ESP32-S3 and ESP8266. Wakes, fetches a packed 1-bit frame, redraws only when it changed, updates itself over the air, deep sleeps. |
 | Nook client | existing project | The NOOK Simple Touch already has a community TRMNL client. Nothing to build, see [the Nook guide](docs/devices/nook-simple-touch.md). |
+| Kindle client | `kindle/edisplay-kindle/` | Native interactive GTK client for jailbroken Kindle Scribe devices. See [the Kindle Scribe guide](docs/devices/kindle-scribe.md). |
 | Deployment | `deploy/` | One command builds the arm64 image and runs it on the server. See [deployment](docs/deployment.md). |
 | Hardware | `docs/hardware/`, `case/` | Wiring diagram for the Wemos, panel and LiPo with USB charging, and an Onshape-built 3D-printable case. |
 | Home Assistant snippets | `ha/` | `rest_command` and automation examples. |
 | Research | `docs/research/` | The protocol, hardware and library findings behind each decision. |
 
-## Hardware supported out of the box
-
 | Device | Profile | Resolution | Colour | Client |
-|---|---|---|---|---|
+|---|---|---:|---|---|
 | WeAct Studio 2.9" e-paper | `weact29`, `weact29_flip` | 296x128 | 1-bit | ESP32-S3 or ESP8266 firmware |
 | NOOK Simple Touch (BNRV300) | `nook` | 600x800 | 16 grays | community Android app |
+| Kindle Scribe | `scribe` | 1860x2480 | 16 grays | native interactive GTK app |
 | TRMNL OG and other 800x480 panels | `og` | 800x480 | 1-bit | official TRMNL firmware |
 | Anything else | custom `profiles:` entry | any | 1-bit or 16 gray | any TRMNL-compatible client |
 
@@ -74,7 +73,7 @@ Read this before you rely on anything.
 | Home Assistant client | Tested against a fake Home Assistant only. Home Assistant is reachable from the container, but the server runs in demo mode until you give it a token. |
 | ESP8266 firmware | Flashed to a Wemos D1 mini over USB. It joined Wi-Fi, registered with the server on moonscape and updated itself over the air from 0.1.2 to 0.1.3 (MD5 verified), all confirmed on its serial log. **Never driven a panel**: nothing was wired to it, so drawing a frame and the deep-sleep wake wire are unverified. |
 | ESP32-S3 firmware | Compiles. Never flashed. |
-| NOOK client | Protocol checked against the client's source. **Not tried on a device.** |
+| Kindle Scribe client | Cross-compiled as ARM EABI5 in Docker. **Not tried on a Scribe.** |
 | Raw frame to panel orientation | Verified against GxEPD2's `drawPixel` source. The `weact29` versus `weact29_flip` choice depends on how you mount the panel. |
 
 ## Layout
@@ -82,6 +81,7 @@ Read this before you rely on anything.
 ```
 server/        Go server (cmd/edisplayd, cmd/edisp, internal/{api,config,device,hass,render,ui})
 firmware/      PlatformIO project (src/main.cpp, include/config.h)
+kindle/        native GTK client and Kindle package
 deploy/        Image build and server install (deploy.sh, compose.yaml, default config)
 case/          3D-printable case: FeatureScript source, STL files, notes
 ha/            Home Assistant example YAML

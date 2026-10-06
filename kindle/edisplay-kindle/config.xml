@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<extension>
+  <information>
+    <name>edisplay Kindle</name>
+    <version>0.1.0</version>
+    <author>edisplay</author>
+    <description>Interactive Home Assistant dashboard for Kindle Scribe.</description>
+  </information>
+  <menus>
+    <menu type="json">menu.json</menu>
+  </menus>
+</extension>

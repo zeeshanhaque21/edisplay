@@ -35,7 +35,7 @@ server/internal/render      layout tree, widgets, text fitting, quantizing, enco
 server/internal/api         TRMNL protocol handlers, admin, image push, OTA firmware, preview
 server/internal/ui          embedded web app (static/, no build step)
 firmware/src/main.cpp       the whole device client
-firmware/include/config.h   pins and tunables
+kindle/edisplay-kindle      native GTK client for jailbroken Scribe
 ```
 
 `render.Data` is the seam between rendering and Home Assistant.

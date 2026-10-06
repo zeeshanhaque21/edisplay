@@ -198,6 +198,20 @@ func TestRawFrameIsNativeSize(t *testing.T) {
 	}
 }
 
+func TestScribeProfile(t *testing.T) {
+	p := profile(t, "scribe")
+	if p.Width != 1860 || p.Height != 2480 || p.Levels != 16 || p.Format != "png" {
+		t.Fatalf("scribe profile = %+v", p)
+	}
+	f, err := Encode(p, image.NewGray(image.Rect(0, 0, p.Width, p.Height)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Ext != "png" || f.ContentType != "image/png" {
+		t.Fatalf("scribe encoding = %s/%s", f.Ext, f.ContentType)
+	}
+}
+
 func TestQuantize16(t *testing.T) {
 	g := image.NewGray(image.Rect(0, 0, 256, 1))
 	for x := 0; x < 256; x++ {
