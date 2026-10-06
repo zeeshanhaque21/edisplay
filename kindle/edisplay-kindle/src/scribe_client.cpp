@@ -803,6 +803,28 @@ class ScribeApp {
     }
     showDashboardPage("Loading dashboard...");
     refreshAsync();
+    // Minute-level refresh: hold the visible countdown and clock current even
+    // when no action fires, and re-fetch so server-owned state stays fresh.
+    g_timeout_add(60000, onTick, this);
+  }
+
+  static gboolean onTick(gpointer data) {
+    ScribeApp* app = static_cast<ScribeApp*>(data);
+    app->tick();
+    return TRUE;
+  }
+
+  void tick() {
+    // Update the persistent strip in place; a full refresh is only requested
+    // when fresh state is wanted and no action is in flight.
+    if (timerLabel_) {
+      gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
+    }
+    if (clockLabel_) {
+      gtk_label_set_text(GTK_LABEL(clockLabel_),
+                         (formatDateLabel(now()) + "  " + formatClock(now())).c_str());
+    }
+    if (!backendBusy_) refreshAsync();
   }
 
  private:
