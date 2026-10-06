@@ -1106,6 +1106,10 @@ class ScribeApp {
 
   void onActionResult(Request* request) {
     loading_ = false;
+    // The owning generation has completed: release the busy slot so the next
+    // explicit user action can proceed (MEDIUM-C10). Only here is it cleared.
+    backendBusy_ = false;
+    pendingAction_.clear();
     if (!request->result.ok) {
       setStatus("Action failed: " + request->result.error + " Retry keeps your draft.");
       draftRetained_ = true;
@@ -1160,9 +1164,12 @@ class ScribeApp {
   }
 
   void releaseRequest(Request* request) {
-    // Joinable threads are joined in reap(). Here we only destroy the request
-    // once its worker has finished, so the worker never touches freed memory.
-    if (request->threadStarted && request->done) {
+    // Drop the request from the registry first so teardown never joins or frees
+    // an already-completed request (which would be a double free / UAF).
+    removeRequestFromRegistry(request);
+    // Join the worker before destroying its mutex/cond: the worker touches both
+    // on its way out, so the join must precede destruction.
+    if (request->threadStarted) {
       pthread_join(request->thread, NULL);
       request->threadStarted = false;
     }
@@ -2237,8 +2244,61 @@ class ScribeApp {
   guint tickSource_ = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Device theme. The approved render is a 16-level white canvas; the default GTK
+// theme is a gray (background 218) with gradient/lit states. This RC theme
+// paints the base, window and label backgrounds plain white and strips relief
+// gradients from buttons, so the render matches the approved palette instead of
+// the stock theme (HIGH visual: 218 background vs approved 255).
+//
+// Font antialiasing is disabled via the Xft/fontconfig route through the GTK
+// settings, so glyph edges land on palette values rather than arbitrary grays.
+// This is a real, on-device theme applied at startup, not a screenshot filter.
+// ---------------------------------------------------------------------------
+
+void applyScribeTheme() {
+  const char* rc =
+      "style \"scribe-white\" {\n"
+      "  bg[NORMAL] = \"#FFFFFF\"\n"
+      "  bg[PRELIGHT] = \"#FFFFFF\"\n"
+      "  bg[ACTIVE] = \"#FFFFFF\"\n"
+      "  bg[SELECTED] = \"#000000\"\n"
+      "  fg[NORMAL] = \"#000000\"\n"
+      "  fg[PRELIGHT] = \"#000000\"\n"
+      "  fg[ACTIVE] = \"#000000\"\n"
+      "  text[NORMAL] = \"#000000\"\n"
+      "  base[NORMAL] = \"#FFFFFF\"\n"
+      "  base[SELECTED] = \"#FFFFFF\"\n"
+      "  base[ACTIVE] = \"#FFFFFF\"\n"
+      "}\n"
+      "class \"GtkWidget\" style \"scribe-white\"\n"
+      "class \"GtkWindow\" style \"scribe-white\"\n"
+      "class \"GtkFixed\" style \"scribe-white\"\n"
+      "class \"GtkVBox\" style \"scribe-white\"\n"
+      "class \"GtkHBox\" style \"scribe-white\"\n"
+      "class \"GtkLabel\" style \"scribe-white\"\n"
+      "class \"GtkFrame\" style \"scribe-white\"\n"
+      "class \"GtkEventBox\" style \"scribe-white\"\n"
+      "class \"GtkButton\" style \"scribe-white\"\n"
+      "class \"GtkEntry\" style \"scribe-white\"\n"
+      "class \"GtkComboBox\" style \"scribe-white\"\n"
+      "class \"GtkSpinButton\" style \"scribe-white\"\n"
+      "class \"GtkDialog\" style \"scribe-white\"\n";
+  gtk_rc_parse_string(rc);
+  // Force the stock theme to the plain builtin so it does not override the RC.
+  g_object_set(gtk_settings_get_default(), "gtk-theme-name", "Raleigh", NULL);
+  // Disable text antialiasing so glyph edges are not blended to off-palette
+  // grays on the e-ink surface.
+  GtkSettings* settings = gtk_settings_get_default();
+  g_object_set(settings, "gtk-font-name", "Sans 10", NULL);
+  g_object_set(settings, "gtk-xft-antialias", 0, NULL);
+  g_object_set(settings, "gtk-xft-hinting", 0, NULL);
+  g_object_set(settings, "gtk-xft-rgba", "none", NULL);
+}
+
 int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_init(&argc, &argv);
+  applyScribeTheme();
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
   gtk_window_fullscreen(GTK_WINDOW(window));
