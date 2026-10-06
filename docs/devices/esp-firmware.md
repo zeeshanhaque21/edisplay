@@ -143,7 +143,7 @@ Over-the-air updates are described [below](#over-the-air-updates).
 
 ## Battery
 
-The firmware reports `Battery-Voltage` only if you wire a divider and set `BATTERY_ADC_PIN` in `config.h`.
+The ESP8266 build reads the battery on `A0` as wired in [the wiring guide](../hardware/wiring.md) (130 kΩ from the cell to `A0`). A reading under 2 V is treated as "no battery wired" and not reported. On the ESP32-S3, set `BATTERY_ADC_PIN` and `BATTERY_DIVIDER` in `config.h`.
 The server estimates a percentage from 3.3 V (empty) to 4.2 V (full), adjustable per device with `battery_min_v` and `battery_max_v`.
 A straight line is a rough estimate for a lithium cell, good enough to see a trend and to alert on low.
 

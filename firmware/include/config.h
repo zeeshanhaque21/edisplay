@@ -38,6 +38,15 @@
 #ifndef EPD_CS
 #define EPD_CS 15  // D8
 #endif
+// Battery sensing as drawn in docs/hardware/wiring.md: BAT+ through 130 kOhm into A0. With the board's own
+// 220 k / 100 k divider that puts 4.5 V at the top of the ADC range. With nothing wired the reading is
+// near 0 V and is ignored (see batteryVolts).
+#ifndef BATTERY_ADC_PIN
+#define BATTERY_ADC_PIN 0
+#endif
+#ifndef BATTERY_FULLSCALE_V
+#define BATTERY_FULLSCALE_V 4.5f
+#endif
 #ifndef PIN_FORGET
 #define PIN_FORGET 5  // D1: button to GND. Hold it, tap RST, keep holding 3 s: forgets Wi-Fi and the server
 #endif

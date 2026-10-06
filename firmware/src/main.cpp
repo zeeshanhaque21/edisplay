@@ -203,10 +203,13 @@ static String deviceId() { return chipMac(); }
 static float batteryVolts() {
 #if BATTERY_ADC_PIN < 0
   return 0;
-#elif defined(ESP8266)
-  return analogRead(A0) / 1023.0f * BATTERY_FULLSCALE_V;
 #else
-  return analogReadMilliVolts(BATTERY_ADC_PIN) / 1000.0f * BATTERY_DIVIDER;
+#if defined(ESP8266)
+  float v = analogRead(A0) / 1023.0f * BATTERY_FULLSCALE_V;
+#else
+  float v = analogReadMilliVolts(BATTERY_ADC_PIN) / 1000.0f * BATTERY_DIVIDER;
+#endif
+  return v < 2.0f ? 0 : v;  // a LiPo is never below 2.5 V: lower means nothing is wired to the pin
 #endif
 }
 
