@@ -65,6 +65,9 @@ var (
 	// ErrInvalid is returned for malformed mutation input; the API maps it to
 	// HTTP 400.
 	ErrInvalid = errors.New("invalid request")
+	// ErrConflict is returned when a request_id is reused with a different
+	// action or body; the API maps it to HTTP 409.
+	ErrConflict = errors.New("conflicting request")
 )
 
 var trackerIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
@@ -147,6 +150,10 @@ type State struct {
 	Trackers    []trackerState `json:"trackers"`
 	// RequestIDs records mutation request ids for idempotency, capped LRU.
 	RequestIDs []string `json:"request_ids"`
+	// RequestFingerprints maps a request id to a stable hash of its action and
+	// body. Reusing an id with a different request is a conflict, not a silent
+	// no-op replay. Kept alongside RequestIDs so both survive restart.
+	RequestFingerprints map[string]string `json:"request_fingerprints,omitempty"`
 }
 
 // Store owns the state for one interactive device with serialized mutations.
@@ -295,6 +302,9 @@ func (s *Store) mutate(fn func(*State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	backup := s.state
+	// Deep-copy so an append to a slice either path mutates cannot corrupt the
+	// rollback snapshot through a shared backing array.
+	s.state = cloneState(s.state)
 	if err := fn(&s.state); err != nil {
 		s.state = backup
 		return err
@@ -306,6 +316,40 @@ func (s *Store) mutate(fn func(*State) error) error {
 	return nil
 }
 
+// cloneState deep-copies the slices and maps whose mutation could otherwise
+// alias a rollback snapshot through shared backing arrays.
+func cloneState(in State) State {
+	out := in
+	out.RecentNames = append([]string(nil), in.RecentNames...)
+	out.Ledger = make([]LedgerEntry, len(in.Ledger))
+	for i, e := range in.Ledger {
+		e.Intervals = append([]Interval(nil), e.Intervals...)
+		out.Ledger[i] = e
+	}
+	out.Outbox = make([]outboxItem, len(in.Outbox))
+	for i, o := range in.Outbox {
+		o.Intervals = append([]Interval(nil), o.Intervals...)
+		out.Outbox[i] = o
+	}
+	out.Trackers = make([]trackerState, len(in.Trackers))
+	for i, t := range in.Trackers {
+		t.Answers = append([]checkIn(nil), t.Answers...)
+		t.PendingDates = append([]string(nil), t.PendingDates...)
+		out.Trackers[i] = t
+	}
+	if in.RequestIDs != nil {
+		out.RequestIDs = append([]string(nil), in.RequestIDs...)
+	}
+	if in.RequestFingerprints != nil {
+		out.RequestFingerprints = make(map[string]string, len(in.RequestFingerprints))
+		for k, v := range in.RequestFingerprints {
+			out.RequestFingerprints[k] = v
+		}
+	}
+	out.Timer.Intervals = append([]Interval(nil), in.Timer.Intervals...)
+	return out
+}
+
 // Reconcile advances time-independent state (timer expiry) without requiring a
 // client to poll. It is safe to call from a background ticker or on restart.
 func (s *Store) Reconcile() error {
@@ -315,27 +359,62 @@ func (s *Store) Reconcile() error {
 	})
 }
 
-func (s *Store) reconcileLocked(st *State, now time.Time) {
+// reconcileLocked finalizes an expired running timer exactly once. On expiry it
+// closes the open interval at the stored deadline, records the completed focus
+// session to the ledger and the durable outbox, clears the deadline and waits
+// for an explicit next action. No unattended subsequent phase is started.
+func (s *Store) reconcileLocked(st *State, now time.Time) bool {
 	t := &st.Timer
 	if t.Status != StatusRunning || t.Deadline == nil {
-		return
+		return false
 	}
 	if now.Before(*t.Deadline) {
-		return
+		return false
 	}
-	// Expiry: close the open interval at the deadline, bank the time, and wait
-	// for an explicit next action. No unattended subsequent phase is recorded.
+	// End the session at the original deadline, not the (possibly much later)
+	// observation time, so a restart or a delayed tick still banks the same
+	// focused window.
 	end := *t.Deadline
-	if t.RunStart != nil {
-		s.closeInterval(t, end)
-	}
+	s.finalizeFocusLocked(st, end)
 	t.Status = StatusCompleted
 	t.Deadline = nil
 	t.RunStart = nil
+	t.Accumulated = 0
+	t.Intervals = nil
+	// SessionStarted is retained until the phase is reset by the next start;
+	// the finalized bool below prevents a second ledger write regardless.
+	t.SessionStarted = nil
+	t.Phase = PhaseFocus
+	return true
 }
 
-// closeInterval appends the open running segment, clamped to [RunStart, end].
-func (s *Store) closeInterval(t *timerState, end time.Time) {
+// finalizeFocusLocked closes the open interval at end and, when a real focus
+// session ran, appends the ledger entry and outbox item exactly once. It is the
+// single accounting path shared by stop/reset and natural expiry, so neither
+// can omit or double log a session.
+func (s *Store) finalizeFocusLocked(st *State, end time.Time) {
+	t := &st.Timer
+	if t.Phase != PhaseFocus || t.SessionStarted == nil {
+		return
+	}
+	s.closeIntervalAt(t, end)
+	if t.Accumulated <= 0 {
+		return
+	}
+	entry := s.newLedgerEntryAt(t, end)
+	if containsLedger(st.Ledger, entry.ID) {
+		return // already finalized; never double log
+	}
+	st.Ledger = append(st.Ledger, entry)
+	s.enqueueOutboxAt(st, t, end)
+	// Prevent a later path (for example a stop after expiry) from re-finalizing.
+	t.SessionStarted = nil
+	t.Accumulated = 0
+	t.Intervals = nil
+}
+
+// closeIntervalAt appends the open running segment, clamped to end.
+func (s *Store) closeIntervalAt(t *timerState, end time.Time) {
 	if t.RunStart == nil {
 		return
 	}
@@ -347,9 +426,20 @@ func (s *Store) closeInterval(t *timerState, end time.Time) {
 	t.RunStart = nil
 }
 
-// snapshotLocked builds the read model the API returns.
-func (s *Store) snapshotLocked(st *State, now time.Time) Snapshot {
-	s.reconcileLocked(st, now)
+func containsLedger(ledger []LedgerEntry, id string) bool {
+	for _, e := range ledger {
+		if e.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// snapshotLocked builds the read model the API returns. It reports whether the
+// read triggered a state change (natural expiry) that must be persisted, so a
+// plain GET cannot advance durable state only in memory.
+func (s *Store) snapshotLocked(st *State, now time.Time) (Snapshot, bool) {
+	changed := s.reconcileLocked(st, now)
 	t := st.Timer
 	out := Snapshot{
 		Revision:    st.Revision,
@@ -370,14 +460,29 @@ func (s *Store) snapshotLocked(st *State, now time.Time) Snapshot {
 	}
 	out.Timer.FocusedSeconds = s.focusedSecondsLocked(&t, now)
 	out.Timer.RemainingSeconds = s.remainingLocked(&t, now)
+	out.FocusLog = s.focusLogViewLocked(st)
+	out.Trackers = s.trackersViewLocked(st, now)
+	return out, changed
+}
+
+// focusLogViewLocked reports sync status honestly: ok only when every ledger
+// entry is acked, pending while outbox items remain, unavailable when there is
+// nothing to sync and no provider can ever acknowledge it. Status and
+// PendingCount never contradict each other.
+func (s *Store) focusLogViewLocked(st *State) FocusLogView {
 	entries := make([]LedgerView, 0, len(st.Ledger))
 	for _, e := range st.Ledger {
 		entries = append(entries, LedgerView{ID: e.ID, Name: e.Name, Start: e.Start,
 			End: e.End, FocusedSeconds: e.FocusedSeconds, Intervals: e.Intervals})
 	}
-	out.FocusLog = FocusLogView{Status: StatusOK, PendingCount: len(st.Outbox), Entries: entries}
-	out.Trackers = s.trackersViewLocked(st, now)
-	return out
+	status := StatusOK
+	switch {
+	case len(st.Outbox) > 0:
+		status = StatusPending
+	case len(st.Ledger) == 0:
+		status = StatusUnavailable
+	}
+	return FocusLogView{Status: status, PendingCount: len(st.Outbox), Entries: entries}
 }
 
 func (s *Store) focusedSecondsLocked(t *timerState, now time.Time) int {
@@ -494,7 +599,18 @@ func (s *Store) trackersViewLocked(st *State, now time.Time) TrackersView {
 func (s *Store) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshotLocked(&s.state, s.clock())
+	backup := s.state
+	s.state = cloneState(s.state)
+	snap, changed := s.snapshotLocked(&s.state, s.clock())
+	if changed {
+		if err := s.persist(); err != nil {
+			// A GET must never leave durable state advanced only in memory.
+			// Restore the pre-read state so the next call retries the same
+			// reconciliation against the same deadline.
+			s.state = backup
+		}
+	}
+	return snap
 }
 
 // ---- Timer mutations ----
@@ -518,8 +634,11 @@ func (s *Store) Timer(a TimerAction) (Snapshot, error) {
 	err := s.mutate(func(st *State) error {
 		now := s.clock().In(s.loc)
 		s.reconcileLocked(st, now)
-		if a.RequestID != "" && contains(st.RequestIDs, a.RequestID) {
-			out = s.snapshotLocked(st, now)
+		fp := timerFingerprint(a)
+		if replay, cerr := s.requestReplay(st, a.RequestID, fp); cerr != nil {
+			return cerr
+		} else if replay {
+			out, _ = s.snapshotLocked(st, now)
 			return nil // idempotent replay
 		}
 		if a.Revision != st.Revision {
@@ -529,10 +648,8 @@ func (s *Store) Timer(a TimerAction) (Snapshot, error) {
 			return err
 		}
 		st.Revision++
-		if a.RequestID != "" {
-			st.RequestIDs = appendCapped(st.RequestIDs, a.RequestID, 128)
-		}
-		out = s.snapshotLocked(st, now)
+		s.recordRequestID(st, a.RequestID, fp)
+		out, _ = s.snapshotLocked(st, now)
 		return nil
 	})
 	return out, err
@@ -575,7 +692,7 @@ func (s *Store) applyTimerLocked(st *State, a TimerAction, now time.Time) error 
 		if t.Status != StatusRunning {
 			return fmt.Errorf("%w: cannot pause when %s", ErrInvalid, t.Status)
 		}
-		s.closeInterval(t, now)
+		s.closeIntervalAt(t, now)
 		t.Status = StatusPaused
 		t.Deadline = nil
 	case "resume":
@@ -601,12 +718,10 @@ func (s *Store) applyTimerLocked(st *State, a TimerAction, now time.Time) error 
 		if t.Status == StatusIdle {
 			return fmt.Errorf("%w: nothing to %s", ErrInvalid, a.Action)
 		}
-		s.closeInterval(t, now)
-		// Preserve elapsed focus activity as a ledger entry (early stop).
-		if t.Phase == PhaseFocus && t.SessionStarted != nil && t.Accumulated > 0 {
-			st.Ledger = append(st.Ledger, s.newLedgerEntry(t, now))
-			s.enqueueOutbox(st, t, now)
-		}
+		// One shared accounting path preserves elapsed focus activity as an
+		// early-stopped ledger entry plus outbox item, exactly once even if the
+		// session already finalized by natural expiry.
+		s.finalizeFocusLocked(st, now)
 		t.Status = StatusIdle
 		t.Phase = PhaseFocus
 		t.Deadline = nil
@@ -630,10 +745,10 @@ func (s *Store) applyTimerLocked(st *State, a TimerAction, now time.Time) error 
 	return nil
 }
 
-// newLedgerEntry builds a completed/early-stopped focus record. The ID is
-// deterministic from start+name so retries never duplicate a ledger row.
-func (s *Store) newLedgerEntry(t *timerState, now time.Time) LedgerEntry {
-	start := now
+// newLedgerEntryAt builds a completed/early-stopped focus record ending at end.
+// The ID is deterministic from start+name so retries never duplicate a row.
+func (s *Store) newLedgerEntryAt(t *timerState, end time.Time) LedgerEntry {
+	start := end
 	if t.SessionStarted != nil {
 		start = *t.SessionStarted
 	}
@@ -642,14 +757,14 @@ func (s *Store) newLedgerEntry(t *timerState, now time.Time) LedgerEntry {
 		ID:             ledgerID(start, t.Name),
 		Name:           t.Name,
 		Start:          start,
-		End:            now,
+		End:            end,
 		FocusedSeconds: t.Accumulated,
 		Intervals:      intervals,
 	}
 }
 
-func (s *Store) enqueueOutbox(st *State, t *timerState, now time.Time) {
-	start := now
+func (s *Store) enqueueOutboxAt(st *State, t *timerState, end time.Time) {
+	start := end
 	if t.SessionStarted != nil {
 		start = *t.SessionStarted
 	}
@@ -660,7 +775,7 @@ func (s *Store) enqueueOutbox(st *State, t *timerState, now time.Time) {
 		}
 	}
 	st.Outbox = append(st.Outbox, outboxItem{
-		ID: id, Name: t.Name, Start: start, End: now,
+		ID: id, Name: t.Name, Start: start, End: end,
 		Intervals: append([]Interval(nil), t.Intervals...),
 	})
 }
@@ -675,8 +790,11 @@ func (s *Store) CheckIn(trackerID, date string, onTrack bool, requestID string, 
 	err := s.mutate(func(st *State) error {
 		now := s.clock().In(s.loc)
 		s.reconcileLocked(st, now)
-		if requestID != "" && contains(st.RequestIDs, requestID) {
-			out = s.snapshotLocked(st, now)
+		fp := fmt.Sprintf("check-in|%s|%s|%t", trackerID, date, onTrack)
+		if replay, cerr := s.requestReplay(st, requestID, fp); cerr != nil {
+			return cerr
+		} else if replay {
+			out, _ = s.snapshotLocked(st, now)
 			return nil
 		}
 		if revision != st.Revision {
@@ -688,6 +806,13 @@ func (s *Store) CheckIn(trackerID, date string, onTrack bool, requestID string, 
 		if !trackerIDRe.MatchString(trackerID) || !dateRe.MatchString(date) {
 			return fmt.Errorf("%w: bad tracker_id or date", ErrInvalid)
 		}
+		// Only local dates that have actually arrived may be answered. A future
+		// date is not due yet and an unparseable one cannot be placed on the
+		// tracker's local calendar, so neither may be accepted.
+		if d, derr := time.ParseInLocation("2006-01-02", date, s.loc); derr != nil ||
+			d.After(localMidnight(now)) {
+			return fmt.Errorf("%w: date %q is not a due local date", ErrInvalid, date)
+		}
 		found := false
 		for i := range st.Trackers {
 			if st.Trackers[i].ID != trackerID {
@@ -697,7 +822,7 @@ func (s *Store) CheckIn(trackerID, date string, onTrack bool, requestID string, 
 			for _, a := range st.Trackers[i].Answers {
 				if a.Date == date {
 					// Already answered; retries must not count twice.
-					out = s.snapshotLocked(st, now)
+					out, _ = s.snapshotLocked(st, now)
 					return nil
 				}
 			}
@@ -708,23 +833,35 @@ func (s *Store) CheckIn(trackerID, date string, onTrack bool, requestID string, 
 			return fmt.Errorf("%w: unknown tracker %q", ErrInvalid, trackerID)
 		}
 		st.Revision++
-		if requestID != "" {
-			st.RequestIDs = appendCapped(st.RequestIDs, requestID, 128)
-		}
-		out = s.snapshotLocked(st, now)
+		s.recordRequestID(st, requestID, fp)
+		out, _ = s.snapshotLocked(st, now)
 		return nil
 	})
 	return out, err
 }
 
+// timerFingerprint is a stable hash of a timer action's action and body, so a
+// reused request_id with different content is detected as a conflict.
+func timerFingerprint(a TimerAction) string {
+	return fmt.Sprintf("timer|%s|%s|%s|%d|%d", a.Action, a.Name, a.Phase, a.FocusMinutes, a.BreakMinutes)
+}
+
 // MarkPendingDates records local dates that passed without an answer, so the
-// next dashboard opening can show the prompt. Never infers an answer.
+// next dashboard opening can show the prompt. It never infers an answer and
+// never manufactures a pending prompt for a date that has not yet arrived or
+// that the user already answered.
 func (s *Store) MarkPendingDates(dates []string) error {
 	return s.mutate(func(st *State) error {
+		now := s.clock().In(s.loc)
+		today := localMidnight(now)
 		for i := range st.Trackers {
 			for _, d := range dates {
 				if !dateRe.MatchString(d) {
 					continue
+				}
+				parsed, derr := time.ParseInLocation("2006-01-02", d, s.loc)
+				if derr != nil || parsed.After(today) {
+					continue // future or unparseable; not a past due date
 				}
 				if contains(st.Trackers[i].PendingDates, d) {
 					continue
@@ -743,6 +880,12 @@ func (s *Store) MarkPendingDates(dates []string) error {
 		}
 		return nil
 	})
+}
+
+// localMidnight returns midnight of now's local date in the store's zone.
+func localMidnight(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, t.Location())
 }
 
 // ---- Outbox / provider seams ----
@@ -857,6 +1000,45 @@ func appendCapped(list []string, v string, max int) []string {
 		list = list[len(list)-max:]
 	}
 	return list
+}
+
+// recordRequestID stores a request id with its fingerprint. The fingerprint map
+// is pruned to the same bounded set as the id list so it cannot grow unbounded.
+func (s *Store) recordRequestID(st *State, id, fingerprint string) {
+	st.RequestIDs = appendCapped(st.RequestIDs, id, 128)
+	if st.RequestFingerprints == nil {
+		st.RequestFingerprints = map[string]string{}
+	}
+	st.RequestFingerprints[id] = fingerprint
+	if len(st.RequestFingerprints) > 256 {
+		for k := range st.RequestFingerprints {
+			if !contains(st.RequestIDs, k) {
+				delete(st.RequestFingerprints, k)
+			}
+		}
+	}
+}
+
+// requestReplay classifies a repeated request id. It returns replay=true when
+// the id was seen with an identical fingerprint (safe idempotent replay), or a
+// conflict error when the id was reused with a different action or body.
+func (s *Store) requestReplay(st *State, id, fingerprint string) (bool, error) {
+	if id == "" {
+		return false, nil
+	}
+	prev, seen := st.RequestFingerprints[id]
+	if !seen {
+		if contains(st.RequestIDs, id) {
+			// Legacy id without a stored fingerprint; treat as a replay to
+			// preserve prior idempotency behavior.
+			return true, nil
+		}
+		return false, nil
+	}
+	if prev != fingerprint {
+		return false, fmt.Errorf("%w: request_id reused with different request", ErrConflict)
+	}
+	return true, nil
 }
 
 func ledgerID(start time.Time, name string) string {

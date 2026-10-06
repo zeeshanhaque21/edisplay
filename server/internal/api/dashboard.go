@@ -16,20 +16,57 @@ import (
 
 // Dashboard provider seams. The coordinator wires real implementations later;
 // while nil, the API reports an explicit unavailable state and never fabricates
-// events or temperatures.
+// events or temperatures. The coordinator injects real providers through
+// Server.SetProviders once the integrations branch is reviewed; the core never
+// imports the unfinished provider package and never fakes a successful write.
 type (
-	// CalendarProvider lists and mutates allowlisted Google calendars.
+	// CalendarProvider lists and mutates allowlisted Google calendars. The
+	// returned values are provider-owned; the API maps them to the dashboard
+	// DTOs in dashboardResponse. Implementations must be safe for concurrent
+	// use and must not assume any dashboard lock is held.
 	CalendarProvider interface {
 		// Events returns the current agenda for the allowlisted calendars.
 		Events(ctx context.Context) (any, error)
 		// Event returns one allowlisted event with its plain-text description.
 		Event(ctx context.Context, calendarID, eventID string) (any, error)
+		// CreateEvent creates one event after an explicit Save and returns the
+		// created event including its ETag.
+		CreateEvent(ctx context.Context, req CalendarWrite) (any, error)
+		// UpdateEvent updates one occurrence using the supplied ETag.
+		UpdateEvent(ctx context.Context, eventID string, req CalendarWrite) (any, error)
+		// DeleteEvent deletes one occurrence guarded by the supplied ETag.
+		DeleteEvent(ctx context.Context, calendarID, eventID, etag string) error
 	}
 	// ThermostatProvider reads and applies the allowlisted climate entity.
 	ThermostatProvider interface {
 		Read(ctx context.Context) (any, error)
+		// Apply changes an allowlisted mode/setpoint and returns a fresh
+		// readback so the client never infers success.
+		Apply(ctx context.Context, req ThermostatWrite) (any, error)
 	}
 )
+
+// CalendarWrite is the provider-facing calendar mutation input. It mirrors the
+// contract payload without importing provider-owned types.
+type CalendarWrite struct {
+	RequestID   string
+	CalendarID  string
+	Name        string
+	Description string
+	Start       time.Time
+	End         time.Time
+	AllDay      bool
+	ETag        string
+}
+
+// ThermostatWrite is the provider-facing thermostat mutation input.
+type ThermostatWrite struct {
+	RequestID string
+	Mode      string
+	Target    *float64
+	TargetLow *float64
+	TargetHigh *float64
+}
 
 // dashProvider holds the optional provider seams.
 type dashProvider struct {
@@ -86,9 +123,49 @@ func (s *Server) initDashboard() {
 	for _, t := range in.Trackers {
 		track = append(track, dashboard.TrackerSpec{ID: t.ID, Name: t.Name})
 	}
-	s.dash = newDashStores(s.cfg.DataDir, s.now, s.cfg.Loc, track,
+	loc := in.Loc
+	if loc == nil {
+		// Pre-existing noninteractive behavior stays as configured; interactive
+		// validation above guarantees a real zone whenever enabled.
+		loc = s.cfg.Loc
+	}
+	s.dash = newDashStores(s.cfg.DataDir, s.now, loc, track,
 		in.FocusMinutes, in.BreakMinutes)
 	s.prov = &dashProvider{}
+}
+
+// SetProviders injects the optional calendar and thermostat providers. It is
+// the coordinator seam: call it after construction, once the integrations
+// branch is reviewed. A nil provider keeps that feature in its explicit
+// unavailable state; a non-nil provider makes its allowlisted routes live. The
+// core never fakes success and never imports the provider package.
+func (s *Server) SetProviders(cal CalendarProvider, th ThermostatProvider) {
+	if s.prov == nil {
+		s.prov = &dashProvider{}
+	}
+	s.prov.cal = cal
+	s.prov.th = th
+}
+
+// DashboardStore returns the durable store for one allowlisted interactive
+// device, opening it on first use. It is the seam a future outbox reconciler
+// uses to drain Store.Outbox without touching the state lock: it returns the
+// store and its device ID, and callers must invoke provider callbacks outside
+// any Store method and call AckOutbox only on verified remote success.
+func (s *Server) DashboardStore(deviceID string) (*dashboard.Store, error) {
+	if s.dash == nil {
+		return nil, dashboard.ErrNotFound
+	}
+	return s.dash.get(deviceID)
+}
+
+// InteractiveDeviceIDs returns the configured interactive allowlist. A future
+// outbox reconciler iterates it to reconcile every device's pending sync items.
+func (s *Server) InteractiveDeviceIDs() []string {
+	if !s.cfg.Interactive.Enabled {
+		return nil
+	}
+	return append([]string(nil), s.cfg.Interactive.Devices...)
 }
 
 // interactiveDevice authenticates the caller and requires the device to be on
@@ -119,6 +196,8 @@ func dashErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, dashboard.ErrStaleRevision):
 		writeErr(w, http.StatusConflict, "conflict", "Reload the latest state.")
+	case errors.Is(err, dashboard.ErrConflict):
+		writeErr(w, http.StatusConflict, "conflict", "request_id was reused with a different request.")
 	case errors.Is(err, dashboard.ErrInvalid):
 		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
 	case errors.Is(err, dashboard.ErrNotFound):
@@ -208,6 +287,10 @@ func (s *Server) ReconcileAll() {
 func (s *Server) dashboardState(w http.ResponseWriter, r *http.Request) {
 	d, ok := s.interactiveDevice(w, r)
 	if !ok {
+		return
+	}
+	if s.readLimiter != nil && !s.readLimiter.allow(d.ID) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Too many dashboard reads.")
 		return
 	}
 	store, err := s.dash.get(d.ID)

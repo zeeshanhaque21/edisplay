@@ -33,6 +33,8 @@ homeassistant:
 # interactive:
 #   enabled: true
 #   devices: [scribe]                 # allowlisted device ids
+#   timezone: America/Los_Angeles     # REQUIRED IANA zone for tracker local-date
+#                                     # semantics; must resolve (not "Local")
 #   climate_entity: climate.thermostat
 #   calendars: [primary, layla, akkasuddin]
 #   focus_log_calendar: ""            # dedicated Focus Log calendar id, once provisioned

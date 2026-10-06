@@ -26,6 +26,7 @@ data_dir: %s
 interactive:
   enabled: true
   devices: [scribe]
+  timezone: America/Los_Angeles
   climate_entity: climate.thermostat
   calendars: [primary, layla, akkasuddin]
   focus_minutes: 25
@@ -345,8 +346,18 @@ func TestExpiryRecoveryWithoutPolling(t *testing.T) {
 	if timer["status"] != "completed" {
 		t.Fatalf("status = %v, want completed", timer["status"])
 	}
-	if int(timer["focused_seconds"].(float64)) != 25*60 {
-		t.Fatalf("focused = %v, want 1500", timer["focused_seconds"])
+	// The completed session is banked in the durable ledger and outbox, not in
+	// the transient timer counter.
+	log := snap["focus_log"].(map[string]any)
+	entries := log["entries"].([]any)
+	if len(entries) != 1 {
+		t.Fatalf("ledger entries = %d, want 1", len(entries))
+	}
+	if int(entries[0].(map[string]any)["focused_seconds"].(float64)) != 25*60 {
+		t.Fatalf("banked focused = %v, want 1500", entries[0])
+	}
+	if int(log["pending_count"].(float64)) != 1 {
+		t.Fatalf("pending_count = %v, want 1", log["pending_count"])
 	}
 }
 
@@ -409,6 +420,7 @@ data_dir: %s
 interactive:
   enabled: true
   devices: [scribe]
+  timezone: America/Los_Angeles
   climate_entity: climate.thermostat
   calendars: [primary]
   trackers:
@@ -431,4 +443,78 @@ func mustDashboard(t *testing.T, e *ienv, key string) map[string]any {
 		t.Fatalf("dashboard = %d", code)
 	}
 	return snap
+}
+
+// TestTimerRequestIDReuseHTTP proves a reused request_id with a different body
+// is a 409 conflict over HTTP, while an exact replay stays success even with a
+// stale revision and after a restart.
+func TestTimerRequestIDReuseHTTP(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
+	e := setupInteractiveClock(t, clk)
+	key := "scribe-key-123456"
+	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	rev := int64(snap["revision"].(float64))
+
+	first := fmt.Sprintf(`{"action":"start","revision":%d,"request_id":"r1","name":"Alpha"}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, first); code != 200 {
+		t.Fatalf("first start = %d %v", code, out)
+	}
+	// Exact replay with the same body and the now-stale revision is safe.
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, first); code != 200 {
+		t.Fatalf("exact replay = %d, want 200 (%v)", code, out)
+	}
+	// Same id, different body -> 409, not a silent no-op.
+	changed := fmt.Sprintf(`{"action":"start","revision":%d,"request_id":"r1","name":"Beta"}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, changed); code != http.StatusConflict {
+		t.Fatalf("body-change reuse = %d, want 409 (%v)", code, out)
+	}
+	// Same id, different action -> 409.
+	otherAction := fmt.Sprintf(`{"action":"stop","revision":%d,"request_id":"r1"}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, otherAction); code != http.StatusConflict {
+		t.Fatalf("action-change reuse = %d, want 409 (%v)", code, out)
+	}
+}
+
+// TestDashboardReadLimiterProtectsPolling proves normal Kindle polling is never
+// starved while a runaway GET loop is bounded, and that reads never consume the
+// mutation budget.
+func TestDashboardReadLimiterProtectsPolling(t *testing.T) {
+	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
+	e := setupInteractiveClock(t, clk)
+	key := "scribe-key-123456"
+	// A realistic burst of polling within one minute is all accepted.
+	for i := 0; i < 120; i++ {
+		if code, _ := e.req(t, "GET", "/api/dashboard", key, ""); code != 200 {
+			t.Fatalf("poll %d = %d, want 200", i, code)
+		}
+	}
+	// Mutations still work: reads did not consume the mutation budget.
+	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	rev := int64(snap["revision"].(float64))
+	body := fmt.Sprintf(`{"action":"start","revision":%d,"request_id":"m1","name":"Focus"}`, rev)
+	if code, out := e.req(t, "POST", "/api/dashboard/timer", key, body); code != 200 {
+		t.Fatalf("mutation after reads = %d, want 200 (%v)", code, out)
+	}
+	// A pathological poller is eventually throttled rather than unbounded.
+	throttled := false
+	for i := 0; i < 700; i++ {
+		if code, _ := e.req(t, "GET", "/api/dashboard", key, ""); code == http.StatusTooManyRequests {
+			throttled = true
+			break
+		}
+	}
+	if !throttled {
+		t.Fatal("runaway poller was never throttled")
+	}
+}
+
+// TestDashboardTimezoneFromConfig proves the interactive store uses the
+// contract timezone, not the host time.Local.
+func TestDashboardTimezoneFromConfig(t *testing.T) {
+	e := setupInteractive(t)
+	key := "scribe-key-123456"
+	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
+	if got := snap["timezone"]; got != "America/Los_Angeles" {
+		t.Fatalf("timezone = %v, want America/Los_Angeles", got)
+	}
 }

@@ -147,17 +147,26 @@ func TestInteractiveDefaultsDisabled(t *testing.T) {
 }
 
 func TestInteractiveValidation(t *testing.T) {
-	base := minimal + "interactive:\n  enabled: true\n  devices: [scribe]\n"
+	base := minimal + "interactive:\n  enabled: true\n  devices: [scribe]\n  timezone: America/Los_Angeles\n"
 	if c := mustParse(t, base); !c.IsInteractiveDevice("scribe") || c.IsInteractiveDevice("other") {
 		t.Fatal("allowlist not enforced")
+	}
+	if c := mustParse(t, base); c.Interactive.Loc == nil || c.Interactive.Loc.String() != "America/Los_Angeles" {
+		t.Fatalf("interactive timezone not resolved: %v", c.Interactive.Loc)
 	}
 	if c := mustParse(t, base+"  calendars: [primary]\n"); !c.CalendarAllowed("primary") || c.CalendarAllowed("hidden") {
 		t.Fatal("calendar allowlist not enforced")
 	}
+	// Every error case must carry a real timezone so the intended check is the
+	// one that fires, not the timezone guard.
+	tz := "  timezone: America/Los_Angeles\n"
 	wantErr(t, minimal+"interactive: {enabled: true}\n", "devices is empty")
-	wantErr(t, minimal+"interactive: {enabled: true, devices: [Bad_ID]}\n", "valid device id")
-	wantErr(t, minimal+"interactive: {enabled: true, devices: [a, a]}\n", "duplicate")
-	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], tracker_prompt_time: \"25:00\"}\n", "HH:MM")
-	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], tracker_check_ins: true}\n", "tracker_prompt_time")
-	wantErr(t, minimal+"interactive: {enabled: true, devices: [a], trackers: [{id: t, initial_days: -1}]}\n", "initial_days")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [scribe]}\n", "timezone is empty")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [scribe], timezone: Local}\n", "real IANA zone")
+	wantErr(t, minimal+"interactive: {enabled: true, devices: [scribe], timezone: Mars/Olympus}\n", "timezone")
+	wantErr(t, minimal+"interactive:\n  enabled: true\n  devices: [Bad_ID]\n"+tz, "valid device id")
+	wantErr(t, minimal+"interactive:\n  enabled: true\n  devices: [a, a]\n"+tz, "duplicate")
+	wantErr(t, minimal+"interactive:\n  enabled: true\n  devices: [a]\n  tracker_prompt_time: \"25:00\"\n"+tz, "HH:MM")
+	wantErr(t, minimal+"interactive:\n  enabled: true\n  devices: [a]\n  tracker_check_ins: true\n"+tz, "tracker_prompt_time")
+	wantErr(t, minimal+"interactive:\n  enabled: true\n  devices: [a]\n  trackers: [{id: t, initial_days: -1}]\n"+tz, "initial_days")
 }

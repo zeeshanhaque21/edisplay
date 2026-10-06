@@ -40,6 +40,11 @@ type Server struct {
 	dash         *dashStores
 	prov         *dashProvider
 	timerLimiter *rateLimiter
+	// readLimiter bounds GET /dashboard load per device so a runaway poller
+	// cannot monopolize the server. It is deliberately generous and separate
+	// from the mutation bucket so polling never starves user mutations, and
+	// mutations never consume the read budget.
+	readLimiter *rateLimiter
 
 	now   func() time.Time
 	async func(func()) // runs background work; tests make it synchronous
@@ -54,6 +59,9 @@ func New(cfg *config.Config, reg *device.Registry, data render.Data, pub Publish
 		last: &lastStore{m: map[string]lastFrame{}},
 	}
 	s.timerLimiter = newRateLimiter(60, time.Minute, s.now)
+	// 600/min = 10/s per device, far above a Kindle's polling cadence while
+	// still bounding a pathological client.
+	s.readLimiter = newRateLimiter(600, time.Minute, s.now)
 	s.initDashboard()
 	return s
 }

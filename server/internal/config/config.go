@@ -52,6 +52,15 @@ type Interactive struct {
 	// FocusMinutes and BreakMinutes seed the default session durations.
 	FocusMinutes int `yaml:"focus_minutes"`
 	BreakMinutes int `yaml:"break_minutes"`
+	// Timezone is the IANA zone used for all tracker local-date semantics. It
+	// must be a real resolvable zone when interactive is enabled; the server
+	// time.Local is never used for interactive devices because local-date
+	// boundaries would then depend on the host, not the user's contract zone.
+	Timezone string `yaml:"timezone"`
+
+	// Loc is the resolved timezone location. It is set during validation and is
+	// never serialized.
+	Loc *time.Location `yaml:"-"`
 }
 
 // TrackerConf names one tracker. InitialDays is nil until the user confirms
@@ -317,6 +326,21 @@ func (c *Config) validateInteractive() error {
 	if len(in.Devices) == 0 {
 		return errors.New("interactive.enabled is true but interactive.devices is empty")
 	}
+	// Resolve the dashboard timezone to a real IANA zone. time.Local is a host
+	// detail, not a user contract, so interactive local-date semantics must not
+	// fall back to it silently.
+	tz := in.Timezone
+	if tz == "" {
+		return errors.New("interactive.enabled is true but interactive.timezone is empty")
+	}
+	loc, lerr := time.LoadLocation(tz)
+	if lerr != nil {
+		return fmt.Errorf("interactive.timezone: %w", lerr)
+	}
+	if tz == "Local" {
+		return errors.New("interactive.timezone must be a real IANA zone, not Local")
+	}
+	in.Loc = loc
 	seen := map[string]bool{}
 	for i, id := range in.Devices {
 		if !device.ValidID(id) {

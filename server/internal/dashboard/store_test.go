@@ -54,7 +54,8 @@ func TestTimerStartAdvanceExpiry(t *testing.T) {
 		t.Fatalf("focused = %d, want 600", got.Timer.FocusedSeconds)
 	}
 
-	// Expiry stops at the deadline and waits for an explicit action.
+	// Expiry stops at the deadline, banks the completed session in the ledger
+	// and outbox, and waits for an explicit next action.
 	clk.add(20 * time.Minute)
 	if err := s.Reconcile(); err != nil {
 		t.Fatal(err)
@@ -63,8 +64,14 @@ func TestTimerStartAdvanceExpiry(t *testing.T) {
 	if got.Timer.Status != StatusCompleted {
 		t.Fatalf("status after expiry = %s, want completed", got.Timer.Status)
 	}
-	if got.Timer.FocusedSeconds != 25*60 {
-		t.Fatalf("focused after expiry = %d, want 1500", got.Timer.FocusedSeconds)
+	if len(got.FocusLog.Entries) != 1 {
+		t.Fatalf("ledger entries after expiry = %d, want 1", len(got.FocusLog.Entries))
+	}
+	if got.FocusLog.Entries[0].FocusedSeconds != 25*60 {
+		t.Fatalf("banked focused = %d, want 1500", got.FocusLog.Entries[0].FocusedSeconds)
+	}
+	if len(s.Outbox()) != 1 {
+		t.Fatalf("outbox after expiry = %d, want 1", len(s.Outbox()))
 	}
 }
 
