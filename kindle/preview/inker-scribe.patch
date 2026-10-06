@@ -1,0 +1,108 @@
+diff --git a/backend/src/screen-designer/dto/create-screen-design.dto.ts b/backend/src/screen-designer/dto/create-screen-design.dto.ts
+--- a/backend/src/screen-designer/dto/create-screen-design.dto.ts
++++ b/backend/src/screen-designer/dto/create-screen-design.dto.ts
+@@ -43,1 +43,1 @@
+-  @Max(2000)
++  @Max(2480)
+@@ -54,1 +54,1 @@
+-  @Max(2000)
++  @Max(2480)
+diff --git a/backend/src/screen-designer/dto/create-widget.dto.ts b/backend/src/screen-designer/dto/create-widget.dto.ts
+--- a/backend/src/screen-designer/dto/create-widget.dto.ts
++++ b/backend/src/screen-designer/dto/create-widget.dto.ts
+@@ -44,1 +44,1 @@
+-  @Max(2000)
++  @Max(2480)
+@@ -55,1 +55,1 @@
+-  @Max(2000)
++  @Max(2480)
+@@ -74,1 +74,1 @@
+-  @Max(100)
++  @Max(2147483647) // CSS z-index is a signed 32-bit integer, not a widget-count limit.
+diff --git a/backend/tsconfig.json b/backend/tsconfig.json
+--- a/backend/tsconfig.json
++++ b/backend/tsconfig.json
+@@ -25,1 +25,1 @@
+-  "exclude": ["node_modules", "dist", "test", "src/**/*.test.ts", "src/test"]
++  "exclude": ["node_modules", "dist", "test", "src/**/*.test.ts", "src/test", "src/jobs/processors", "src/jobs/services/model-poller.service.ts"]
+diff --git a/backend/src/screen-designer/screen-designer.controller.ts b/backend/src/screen-designer/screen-designer.controller.ts
+--- a/backend/src/screen-designer/screen-designer.controller.ts
++++ b/backend/src/screen-designer/screen-designer.controller.ts
+@@ -242,1 +242,1 @@
+-    await this.screenDesignerService.getScreenDesign(id);
++    const design = await this.screenDesignerService.getScreenDesign(id);
+@@ -245,1 +245,5 @@
+-    const imageBuffer = await this.screenRendererService.renderScreenDesign(id);
++    const scribe = (design.width === 2480 && design.height === 1860) ||
++      (design.width === 1860 && design.height === 2480);
++    const imageBuffer = await this.screenRendererService.renderScreenDesign(
++      id, undefined, scribe ? 'einkPreview' : 'device', 'png', scribe ? 4 : 1,
++    );
+diff --git a/backend/src/screen-designer/services/screen-renderer.service.ts b/backend/src/screen-designer/services/screen-renderer.service.ts
+--- a/backend/src/screen-designer/services/screen-renderer.service.ts
++++ b/backend/src/screen-designer/services/screen-renderer.service.ts
+@@ -23,0 +24,1 @@
++import { timelineClock } from '../../common/timeline-clock';
+@@ -2878,0 +2880,6 @@
++    if (config.display === 'timelineAnalog') {
++      const clock = timelineClock(now, effectiveTimezone, Number(config.timelineHeight) || 1190);
++      if (!clock) return '';
++      return `<div style="position:relative;width:100%;height:100%;"><div style="position:absolute;top:${clock.offset}px;left:0;">${clock.svg}</div></div>`;
++    }
++
+@@ -2890,0 +2898,1 @@
++    if (config.display === 'timelineAnalog') return '';
+diff --git a/frontend/src/components/screen-designer/WidgetRenderer.tsx b/frontend/src/components/screen-designer/WidgetRenderer.tsx
+--- a/frontend/src/components/screen-designer/WidgetRenderer.tsx
++++ b/frontend/src/components/screen-designer/WidgetRenderer.tsx
+@@ -9,0 +10,1 @@
++import { timelineClock } from '../../../../backend/src/common/timeline-clock';
+@@ -125,0 +127,12 @@
++  if (config.display === 'timelineAnalog') {
++    const effectiveTimezone = useLocalTimezone ? browserTimezone : configuredTimezone;
++    const clock = timelineClock(time, effectiveTimezone, Number(config.timelineHeight) || 1190);
++    return (
++      <div className="relative w-full h-full">
++        {clock && <img alt={`Current time: ${clock.label}`} width={clock.size} height={clock.size}
++          className="absolute left-0" style={{ top: clock.offset }}
++          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(clock.svg)}`} />}
++      </div>
++    );
++  }
++
+diff --git a/backend/src/common/timeline-clock.ts b/backend/src/common/timeline-clock.ts
+new file mode 100644
+--- /dev/null
++++ b/backend/src/common/timeline-clock.ts
+@@ -0,0 +1,25 @@
++/** Shared, pure geometry for the Scribe's 6 AM to midnight clock marker. */
++export function timelineClock(now: Date, timezone: string, height = 1190) {
++  const parts = new Intl.DateTimeFormat('en-US', {
++    timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
++  }).formatToParts(now);
++  const hour = Number(parts.find(p => p.type === 'hour')!.value);
++  const minute = Number(parts.find(p => p.type === 'minute')!.value);
++  const minutes = hour * 60 + minute;
++  if (minutes < 360) return null;
++  const offset = (minutes - 360) * height / 1080;
++  const hourAngle = (hour % 12) * 30 + minute / 2;
++  const minuteAngle = minute * 6;
++  const label = now.toLocaleTimeString('en-US', {
++    timeZone: timezone, hour: 'numeric', minute: '2-digit', hour12: true,
++  });
++  const size = 56;
++  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 84 84">
++    <circle cx="42" cy="42" r="38" fill="white" stroke="black" stroke-width="3"/>
++    <path d="M42 7v7 M77 42h-7 M42 77v-7 M7 42h7" stroke="black" stroke-width="2"/>
++    <path d="M42 42V22" transform="rotate(${hourAngle} 42 42)" stroke="black" stroke-width="4" stroke-linecap="round"/>
++    <path d="M42 42V13" transform="rotate(${minuteAngle} 42 42)" stroke="black" stroke-width="3" stroke-linecap="round"/>
++    <circle cx="42" cy="42" r="3" fill="black"/>
++  </svg>`;
++  return { offset, hourAngle, minuteAngle, label, svg, size };
++}
+diff --git a/frontend/src/components/screen-designer/WidgetSettingsPanel.tsx b/frontend/src/components/screen-designer/WidgetSettingsPanel.tsx
+--- a/frontend/src/components/screen-designer/WidgetSettingsPanel.tsx
++++ b/frontend/src/components/screen-designer/WidgetSettingsPanel.tsx
+@@ -1879,1 +1879,1 @@
+-              max={100}
++              max={2147483647}

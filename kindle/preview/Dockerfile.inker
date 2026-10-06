@@ -1,0 +1,23 @@
+# Local design sandbox only. Build the inspected UI/backend over the pinned runtime.
+FROM oven/bun:1-slim AS frontend-builder
+WORKDIR /app/frontend
+COPY kindle/reference/inker/frontend/package.json kindle/reference/inker/frontend/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY kindle/reference/inker/frontend/ ./
+COPY kindle/reference/inker/backend/src/common/timeline-clock.ts /app/backend/src/common/timeline-clock.ts
+RUN bun run build
+
+FROM oven/bun:1-slim AS backend-builder
+WORKDIR /app
+COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node
+RUN apt-get update && apt-get install -y --no-install-recommends openssl
+COPY kindle/reference/inker/backend/package.json kindle/reference/inker/backend/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY kindle/reference/inker/backend/prisma ./prisma
+RUN node ./node_modules/prisma/build/index.js generate
+COPY kindle/reference/inker/backend/ ./
+RUN bun run build
+
+FROM wojooo/inker@sha256:7174e13390aceee8afb14c1b1c3a952ade4e387607b41b646c78b5e8af7286e9
+COPY --from=backend-builder /app/dist /app/dist
+COPY --from=frontend-builder /app/frontend/dist /usr/share/nginx/html

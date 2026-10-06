@@ -1,0 +1,17 @@
+# Local, disposable design review only. No HA or Google credentials are mounted.
+services:
+  inker-review:
+    image: edisplay-inker-scribe-review:local
+    build:
+      context: ../..
+      dockerfile: kindle/preview/Dockerfile.inker
+    container_name: edisplay-inker-review
+    ports:
+      - "127.0.0.1:8097:80"
+    volumes:
+      - ../reference/inker-preview-data:/app/uploads
+    environment:
+      ADMIN_PIN: "1111"
+      TZ: America/Los_Angeles
+      DEFAULT_TIMEZONE: America/Los_Angeles
+      INKER_PORT: "8097"
