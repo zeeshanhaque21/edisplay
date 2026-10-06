@@ -420,7 +420,44 @@ class App {
 
 }  // namespace
 
+// Defined in scribe_client.cpp. Returns 0 when the interactive front-end ran.
+int scribe_client_main(int argc, char** argv);
+
 int main(int argc, char** argv) {
+  // Opt-in dispatch: `interactive=1` in config.ini or --interactive selects the
+  // native dashboard from scribe_client.cpp; otherwise the image client runs
+  // exactly as before.
+  std::string executablePath = argc > 0 && argv[0] ? argv[0] : ".";
+  size_t slashPos = executablePath.find_last_of('/');
+  std::string binDir = slashPos == std::string::npos ? "." : executablePath.substr(0, slashPos);
+  size_t parentSlashPos = binDir.find_last_of('/');
+  std::string rootDir = parentSlashPos == std::string::npos ? "." : binDir.substr(0, parentSlashPos);
+
+  bool interactive = false;
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--interactive") interactive = true;
+  }
+  if (!interactive) {
+    std::ifstream configStream((rootDir + "/config.ini").c_str());
+    std::string line;
+    while (std::getline(configStream, line)) {
+      const size_t comment = line.find('#');
+      if (comment != std::string::npos) line = line.substr(0, comment);
+      const size_t equals = line.find('=');
+      if (equals == std::string::npos) continue;
+      std::string key = line.substr(0, equals);
+      std::string value = line.substr(equals + 1);
+      size_t begin = key.find_first_not_of(" \t\r\n");
+      size_t end = key.find_last_not_of(" \t\r\n");
+      key = begin == std::string::npos ? "" : key.substr(begin, end - begin + 1);
+      begin = value.find_first_not_of(" \t\r\n");
+      end = value.find_last_not_of(" \t\r\n");
+      value = begin == std::string::npos ? "" : value.substr(begin, end - begin + 1);
+      if (key == "interactive" && (value == "1" || value == "true" || value == "yes")) interactive = true;
+    }
+  }
+  if (interactive) return scribe_client_main(argc, argv);
+
   gtk_init(&argc, &argv);
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.kindle-PC:T");

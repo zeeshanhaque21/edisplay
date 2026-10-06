@@ -1,0 +1,1704 @@
+// Interactive Kindle Scribe client.
+//
+// Opt-in second front-end for the same device package. It is selected by the
+// `interactive=1` key in config.ini; when unset the image client in main.cpp
+// keeps its existing behaviour unchanged. Both share the same config.ini and
+// the same device-scoped Access-Token.
+//
+// The client never routes through the image pipeline: it renders the native
+// dashboard from typed JSON state, drives timer/calendar/thermostat/tracker
+// actions against the shared HTTP contract and keeps every network call off
+// the GTK main loop.
+//
+// Design geometry is taken from docs/plans/kindle-dashboard-design.json and
+// the user-approved Inker capture.
+
+#include <gtk/gtk.h>
+#include <cJSON.h>
+#include <pthread.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <ctime>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+const int kScreenWidth = 2480;
+const int kScreenHeight = 1860;
+const int kToolbarHeight = 96;
+
+// Gray stops used for the 16-level palette. Keeps e-ink edges crisp without
+// Floyd-Steinberg dithering, matching the approved render.
+const char* kInk = "#000000";
+const char* kPaper = "#FFFFFF";
+const char* kPanel = "#F2F2F2";
+const char* kLine = "#888888";
+const char* kMuted = "#444444";
+const char* kShadow = "#666666";
+const char* kBevel = "#BBBBBB";
+const char* kButtonFace = "#EEEEEE";
+
+// ---------------------------------------------------------------------------
+// Small string / file helpers (no external dependencies).
+// ---------------------------------------------------------------------------
+
+std::string trim(const std::string& value) {
+  size_t start = 0;
+  size_t end = value.size();
+  while (start < end && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) ++start;
+  while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) --end;
+  return value.substr(start, end - start);
+}
+
+std::string readFile(const std::string& path) {
+  std::ifstream stream(path.c_str(), std::ios::in | std::ios::binary);
+  if (!stream) return "";
+  return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+bool writeFile(const std::string& path, const std::string& contents) {
+  std::ofstream stream(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!stream) return false;
+  stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+  return stream.good();
+}
+
+bool fileExists(const std::string& path) {
+  struct stat info;
+  return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+bool makeDirectory(const std::string& path) {
+  return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+}
+
+bool hasPrefix(const std::string& value, const std::string& prefix) {
+  return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+// JSON helpers. Missing or wrong-typed fields return the supplied default so a
+// partial server response degrades to a placeholder instead of crashing.
+std::string jsonString(cJSON* object, const char* key) {
+  if (!object) return "";
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_String && item->valuestring ? item->valuestring : "";
+}
+
+double jsonDouble(cJSON* object, const char* key, double fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_Number ? item->valuedouble : fallback;
+}
+
+long jsonLong(cJSON* object, const char* key, long fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_Number ? static_cast<long>(item->valuedouble) : fallback;
+}
+
+bool jsonBool(cJSON* object, const char* key, bool fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  if (!item) return fallback;
+  if ((item->type & 0xff) == cJSON_True) return true;
+  if ((item->type & 0xff) == cJSON_False) return false;
+  return fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Settings shared with the image client.
+// ---------------------------------------------------------------------------
+
+struct Settings {
+  std::string baseUrl;
+  std::string deviceId;
+  std::string accessToken;
+  bool interactive = false;
+};
+
+Settings loadSettings(const std::string& path) {
+  Settings settings;
+  settings.baseUrl = "http://edisplay.local:8080/api";
+  const std::string text = readFile(path);
+  size_t lineStart = 0;
+  while (lineStart < text.size()) {
+    const size_t lineEnd = text.find('\n', lineStart);
+    const std::string line = trim(text.substr(lineStart, lineEnd == std::string::npos ? std::string::npos : lineEnd - lineStart));
+    if (!line.empty() && line[0] != '#') {
+      const size_t equals = line.find('=');
+      if (equals != std::string::npos) {
+        const std::string key = trim(line.substr(0, equals));
+        const std::string value = trim(line.substr(equals + 1));
+        if (key == "base_url") settings.baseUrl = value;
+        if (key == "device_id") settings.deviceId = value;
+        if (key == "api_key" || key == "access_token") settings.accessToken = value;
+        if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
+      }
+    }
+    if (lineEnd == std::string::npos) break;
+    lineStart = lineEnd + 1;
+  }
+  return settings;
+}
+
+bool configWantsInteractive(int argc, char** argv, const std::string& root) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--interactive") == 0) return true;
+  }
+  return loadSettings(root + "/config.ini").interactive;
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard state model. Everything is a plain copy of the typed JSON so the
+// UI can rebuild from any snapshot, including a retained last-known one.
+// ---------------------------------------------------------------------------
+
+struct CalendarEvent {
+  std::string id;
+  std::string calendarId;
+  std::string name;
+  std::string description;
+  std::string start;   // RFC3339 for timed, YYYY-MM-DD for all-day.
+  std::string end;
+  std::string etag;
+  std::string recurringEventId;
+  bool allDay = false;
+  bool writable = false;
+  bool hasDescription = false;
+};
+
+struct FocusEntry {
+  std::string id;
+  std::string name;
+  std::string start;
+  std::string end;
+  long focusedSeconds = 0;
+  std::vector<std::pair<std::string, std::string>> intervals;
+};
+
+struct Tracker {
+  std::string id;
+  std::string name;
+  bool configured = false;
+  bool hasDays = false;
+  long days = 0;
+};
+
+struct TimerState {
+  std::string status = "idle";
+  std::string phase = "focus";
+  std::string name;
+  bool hasDeadline = false;
+  std::string deadline;
+  long remainingSeconds = 0;
+  long focusedSeconds = 0;
+  long focusMinutes = 25;
+  long breakMinutes = 5;
+};
+
+struct ThermostatState {
+  bool available = false;
+  double indoorTemperature = 0;
+  std::string unit = "F";
+  std::string mode;
+  double target = 0;
+  double targetLow = 0;
+  double targetHigh = 0;
+  double minTemp = 50;
+  double maxTemp = 90;
+  double step = 1;
+  std::vector<std::string> modes;
+  bool pending = false;
+};
+
+struct DashboardState {
+  std::string revision;
+  std::string serverTime;
+  std::string timezone = "America/Los_Angeles";
+  TimerState timer;
+  std::vector<std::string> recentNames;
+  std::vector<FocusEntry> focusLog;
+  bool focusLogAvailable = false;
+  bool calendarAvailable = false;
+  std::string calendarStatus = "unavailable";
+  long calendarPendingCount = 0;
+  std::vector<CalendarEvent> events;
+  ThermostatState thermostat;
+  std::vector<Tracker> trackers;
+  bool trackersConfigured = false;
+  bool weatherAvailable = false;
+  std::string weatherLocation;
+  double weatherTemperature = 0;
+  std::string weatherUnit = "F";
+  bool pictureAvailable = false;
+  std::string pictureUrl;
+  std::string error;
+};
+
+// Parse the fields we display. Unknown or nullable objects stay unavailable,
+// never fabricated.
+void parseTimer(cJSON* root, TimerState* timer) {
+  cJSON* node = cJSON_GetObjectItem(root, "timer");
+  if (!node) return;
+  timer->status = jsonString(node, "status");
+  if (timer->status.empty()) timer->status = "idle";
+  timer->phase = jsonString(node, "phase");
+  if (timer->phase.empty()) timer->phase = "focus";
+  timer->name = jsonString(node, "name");
+  cJSON* deadline = cJSON_GetObjectItem(node, "deadline");
+  timer->hasDeadline = deadline && (deadline->type & 0xff) == cJSON_String && deadline->valuestring;
+  if (timer->hasDeadline) timer->deadline = deadline->valuestring;
+  timer->remainingSeconds = jsonLong(node, "remaining_seconds", 0);
+  timer->focusedSeconds = jsonLong(node, "focused_seconds", 0);
+  timer->focusMinutes = jsonLong(node, "focus_minutes", 25);
+  timer->breakMinutes = jsonLong(node, "break_minutes", 5);
+}
+
+void parseThermostat(cJSON* root, ThermostatState* thermostat) {
+  cJSON* node = cJSON_GetObjectItem(root, "thermostat");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  if (status == "unavailable" || status.empty()) {
+    thermostat->available = false;
+    return;
+  }
+  thermostat->available = true;
+  thermostat->indoorTemperature = jsonDouble(node, "indoor_temperature", 0);
+  thermostat->unit = jsonString(node, "unit");
+  if (thermostat->unit.empty()) thermostat->unit = "F";
+  thermostat->mode = jsonString(node, "mode");
+  thermostat->target = jsonDouble(node, "target", 0);
+  thermostat->targetLow = jsonDouble(node, "target_low", 0);
+  thermostat->targetHigh = jsonDouble(node, "target_high", 0);
+  thermostat->minTemp = jsonDouble(node, "min_temp", 50);
+  thermostat->maxTemp = jsonDouble(node, "max_temp", 90);
+  thermostat->step = jsonDouble(node, "step", 1);
+  thermostat->pending = jsonBool(node, "pending", false);
+  cJSON* modes = cJSON_GetObjectItem(node, "modes");
+  if (modes && (modes->type & 0xff) == cJSON_Array) {
+    for (cJSON* mode = modes->child; mode; mode = mode->next) {
+      if ((mode->type & 0xff) == cJSON_String && mode->valuestring) thermostat->modes.push_back(mode->valuestring);
+    }
+  }
+}
+
+void parseTrackers(cJSON* root, std::vector<Tracker>* trackers, bool* configured) {
+  cJSON* node = cJSON_GetObjectItem(root, "trackers");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  *configured = jsonBool(node, "configured", false) && status != "unavailable";
+  cJSON* items = cJSON_GetObjectItem(node, "items");
+  if (!items || (items->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = items->child; item; item = item->next) {
+    Tracker tracker;
+    tracker.id = jsonString(item, "id");
+    tracker.name = jsonString(item, "name");
+    tracker.configured = *configured;
+    cJSON* days = cJSON_GetObjectItem(item, "days");
+    tracker.hasDays = days && (days->type & 0xff) == cJSON_Number;
+    if (tracker.hasDays) tracker.days = static_cast<long>(days->valuedouble);
+    trackers->push_back(tracker);
+  }
+}
+
+void parseCalendar(cJSON* root, DashboardState* state) {
+  cJSON* node = cJSON_GetObjectItem(root, "calendar");
+  if (!node) return;
+  state->calendarStatus = jsonString(node, "status");
+  if (state->calendarStatus.empty()) state->calendarStatus = "unavailable";
+  state->calendarAvailable = state->calendarStatus != "unavailable";
+  cJSON* events = cJSON_GetObjectItem(node, "events");
+  if (!events || (events->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = events->child; item; item = item->next) {
+    CalendarEvent event;
+    event.id = jsonString(item, "id");
+    event.calendarId = jsonString(item, "calendar_id");
+    event.name = jsonString(item, "name");
+    event.description = jsonString(item, "description");
+    event.start = jsonString(item, "start");
+    event.end = jsonString(item, "end");
+    event.etag = jsonString(item, "etag");
+    event.recurringEventId = jsonString(item, "recurring_event_id");
+    event.allDay = jsonBool(item, "all_day", false);
+    event.writable = jsonBool(item, "writable", false);
+    state->events.push_back(event);
+  }
+}
+
+void parseFocusLog(cJSON* root, DashboardState* state) {
+  cJSON* node = cJSON_GetObjectItem(root, "focus_log");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  state->focusLogAvailable = !status.empty() && status != "unavailable";
+  state->calendarPendingCount = jsonLong(node, "pending_count", 0);
+  cJSON* entries = cJSON_GetObjectItem(node, "entries");
+  if (!entries || (entries->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = entries->child; item; item = item->next) {
+    FocusEntry entry;
+    entry.id = jsonString(item, "id");
+    entry.name = jsonString(item, "name");
+    entry.start = jsonString(item, "start");
+    entry.end = jsonString(item, "end");
+    entry.focusedSeconds = jsonLong(item, "focused_seconds", 0);
+    cJSON* intervals = cJSON_GetObjectItem(item, "intervals");
+    if (intervals && (intervals->type & 0xff) == cJSON_Array) {
+      for (cJSON* span = intervals->child; span; span = span->next) {
+        entry.intervals.push_back(std::make_pair(jsonString(span, "start"), jsonString(span, "end")));
+      }
+    }
+    state->focusLog.push_back(entry);
+  }
+}
+
+void parseWeatherPicture(cJSON* root, DashboardState* state) {
+  cJSON* weather = cJSON_GetObjectItem(root, "weather");
+  if (weather) {
+    const std::string status = jsonString(weather, "status");
+    if (!status.empty() && status != "unavailable") {
+      state->weatherAvailable = true;
+      state->weatherLocation = jsonString(weather, "location");
+      state->weatherTemperature = jsonDouble(weather, "temperature", 0);
+      state->weatherUnit = jsonString(weather, "unit");
+      if (state->weatherUnit.empty()) state->weatherUnit = "F";
+    }
+  }
+  cJSON* picture = cJSON_GetObjectItem(root, "picture");
+  if (picture) {
+    const std::string status = jsonString(picture, "status");
+    const std::string url = jsonString(picture, "url");
+    if (!status.empty() && status != "unavailable" && !url.empty()) {
+      state->pictureAvailable = true;
+      state->pictureUrl = url;
+    }
+  }
+}
+
+DashboardState parseDashboard(const std::string& json) {
+  DashboardState state;
+  cJSON* root = cJSON_Parse(json.c_str());
+  if (!root) {
+    state.error = "Invalid dashboard response.";
+    return state;
+  }
+  state.revision = jsonString(root, "revision");
+  state.serverTime = jsonString(root, "server_time");
+  const std::string timezone = jsonString(root, "timezone");
+  if (!timezone.empty()) state.timezone = timezone;
+  parseTimer(root, &state.timer);
+  parseThermostat(root, &state.thermostat);
+  parseTrackers(root, &state.trackers, &state.trackersConfigured);
+  parseCalendar(root, &state);
+  parseFocusLog(root, &state);
+  parseWeatherPicture(root, &state);
+
+  cJSON* names = cJSON_GetObjectItem(root, "recent_names");
+  if (names && (names->type & 0xff) == cJSON_Array) {
+    for (cJSON* name = names->child; name; name = name->next) {
+      if ((name->type & 0xff) == cJSON_String && name->valuestring) state.recentNames.push_back(name->valuestring);
+    }
+  }
+  cJSON_Delete(root);
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers. Server owns deadlines; the client only renders remaining time
+// and the local clock, never ticks authoritative state.
+// ---------------------------------------------------------------------------
+
+// Parse the small subset of RFC3339 the server emits: YYYY-MM-DDTHH:MM:SS
+// with an optional trailing Z or +/-HH:MM offset.
+bool parseRfc3339(const std::string& value, time_t* out) {
+  if (value.size() < 19) return false;
+  struct tm parsed;
+  std::memset(&parsed, 0, sizeof(parsed));
+  parsed.tm_year = std::atoi(value.substr(0, 4).c_str()) - 1900;
+  parsed.tm_mon = std::atoi(value.substr(5, 2).c_str()) - 1;
+  parsed.tm_mday = std::atoi(value.substr(8, 2).c_str());
+  parsed.tm_hour = std::atoi(value.substr(11, 2).c_str());
+  parsed.tm_min = std::atoi(value.substr(14, 2).c_str());
+  parsed.tm_sec = std::atoi(value.substr(17, 2).c_str());
+#ifdef _WIN32
+  time_t utc = _mkgmtime(&parsed);
+#else
+  time_t utc = timegm(&parsed);
+#endif
+  if (utc == static_cast<time_t>(-1)) return false;
+  long offset = 0;
+  if (value.size() >= 20 && value[19] != 'Z') {
+    const std::string sign = value.substr(19, 1);
+    const int hours = std::atoi(value.substr(20, 2).c_str());
+    const int minutes = value.size() >= 25 ? std::atoi(value.substr(23, 2).c_str()) : 0;
+    offset = hours * 3600 + minutes * 60;
+    if (sign == "-") offset = -offset;
+  }
+  *out = utc - offset;
+  return true;
+}
+
+// Local wall-clock minutes since midnight for a given instant. The Kindle
+// runs in America/Los_Angeles; we use localtime and fall back to UTC.
+int localMinutes(time_t instant) {
+  struct tm local;
+  localtime_r(&instant, &local);
+  return local.tm_hour * 60 + local.tm_min;
+}
+
+std::string formatClock(time_t instant) {
+  struct tm local;
+  localtime_r(&instant, &local);
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "%02d:%02d", local.tm_hour, local.tm_min);
+  return buffer;
+}
+
+std::string formatDateLabel(time_t instant) {
+  struct tm local;
+  localtime_r(&instant, &local);
+  static const char* names[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "%s %d", names[local.tm_wday % 7], local.tm_mday);
+  return buffer;
+}
+
+// All-day bounds are YYYY-MM-DD; convert to local midnight minute positions.
+bool allDayMinutes(const std::string& date, int* startMinute, int* endMinute) {
+  if (date.size() < 10) return false;
+  struct tm parsed;
+  std::memset(&parsed, 0, sizeof(parsed));
+  parsed.tm_year = std::atoi(date.substr(0, 4).c_str()) - 1900;
+  parsed.tm_mon = std::atoi(date.substr(5, 2).c_str()) - 1;
+  parsed.tm_mday = std::atoi(date.substr(8, 2).c_str());
+  parsed.tm_hour = 0;
+  parsed.tm_min = 0;
+  parsed.tm_sec = 0;
+  const time_t instant = mktime(&parsed);
+  if (instant == static_cast<time_t>(-1)) return false;
+  *startMinute = localMinutes(instant);
+  *endMinute = *startMinute + 24 * 60;
+  return true;
+}
+
+std::string minutesLabel(int minutes) {
+  minutes = ((minutes % 1440) + 1440) % 1440;
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "%02d:%02d", minutes / 60, minutes % 60);
+  return buffer;
+}
+
+// ---------------------------------------------------------------------------
+// Raised-button rendering. GTK2 has no CSS, so each button is a GtkEventBox
+// containing a two-tone frame: outer shadow offset gives the raised edge.
+// ---------------------------------------------------------------------------
+
+struct ButtonSpec {
+  std::string label;
+  int width = 0;
+  int height = 0;
+};
+
+GtkWidget* makeRaisedButton(const std::string& label, int width) {
+  GtkWidget* shadow = gtk_event_box_new();
+  GdkColor shadowColor;
+  gdk_color_parse(kShadow, &shadowColor);
+  gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &shadowColor);
+  gtk_widget_set_size_request(shadow, width, 0);
+
+  GtkWidget* bevel = gtk_event_box_new();
+  GdkColor bevelColor;
+  gdk_color_parse(kInk, &bevelColor);
+  gtk_widget_modify_bg(bevel, GTK_STATE_NORMAL, &bevelColor);
+  gtk_container_set_border_width(GTK_CONTAINER(bevel), 2);
+
+  GtkWidget* face = gtk_button_new_with_label(label.c_str());
+  GdkColor faceColor;
+  gdk_color_parse(kButtonFace, &faceColor);
+  gtk_widget_modify_bg(face, GTK_STATE_NORMAL, &faceColor);
+  gtk_widget_modify_bg(face, GTK_STATE_PRELIGHT, &faceColor);
+  GtkWidget* faceLabel = gtk_bin_get_child(GTK_BIN(face));
+  if (faceLabel) {
+    GdkColor inkColor;
+    gdk_color_parse(kInk, &inkColor);
+    gtk_widget_modify_fg(faceLabel, GTK_STATE_NORMAL, &inkColor);
+    gtk_widget_modify_fg(faceLabel, GTK_STATE_PRELIGHT, &inkColor);
+  }
+
+  gtk_container_add(GTK_CONTAINER(bevel), face);
+  gtk_container_add(GTK_CONTAINER(shadow), bevel);
+  gtk_widget_show(face);
+  gtk_widget_show(bevel);
+  gtk_widget_show(shadow);
+  return shadow;
+}
+
+void styleLabel(GtkWidget* label, double size, bool bold, const char* color) {
+  PangoAttrList* attributes = pango_attr_list_new();
+  pango_attr_list_insert(attributes, pango_attr_size_new(static_cast<int>(size * PANGO_SCALE)));
+  if (bold) pango_attr_list_insert(attributes, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+  gtk_label_set_attributes(GTK_LABEL(label), attributes);
+  pango_attr_list_unref(attributes);
+  GdkColor ink;
+  gdk_color_parse(color, &ink);
+  gtk_widget_modify_fg(label, GTK_STATE_NORMAL, &ink);
+}
+
+GtkWidget* makeLabel(const std::string& text, double size, bool bold, const char* color = kInk) {
+  GtkWidget* label = gtk_label_new(text.c_str());
+  styleLabel(label, size, bold, color);
+  gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
+  return label;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP client. Runs curl off the main thread; the response is delivered back
+// through g_idle_add so no GTK call happens on the worker.
+// ---------------------------------------------------------------------------
+
+struct HttpRequest {
+  std::string method;
+  std::string url;
+  std::string token;
+  std::string body;
+  bool wantsJson = true;
+};
+
+struct HttpResult {
+  bool ok = false;
+  long status = 0;
+  std::string body;
+  std::string error;
+};
+
+class HttpClient {
+ public:
+  explicit HttpClient(const std::string& dataDir) : dataDir_(dataDir) {}
+
+  // Runs a command synchronously. Public so the picture fetch can reuse it.
+  static bool run(const std::vector<std::string>& arguments, std::string* output, std::string* error) {
+    std::vector<gchar*> argv;
+    for (size_t i = 0; i < arguments.size(); ++i) argv.push_back(const_cast<gchar*>(arguments[i].c_str()));
+    argv.push_back(NULL);
+    gchar* stdoutText = NULL;
+    gchar* stderrText = NULL;
+    gint exitStatus = 0;
+    GError* spawnError = NULL;
+    const gboolean ok = g_spawn_sync(NULL, &argv[0], NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
+                                     &stdoutText, &stderrText, &exitStatus, &spawnError);
+    if (output) *output = stdoutText ? stdoutText : "";
+    if (error) *error = stderrText ? stderrText : "";
+    if (stdoutText) g_free(stdoutText);
+    if (stderrText) g_free(stderrText);
+    if (spawnError) g_error_free(spawnError);
+    return ok && exitStatus == 0;
+  }
+
+  HttpResult perform(const HttpRequest& request) const {
+    HttpResult result;
+    const std::string bodyPath = dataDir_ + "/http-body.json";
+    const std::string headPath = dataDir_ + "/http-head.txt";
+    std::vector<std::string> args;
+    args.push_back("curl");
+    args.push_back("--silent");
+    args.push_back("--show-error");
+    args.push_back("--location");
+    args.push_back("--connect-timeout");
+    args.push_back("10");
+    args.push_back("--max-time");
+    args.push_back("45");
+    args.push_back("-X");
+    args.push_back(request.method);
+    args.push_back("-H");
+    args.push_back("Accept: application/json");
+    args.push_back("-H");
+    args.push_back("Access-Token: " + request.token);
+    if (!request.body.empty()) {
+      args.push_back("-H");
+      args.push_back("Content-Type: application/json");
+      args.push_back("--data-binary");
+      args.push_back(request.body);
+    }
+    args.push_back("-D");
+    args.push_back(headPath);
+    args.push_back("-o");
+    args.push_back(bodyPath);
+    args.push_back("--write-out");
+    args.push_back("%{http_code}");
+    args.push_back(request.url);
+
+    std::string code;
+    std::string err;
+    if (!run(args, &code, &err)) {
+      result.error = trim(err).empty() ? "Network request failed." : trim(err);
+      return result;
+    }
+    result.status = std::atol(trim(code).c_str());
+    result.body = readFile(bodyPath);
+    result.ok = true;
+    return result;
+  }
+
+ private:
+  std::string dataDir_;
+};
+
+// ---------------------------------------------------------------------------
+// Timeline layout. Both columns share one 6AM-midnight scale; overlapping and
+// all-day entries get deterministic lanes so nothing obscures another tile.
+// ---------------------------------------------------------------------------
+
+struct PlacedEntry {
+  bool focus = false;
+  const CalendarEvent* event = NULL;
+  const FocusEntry* focusEntry = NULL;
+  int startMinute = 0;
+  int endMinute = 0;
+  int lane = 0;
+  int laneCount = 1;
+};
+
+const int kTimelineStart = 360;   // 6 AM
+const int kTimelineEnd = 1440;    // midnight
+const int kTimelineTop = 650;
+const int kTimelineHeight = 1050;
+
+int layoutMinute(int minute) {
+  return kTimelineTop + (minute - kTimelineStart) * kTimelineHeight / (kTimelineEnd - kTimelineStart);
+}
+
+template <typename T>
+bool eventMinutes(const T& entry, bool allDay, int* startMinute, int* endMinute) {
+  if (allDay) {
+    const std::string date = allDay && !entry.start.empty() ? entry.start.substr(0, 10) : entry.start;
+    return allDayMinutes(date, startMinute, endMinute);
+  }
+  time_t startInstant = 0;
+  time_t endInstant = 0;
+  if (!parseRfc3339(entry.start, &startInstant) || !parseRfc3339(entry.end, &endInstant)) return false;
+  *startMinute = localMinutes(startInstant);
+  *endMinute = localMinutes(endInstant);
+  if (*endMinute <= *startMinute) *endMinute += 1440;  // crosses local midnight
+  return true;
+}
+
+// Assign lanes to intervals so overlaps never share a row.
+void assignLanes(std::vector<PlacedEntry>* entries) {
+  std::vector<size_t> order(entries->size());
+  for (size_t i = 0; i < entries->size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return (*entries)[a].startMinute < (*entries)[b].startMinute;
+  });
+  std::map<int, std::vector<size_t>> clusters;  // cluster key -> indices
+  std::vector<int> laneEnds;
+  std::vector<size_t> active;
+  for (size_t idx = 0; idx < order.size(); ++idx) {
+    const size_t entry = order[idx];
+    // Drop entries that ended before this one starts, then compact lanes.
+    std::vector<size_t> remaining;
+    for (size_t a = 0; a < active.size(); ++a) {
+      if ((*entries)[active[a]].endMinute > (*entries)[entry].startMinute) remaining.push_back(active[a]);
+    }
+    active = remaining;
+    int lane = 0;
+    while (true) {
+      bool used = false;
+      for (size_t a = 0; a < active.size(); ++a) {
+        if ((*entries)[active[a]].lane == lane) { used = true; break; }
+      }
+      if (!used) break;
+      ++lane;
+    }
+    (*entries)[entry].lane = lane;
+    active.push_back(entry);
+    const int laneTotal = static_cast<int>(active.size()) > 0 ? static_cast<int>(active.size()) : 1;
+    for (size_t a = 0; a < active.size(); ++a) {
+      PlacedEntry& placed = (*entries)[active[a]];
+      if (placed.laneCount < laneTotal) placed.laneCount = laneTotal;
+    }
+  }
+  (void)clusters;
+  (void)laneEnds;
+}
+
+}  // namespace
+
+// Minimal JSON string escaping for hand-built request bodies. Server output is
+// still parsed with cJSON; only our own small payloads are constructed inline,
+// because the SDK's libcjson does not export the cJSON_Add* helpers.
+std::string jsonEscape(const std::string& value) {
+  std::string out;
+  out.reserve(value.size() + 8);
+  for (size_t i = 0; i < value.size(); ++i) {
+    const char c = value[i];
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char buffer[8];
+          std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+          out += buffer;
+        } else {
+          out += c;
+        }
+    }
+  }
+  return out;
+}
+
+std::string jsonPair(const std::string& key, const std::string& value) {
+  return "\"" + jsonEscape(key) + "\":\"" + jsonEscape(value) + "\"";
+}
+
+// ---------------------------------------------------------------------------
+// App. Owns all widgets and the retained state; single instance per window.
+// ---------------------------------------------------------------------------
+
+class ScribeApp {
+ public:
+  ScribeApp(const std::string& root, GtkWidget* window)
+      : root_(root), window_(window), settingsPath_(root + "/config.ini"), dataPath_(root + "/data"),
+        settings_(loadSettings(settingsPath_)), http_(dataPath_),
+        page_(NULL), contentBox_(NULL), timerLabel_(NULL), clockLabel_(NULL), statusLabel_(NULL),
+        loading_(false), backendBusy_(false) {
+    makeDirectory(dataPath_);
+    pthread_mutex_init(&mutex_, NULL);
+  }
+
+  ~ScribeApp() {
+    cancelPending();
+    pthread_mutex_destroy(&mutex_);
+  }
+
+  void start() {
+    if (settings_.deviceId.empty() || settings_.accessToken.empty()) {
+      settingsMessage_ = "Enter server settings, then tap Save.";
+      settings();
+      return;
+    }
+    showDashboardPage("Loading dashboard...");
+    refreshAsync();
+  }
+
+ private:
+  // --- widget plumbing -----------------------------------------------------
+
+  struct Callback {
+    ScribeApp* app;
+    void (ScribeApp::*method)();
+  };
+
+  static void callbackShim(GtkWidget*, gpointer data) {
+    Callback* callback = static_cast<Callback*>(data);
+    (callback->app->*(callback->method))();
+  }
+
+  static void callbackDestroy(gpointer data, GClosure*) { delete static_cast<Callback*>(data); }
+
+  void addButton(GtkWidget* box, const std::string& text, void (ScribeApp::*method)(), int width = 220) {
+    GtkWidget* button = makeRaisedButton(text, width);
+    // makeRaisedButton nests shadow(eventbox) > bevel(eventbox) > face(GtkButton).
+    // The click signal must land on the GtkButton face, not on a label or box.
+    GtkWidget* bevel = gtk_bin_get_child(GTK_BIN(button));
+    GtkWidget* face = gtk_bin_get_child(GTK_BIN(bevel));
+    g_signal_connect_data(face, "clicked", G_CALLBACK(callbackShim), new Callback{this, method},
+                          callbackDestroy, static_cast<GConnectFlags>(0));
+    gtk_box_pack_start(GTK_BOX(box), button, FALSE, FALSE, 0);
+  }
+
+  void addLabel(GtkWidget* box, const std::string& text, double size = 26, bool bold = false) {
+    gtk_box_pack_start(GTK_BOX(box), makeLabel(text, size, bold), FALSE, FALSE, 0);
+  }
+
+  GtkWidget* addEntry(GtkWidget* box, const std::string& label, const std::string& value) {
+    GtkWidget* row = gtk_hbox_new(FALSE, 16);
+    GtkWidget* caption = makeLabel(label, 26, false);
+    gtk_widget_set_size_request(caption, 360, -1);
+    gtk_box_pack_start(GTK_BOX(row), caption, FALSE, FALSE, 0);
+    GtkWidget* entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
+    gtk_widget_set_size_request(entry, 900, 64);
+    gtk_box_pack_start(GTK_BOX(row), entry, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    return entry;
+  }
+
+  void clearRoot() {
+    // A GtkWindow holds exactly one child. Detach and destroy the current page
+    // before the next one is added, otherwise the second gtk_container_add
+    // fails its bin->child == NULL assertion and later container walks hit a
+    // stale child (the "GTK_IS_CONTAINER" critical).
+    if (page_) {
+      gtk_container_remove(GTK_CONTAINER(window_), page_);
+      page_ = NULL;
+    }
+    contentBox_ = NULL;
+    timerLabel_ = NULL;
+    clockLabel_ = NULL;
+    statusLabel_ = NULL;
+  }
+
+  // --- thread-safe network -------------------------------------------------
+
+  void cancelPending() {
+    if (loading_) {
+      pthread_mutex_lock(&mutex_);
+      cancelled_ = true;
+      pthread_mutex_unlock(&mutex_);
+    }
+  }
+
+  bool takeCancelled() {
+    pthread_mutex_lock(&mutex_);
+    const bool cancelled = cancelled_;
+    cancelled_ = false;
+    pthread_mutex_unlock(&mutex_);
+    return cancelled;
+  }
+
+  struct RefreshTask {
+    ScribeApp* app;
+    HttpRequest request;
+  };
+
+  struct ActionResult {
+    ScribeApp* app;
+    std::string method;
+    std::string url;
+    std::string body;
+    HttpResult result;
+    std::string actionLabel;
+  };
+
+  static gpointer refreshThread(gpointer data) {
+    RefreshTask* task = static_cast<RefreshTask*>(data);
+    HttpResult result = task->app->http_.perform(task->request);
+    ActionResult* out = new ActionResult;
+    out->app = task->app;
+    out->method = "GET";
+    out->actionLabel = "refresh";
+    out->result = result;
+    g_idle_add(onRefreshDone, out);
+    delete task;
+    return NULL;
+  }
+
+  static gboolean onRefreshDone(gpointer data) {
+    ActionResult* action = static_cast<ActionResult*>(data);
+    ScribeApp* app = action->app;
+    app->loading_ = false;
+    const bool cancelled = app->takeCancelled();
+    if (!action->result.ok) {
+      // Retain the last-known dashboard and show a clear, bounded error.
+      app->setStatus("Offline: " + action->result.error);
+      if (!app->haveState_) app->showDashboardPage("No connection. Showing last state when available.");
+      delete action;
+      return FALSE;
+    }
+    if (action->result.status != 200) {
+      app->lastError_ = app->extractError(action->result.body, action->result.status);
+      app->setStatus(app->lastError_);
+      delete action;
+      return FALSE;
+    }
+    if (cancelled) { delete action; return FALSE; }
+    app->state_ = parseDashboard(action->result.body);
+    app->haveState_ = true;
+    app->backendBusy_ = false;
+    if (app->pendingAction_.empty()) app->renderDashboard();
+    app->lastError_.clear();
+    delete action;
+    return FALSE;
+  }
+
+  static gboolean onActionDone(gpointer data) {
+    ActionResult* action = static_cast<ActionResult*>(data);
+    ScribeApp* app = action->app;
+    app->loading_ = false;
+    if (!action->result.ok) {
+      app->setStatus("Action failed: " + action->result.error + " Retry keeps your draft.");
+      app->draftRetained_ = true;
+      delete action;
+      return FALSE;
+    }
+    if (action->result.status == 409) {
+      app->lastError_ = "Conflict: " + app->extractError(action->result.body, 409) + " Your draft is kept.";
+      app->setStatus(app->lastError_);
+      app->draftRetained_ = true;
+      delete action;
+      return FALSE;
+    }
+    if (action->result.status == 503) {
+      app->setStatus("Provider unavailable: " + app->extractError(action->result.body, 503));
+      delete action;
+      return FALSE;
+    }
+    // Error envelope with a status field inside a 200 body.
+    const long embedded = app->extractStatus(action->result.body);
+    if (action->result.status != 200 || embedded >= 400) {
+      app->setStatus(app->extractError(action->result.body, action->result.status ? action->result.status : embedded));
+      app->draftRetained_ = true;
+      delete action;
+      return FALSE;
+    }
+    // The response is the full dashboard state; adopt it so the UI reflects
+    // only a verified server transition.
+    DashboardState updated = parseDashboard(action->result.body);
+    if (updated.error.empty() && !updated.revision.empty()) {
+      app->state_ = updated;
+      app->haveState_ = true;
+    }
+    app->pendingAction_.clear();
+    app->draftRetained_ = false;
+    app->setStatus("Saved.");
+    app->renderDashboard();
+    delete action;
+    return FALSE;
+  }
+
+  long extractStatus(const std::string& json) const {
+    cJSON* root = cJSON_Parse(json.c_str());
+    if (!root) return 0;
+    const long status = jsonLong(root, "status", 0);
+    cJSON_Delete(root);
+    return status;
+  }
+
+  std::string extractError(const std::string& json, long httpStatus) const {
+    cJSON* root = cJSON_Parse(json.c_str());
+    std::string message;
+    if (root) {
+      cJSON* error = cJSON_GetObjectItem(root, "error");
+      if (error) {
+        const std::string code = jsonString(error, "code");
+        message = jsonString(error, "message");
+        if (message.empty()) message = code;
+      }
+      if (message.empty()) message = jsonString(root, "error");
+      cJSON_Delete(root);
+    }
+    if (message.empty()) message = "HTTP " + std::to_string(httpStatus);
+    return message;
+  }
+
+  std::string joinUrl(const std::string& path) const {
+    std::string base = trim(settings_.baseUrl);
+    while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
+    return base + path;
+  }
+
+  void refreshAsync() {
+    if (settings_.deviceId.empty() || settings_.accessToken.empty()) {
+      settingsMessage_ = "Enter server settings, then tap Save.";
+      settings();
+      return;
+    }
+    loading_ = true;
+    RefreshTask* task = new RefreshTask;
+    task->app = this;
+    task->request.method = "GET";
+    task->request.url = joinUrl("/dashboard");
+    task->request.token = settings_.accessToken;
+    pthread_t thread;
+    pthread_create(&thread, NULL, refreshThread, task);
+    pthread_detach(thread);
+  }
+
+  // Fire a mutation on a worker thread. request_id stays stable across retries
+  // so a resend is idempotent; revision comes from the last snapshot.
+  void sendAction(const std::string& method, const std::string& path, const std::string& body, const std::string& label) {
+    if (backendBusy_) return;
+    backendBusy_ = true;
+    loading_ = true;
+    pendingAction_ = label;
+    setStatus("Sending " + label + "...");
+    ActionResult* action = new ActionResult;
+    action->app = this;
+    action->method = method;
+    action->url = joinUrl(path);
+    action->body = body;
+    action->actionLabel = label;
+    action_ = action;  // set before the worker so it always has a destination
+    RefreshTask* task = new RefreshTask;
+    task->app = this;
+    task->request.method = method;
+    task->request.url = action->url;
+    task->request.token = settings_.accessToken;
+    task->request.body = body;
+    pthread_t thread;
+    pthread_create(&thread, NULL, actionThread, task);
+    pthread_detach(thread);
+  }
+
+  static gpointer actionThread(gpointer data) {
+    RefreshTask* task = static_cast<RefreshTask*>(data);
+    ScribeApp* app = task->app;
+    HttpResult result = app->http_.perform(task->request);
+    // Reuse the pending ActionResult allocated in sendAction.
+    ActionResult* action = app->action_;
+    action->result = result;
+    g_idle_add(onActionDone, action);
+    app->action_ = NULL;
+    delete task;
+    return NULL;
+  }
+
+  void setStatus(const std::string& text) {
+    if (statusLabel_) gtk_label_set_text(GTK_LABEL(statusLabel_), text.c_str());
+  }
+
+  // --- pages ---------------------------------------------------------------
+
+  void showDashboardPage(const std::string& message) {
+    clearRoot();
+    page_ = gtk_vbox_new(FALSE, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(page_), 14);
+    GtkWidget* header = buildTimerStrip();
+    gtk_box_pack_start(GTK_BOX(page_), header, FALSE, FALSE, 0);
+    contentBox_ = gtk_vbox_new(FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(page_), contentBox_, TRUE, TRUE, 0);
+    statusLabel_ = makeLabel(message, 22, false, kMuted);
+    gtk_misc_set_alignment(GTK_MISC(statusLabel_), 0.0, 0.5);
+    gtk_box_pack_end(GTK_BOX(page_), statusLabel_, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(window_), page_);
+    gtk_widget_show_all(window_);
+  }
+
+  GtkWidget* buildTimerStrip() {
+    GtkWidget* strip = gtk_hbox_new(FALSE, 18);
+    const std::string countdown = countdownText();
+    timerLabel_ = makeLabel("Timer: " + countdown, 34, true);
+    gtk_box_pack_start(GTK_BOX(strip), timerLabel_, FALSE, FALSE, 0);
+    addButton(strip, "Start", &ScribeApp::timerStart, 180);
+    addButton(strip, "Pause", &ScribeApp::timerPause, 180);
+    addButton(strip, "Resume", &ScribeApp::timerResume, 180);
+    addButton(strip, "Stop", &ScribeApp::timerStop, 180);
+    addButton(strip, "Reset", &ScribeApp::timerReset, 180);
+    GtkWidget* spacer = gtk_label_new("");
+    gtk_box_pack_start(GTK_BOX(strip), spacer, TRUE, TRUE, 0);
+    clockLabel_ = makeLabel(formatDateLabel(now()) + "  " + formatClock(now()), 34, true);
+    gtk_misc_set_alignment(GTK_MISC(clockLabel_), 1.0, 0.5);
+    gtk_box_pack_end(GTK_BOX(strip), clockLabel_, FALSE, FALSE, 0);
+    return strip;
+  }
+
+  std::string countdownText() const {
+    if (state_.timer.status == "running") {
+      long remaining = state_.timer.remainingSeconds;
+      // Recompute from the deadline so a stale snapshot still counts down.
+      time_t deadline = 0;
+      if (state_.timer.hasDeadline && parseRfc3339(state_.timer.deadline, &deadline)) {
+        const long seconds = static_cast<long>(deadline - now());
+        if (seconds > 0) remaining = seconds;
+      }
+      if (remaining < 0) remaining = 0;
+      char buffer[32];
+      std::snprintf(buffer, sizeof(buffer), "%s %ld:%02ld", state_.timer.phase.c_str(), remaining / 60, remaining % 60);
+      return buffer;
+    }
+    if (state_.timer.status == "paused") return "paused " + state_.timer.name;
+    if (state_.timer.status == "completed") return "completed";
+    return "idle";
+  }
+
+  void renderDashboard() {
+    if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
+    // Rebuild the content region; keep the persistent timer strip.
+    if (!contentBox_) { showDashboardPage("Loading..."); }
+    // A successful render clears any stale loading/error status text.
+    setStatus("");
+    GList* children = gtk_container_get_children(GTK_CONTAINER(contentBox_));
+    for (GList* item = children; item; item = item->next) gtk_widget_destroy(GTK_WIDGET(item->data));
+    g_list_free(children);
+
+    GtkWidget* supportRow = buildSupportRow();
+    gtk_box_pack_start(GTK_BOX(contentBox_), supportRow, FALSE, FALSE, 0);
+
+    GtkWidget* timeline = buildTimeline();
+    gtk_box_pack_start(GTK_BOX(contentBox_), timeline, TRUE, TRUE, 0);
+
+    GtkWidget* footer = buildFooter();
+    gtk_box_pack_start(GTK_BOX(contentBox_), footer, FALSE, FALSE, 0);
+
+    if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
+    gtk_widget_show_all(window_);
+  }
+
+  GtkWidget* buildSupportRow() {
+    // Weather (exact smaller geometry), trackers (placeholders until rules are
+    // confirmed), and the configured picture region. Empty picture stays empty.
+    GtkWidget* row = gtk_hbox_new(FALSE, 24);
+
+    GtkWidget* weather = gtk_frame_new(NULL);
+    gtk_widget_set_size_request(weather, 331, 244);
+    GtkWidget* weatherBox = gtk_vbox_new(FALSE, 4);
+    if (state_.weatherAvailable) {
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(state_.weatherLocation, 30, true), FALSE, FALSE, 0);
+      char temp[32];
+      std::snprintf(temp, sizeof(temp), "%.0f%s", state_.weatherTemperature, state_.weatherUnit.c_str());
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(temp, 52, true), FALSE, FALSE, 0);
+    } else {
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel("Weather unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_container_add(GTK_CONTAINER(weather), weatherBox);
+    gtk_box_pack_start(GTK_BOX(row), weather, FALSE, FALSE, 0);
+
+    GtkWidget* trackers = gtk_hbox_new(FALSE, 24);
+    if (state_.trackersConfigured && !state_.trackers.empty()) {
+      for (size_t i = 0; i < state_.trackers.size() && i < 3; ++i) {
+        const Tracker& tracker = state_.trackers[i];
+        const std::string text = tracker.hasDays
+            ? tracker.name + ": " + std::to_string(tracker.days) + " days"
+            : tracker.name + ": not configured";
+        gtk_box_pack_start(GTK_BOX(trackers), makeLabel(text, 30, true), FALSE, FALSE, 0);
+      }
+    } else {
+      // Unconfirmed rules: show separate, clearly disabled placeholders.
+      const char* names[] = {"SPAA", "Edge", "Lying"};
+      for (int i = 0; i < 3; ++i) {
+        gtk_box_pack_start(GTK_BOX(trackers), makeLabel(std::string(names[i]) + ": disabled", 26, false, kMuted), FALSE, FALSE, 0);
+      }
+    }
+    gtk_box_pack_start(GTK_BOX(row), trackers, TRUE, TRUE, 0);
+
+    GtkWidget* picture = gtk_frame_new(NULL);
+    gtk_widget_set_size_request(picture, 588, 122);
+    if (state_.pictureAvailable && !state_.pictureUrl.empty()) {
+      GdkPixbuf* pixbuf = loadRemotePixbuf(state_.pictureUrl);
+      if (pixbuf) {
+        GtkWidget* image = gtk_image_new_from_pixbuf(pixbuf);
+        g_object_unref(pixbuf);
+        gtk_container_add(GTK_CONTAINER(picture), image);
+      } else {
+        gtk_container_add(GTK_CONTAINER(picture), makeLabel("Picture unavailable", 22, false, kMuted));
+      }
+    }
+    // Empty configured picture stays empty: no placeholder, no invented image.
+    gtk_box_pack_start(GTK_BOX(row), picture, FALSE, FALSE, 0);
+    return row;
+  }
+
+  GtkWidget* buildTimeline() {
+    GtkWidget* area = gtk_hbox_new(FALSE, 0);
+
+    GtkWidget* focusColumn = gtk_vbox_new(FALSE, 4);
+    gtk_widget_set_size_request(focusColumn, 970, -1);
+    gtk_box_pack_start(GTK_BOX(focusColumn), makeLabel("Focus Log", 30, true), FALSE, FALSE, 0);
+    GtkWidget* focusList = gtk_vbox_new(FALSE, 6);
+    if (state_.focusLogAvailable) {
+      if (state_.focusLog.empty()) {
+        gtk_box_pack_start(GTK_BOX(focusList), makeLabel("No focus sessions today", 24, false, kMuted), FALSE, FALSE, 0);
+      } else {
+        for (size_t i = 0; i < state_.focusLog.size(); ++i) {
+          const FocusEntry& entry = state_.focusLog[i];
+          const std::string time = timeRangeLabel(entry.start, entry.end, false);
+          gtk_box_pack_start(GTK_BOX(focusList), makeTimelineCard(entry.name, time, false), FALSE, FALSE, 0);
+        }
+      }
+    } else {
+      gtk_box_pack_start(GTK_BOX(focusList), makeLabel("Focus Log unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(focusColumn), focusList, TRUE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(area), focusColumn, FALSE, FALSE, 0);
+
+    GtkWidget* rail = gtk_vbox_new(FALSE, 0);
+    gtk_widget_set_size_request(rail, 120, -1);
+    gtk_box_pack_start(GTK_BOX(rail), buildClockMarker(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(area), rail, FALSE, FALSE, 0);
+
+    GtkWidget* calendarColumn = gtk_vbox_new(FALSE, 4);
+    gtk_widget_set_size_request(calendarColumn, 970, -1);
+    gtk_box_pack_start(GTK_BOX(calendarColumn), makeLabel("Agenda", 30, true), FALSE, FALSE, 0);
+    GtkWidget* calendarList = gtk_vbox_new(FALSE, 6);
+    if (state_.calendarAvailable) {
+      if (state_.events.empty()) {
+        gtk_box_pack_start(GTK_BOX(calendarList), makeLabel("No events today", 24, false, kMuted), FALSE, FALSE, 0);
+      } else {
+        for (size_t i = 0; i < state_.events.size(); ++i) {
+          calendarList = appendCalendarCard(calendarList, i);
+        }
+      }
+    } else {
+      gtk_box_pack_start(GTK_BOX(calendarList), makeLabel("Calendar unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(calendarColumn), calendarList, TRUE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(area), calendarColumn, TRUE, TRUE, 0);
+    return area;
+  }
+
+  GtkWidget* appendCalendarCard(GtkWidget* box, size_t index) {
+    const CalendarEvent& event = state_.events[index];
+    const std::string time = timeRangeLabel(event.start, event.end, event.allDay);
+    GtkWidget* card = makeTimelineCard(event.name, time, true);
+    // makeTimelineCard nests shadow(eventbox) > faceWidget(GtkButton) > row.
+    // Resolve the button directly; a deeper chain lands on the inner GtkHBox,
+    // which has no clicked signal and silently drops the tap.
+    GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
+    EventCallback* data = new EventCallback{this, index};
+    g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
+    gtk_box_pack_start(GTK_BOX(box), card, FALSE, FALSE, 0);
+    return box;
+  }
+
+  struct EventCallback {
+    ScribeApp* app;
+    size_t index;
+  };
+
+  static void eventShim(GtkWidget*, gpointer data) {
+    EventCallback* callback = static_cast<EventCallback*>(data);
+    callback->app->openEvent(callback->index);
+  }
+
+  static void eventDestroy(gpointer data, GClosure*) { delete static_cast<EventCallback*>(data); }
+
+  GtkWidget* makeTimelineCard(const std::string& name, const std::string& time, bool selectable) {
+    GtkWidget* shadow = gtk_event_box_new();
+    GdkColor ink;
+    gdk_color_parse(kInk, &ink);
+    gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &ink);
+    GtkWidget* faceWidget = selectable ? gtk_button_new() : gtk_event_box_new();
+    GdkColor paper;
+    gdk_color_parse(kPaper, &paper);
+    if (selectable) {
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_PRELIGHT, &paper);
+    } else {
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
+    }
+    GtkWidget* row = gtk_hbox_new(FALSE, 0);
+    GtkWidget* nameLabel = makeLabel(name, 28, true);
+    gtk_misc_set_alignment(GTK_MISC(nameLabel), 0.0, 0.5);
+    gtk_widget_set_size_request(nameLabel, 550, -1);
+    gtk_box_pack_start(GTK_BOX(row), nameLabel, FALSE, FALSE, 24);
+
+    GtkWidget* divider = gtk_vseparator_new();
+    gtk_widget_set_size_request(divider, 2, -1);
+    gtk_box_pack_start(GTK_BOX(row), divider, FALSE, FALSE, 0);
+
+    GtkWidget* timeLabel = makeLabel(time, 28, false);
+    gtk_misc_set_alignment(GTK_MISC(timeLabel), 1.0, 0.5);
+    gtk_widget_set_size_request(timeLabel, 328, -1);
+    gtk_box_pack_end(GTK_BOX(row), timeLabel, FALSE, FALSE, 24);
+
+    if (selectable) {
+      gtk_container_add(GTK_CONTAINER(faceWidget), row);
+    } else {
+      gtk_container_add(GTK_CONTAINER(faceWidget), row);
+    }
+    gtk_container_add(GTK_CONTAINER(shadow), faceWidget);
+    gtk_widget_show_all(shadow);
+    return shadow;
+  }
+
+  GtkWidget* buildClockMarker() {
+    GtkWidget* box = gtk_vbox_new(FALSE, 2);
+    GtkWidget* now = makeLabel("now", 20, false, kMuted);
+    gtk_misc_set_alignment(GTK_MISC(now), 0.5, 0.5);
+    gtk_box_pack_start(GTK_BOX(box), now, FALSE, FALSE, 0);
+    GtkWidget* marker = gtk_label_new("\u25CF");
+    gtk_box_pack_start(GTK_BOX(box), marker, FALSE, FALSE, 0);
+    return box;
+  }
+
+  GtkWidget* buildFooter() {
+    GtkWidget* footer = gtk_hbox_new(FALSE, 18);
+    GtkWidget* thermostat = gtk_hbox_new(FALSE, 12);
+    if (state_.thermostat.available) {
+      char temp[64];
+      std::snprintf(temp, sizeof(temp), "%.0f%s → target %.0f", state_.thermostat.indoorTemperature,
+                    state_.thermostat.unit.c_str(), state_.thermostat.target);
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(temp, 26, true), FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(state_.thermostat.pending ? "pending" : "synced", 22, false, kMuted), FALSE, FALSE, 0);
+    } else {
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel("Thermostat unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(footer), thermostat, TRUE, TRUE, 0);
+    addButton(footer, "Calendar", &ScribeApp::openCalendar, 220);
+    addButton(footer, "Thermostat", &ScribeApp::openThermostat, 220);
+    addButton(footer, "Settings", &ScribeApp::settings, 200);
+    addButton(footer, "Exit", &ScribeApp::exitApp, 160);
+    return footer;
+  }
+
+  // --- timer actions -------------------------------------------------------
+
+  std::string mutationEnvelope(const std::string& action) {
+    return "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("revision", state_.revision) +
+           "," + jsonPair("action", action) + "}";
+  }
+
+  std::string nextRequestId() {
+    ++requestCounter_;
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%s-%ld-%ld", settings_.deviceId.c_str(),
+                  static_cast<long>(now()), requestCounter_);
+    return buffer;
+  }
+
+  void timerStart() {
+    std::string body = "{\"request_id\":\"" + nextRequestId() + "\",\"revision\":\"" + state_.revision + "\",\"action\":\"start\"}";
+    sendAction("POST", "/dashboard/timer", body, "start timer");
+  }
+  void timerPause() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("pause"), "pause timer");
+  }
+  void timerResume() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("resume"), "resume timer");
+  }
+  void timerStop() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("stop"), "stop timer");
+  }
+  void timerReset() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("reset"), "reset timer");
+  }
+
+  // --- calendar ------------------------------------------------------------
+
+  void openCalendar() {
+    if (!state_.calendarAvailable) { setStatus("Calendar provider unavailable."); return; }
+    selectedEvent_ = static_cast<size_t>(-1);
+    showEventPage();
+  }
+
+  void openEvent(size_t index) {
+    if (index >= state_.events.size()) return;
+    selectedEvent_ = index;
+    showEventDetailPage();
+  }
+
+  void showEventPage() {
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    GtkWidget* header = buildTimerStrip();
+    gtk_box_pack_start(GTK_BOX(page), header, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Calendar", 34, true), FALSE, FALSE, 0);
+    GtkWidget* list = gtk_vbox_new(FALSE, 8);
+    if (state_.events.empty()) {
+      gtk_box_pack_start(GTK_BOX(list), makeLabel("No events today", 26, false, kMuted), FALSE, FALSE, 0);
+    } else {
+      for (size_t i = 0; i < state_.events.size(); ++i) list = appendCalendarCard(list, i);
+    }
+    gtk_box_pack_start(GTK_BOX(page), list, TRUE, FALSE, 0);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "New event", &ScribeApp::openEventEditor, 240);
+    addButton(actions, "Home", &ScribeApp::home, 180);
+    gtk_box_pack_end(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel("", 22, false, kMuted);
+    gtk_box_pack_end(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void showEventDetailPage() {
+    if (selectedEvent_ >= state_.events.size()) { home(); return; }
+    const CalendarEvent& event = state_.events[selectedEvent_];
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(event.name, 36, true), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(timeRangeLabel(event.start, event.end, event.allDay), 26, false, kMuted), FALSE, FALSE, 0);
+    // Description is untrusted plain text; rendered as a non-editable label.
+    const std::string description = event.description.empty() ? "(no description)" : event.description;
+    GtkWidget* descScroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_size_request(descScroll, -1, 500);
+    GtkWidget* descLabel = gtk_label_new(description.c_str());
+    styleLabel(descLabel, 26, false, kInk);
+    gtk_label_set_line_wrap(GTK_LABEL(descLabel), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(descLabel), TRUE);
+    gtk_misc_set_alignment(GTK_MISC(descLabel), 0.0, 0.0);
+    gtk_scrolled_window_add_with_viewport(GTK_SCROLLED_WINDOW(descScroll), descLabel);
+    gtk_box_pack_start(GTK_BOX(page), descScroll, TRUE, TRUE, 0);
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    if (event.writable) {
+      addButton(actions, "Edit", &ScribeApp::openEventEditor, 200);
+      addButton(actions, "Delete", &ScribeApp::confirmDelete, 200);
+    } else {
+      gtk_box_pack_start(GTK_BOX(actions), makeLabel("Read-only calendar", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    addButton(actions, "Back", &ScribeApp::openCalendar, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel("", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void openEventEditor() {
+    const bool editing = selectedEvent_ < state_.events.size();
+    const CalendarEvent event = editing ? state_.events[selectedEvent_] : CalendarEvent();
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(editing ? "Edit event" : "New event", 34, true), FALSE, FALSE, 0);
+    titleEntry_ = addEntry(page, "Title", event.name);
+    dateEntry_ = addEntry(page, "Date (YYYY-MM-DD)", event.allDay ? event.start : event.start.substr(0, 10));
+    startEntry_ = addEntry(page, "Start (HH:MM)", event.allDay ? "" : event.start.substr(11, 5));
+    endEntry_ = addEntry(page, "End (HH:MM)", event.allDay ? "" : event.end.substr(11, 5));
+    descEntry_ = addEntry(page, "Description", event.description);
+    gtk_entry_set_visibility(GTK_ENTRY(descEntry_), TRUE);
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Save", &ScribeApp::saveEvent, 200);
+    addButton(actions, "Cancel", &ScribeApp::cancelEvent, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(editing ? "Editing selected occurrence." : "New event on the primary calendar.", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void saveEvent() {
+    const bool editing = selectedEvent_ < state_.events.size();
+    const std::string title = trim(gtk_entry_get_text(GTK_ENTRY(titleEntry_)));
+    const std::string date = trim(gtk_entry_get_text(GTK_ENTRY(dateEntry_)));
+    const std::string start = trim(gtk_entry_get_text(GTK_ENTRY(startEntry_)));
+    const std::string end = trim(gtk_entry_get_text(GTK_ENTRY(endEntry_)));
+    const std::string description = trim(gtk_entry_get_text(GTK_ENTRY(descEntry_)));
+    if (title.empty() || date.size() < 10) {
+      setStatus("Title and date are required.");
+      return;
+    }
+    const bool allDay = start.empty() || end.empty();
+    std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("calendar_id", editing ? state_.events[selectedEvent_].calendarId : "primary") + "," +
+        jsonPair("name", title) + "," + jsonPair("description", description) + ",";
+    if (allDay) {
+      payload += jsonPair("start", date) + "," + jsonPair("end", date) + ","
+          + "\"all_day\":true";
+    } else {
+      payload += jsonPair("start", date + "T" + start + ":00") + ","
+          + jsonPair("end", date + "T" + end + ":00") + ",\"all_day\":false";
+    }
+    if (editing) payload += "," + jsonPair("etag", state_.events[selectedEvent_].etag);
+    payload += "}";
+
+    if (editing) {
+      sendAction("PATCH", std::string("/dashboard/calendar/events/") + state_.events[selectedEvent_].id,
+                 payload, "save event");
+    } else {
+      sendAction("POST", "/dashboard/calendar/events", payload, "create event");
+    }
+  }
+
+  void cancelEvent() {
+    if (selectedEvent_ < state_.events.size()) showEventDetailPage();
+    else home();
+  }
+
+  void confirmDelete() {
+    if (selectedEvent_ >= state_.events.size()) return;
+    GtkWidget* dialog = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
+        GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO, "Delete this occurrence?");
+    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
+    gtk_widget_destroy(dialog);
+    if (response != GTK_RESPONSE_YES) return;
+    const CalendarEvent& event = state_.events[selectedEvent_];
+    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("etag", event.etag) + "}";
+    const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + event.calendarId;
+    sendAction("DELETE", path, payload, "delete event");
+  }
+
+  // --- thermostat ----------------------------------------------------------
+
+  void openThermostat() {
+    if (!state_.thermostat.available) { setStatus("Thermostat unavailable."); return; }
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Thermostat", 34, true), FALSE, FALSE, 0);
+    char current[64];
+    std::snprintf(current, sizeof(current), "Indoor %.0f%s", state_.thermostat.indoorTemperature, state_.thermostat.unit.c_str());
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(current, 28, false), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Mode: " + (state_.thermostat.mode.empty() ? "unknown" : state_.thermostat.mode), 26, false), FALSE, FALSE, 0);
+    char target[64];
+    std::snprintf(target, sizeof(target), "Target %.0f%s", state_.thermostat.target, state_.thermostat.unit.c_str());
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(target, 26, false), FALSE, FALSE, 0);
+    thermoUpEntry_ = addEntry(page, "Target", std::to_string(static_cast<int>(state_.thermostat.target)));
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Apply", &ScribeApp::applyThermostat, 200);
+    addButton(actions, "Home", &ScribeApp::home, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(state_.thermostat.pending ? "Pending server readback." : "Synced.", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void applyThermostat() {
+    const std::string target = trim(gtk_entry_get_text(GTK_ENTRY(thermoUpEntry_)));
+    const double value = std::atof(target.c_str());
+    char number[32];
+    std::snprintf(number, sizeof(number), "%g", value);
+    std::string payload = "{" + jsonPair("request_id", nextRequestId());
+    if (!state_.thermostat.mode.empty()) payload += "," + jsonPair("mode", state_.thermostat.mode);
+    payload += ",\"target\":" + std::string(number) + "}";
+    sendAction("POST", "/dashboard/thermostat", payload, "apply thermostat");
+  }
+
+  // --- settings ------------------------------------------------------------
+
+  void settings() {
+    GtkWidget* page = gtk_vbox_new(FALSE, 18);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 48);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("edisplay Scribe settings", 34, true), FALSE, FALSE, 0);
+    baseEntry_ = addEntry(page, "API URL", settings_.baseUrl);
+    deviceEntry_ = addEntry(page, "Device ID", settings_.deviceId);
+    tokenEntry_ = addEntry(page, "Access token", settings_.accessToken);
+    gtk_entry_set_visibility(GTK_ENTRY(tokenEntry_), FALSE);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Save", &ScribeApp::saveSettingsPage, 200);
+    addButton(actions, "Back", &ScribeApp::home, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(settingsMessage_, 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void saveSettingsPage() {
+    settings_.baseUrl = trim(gtk_entry_get_text(GTK_ENTRY(baseEntry_)));
+    settings_.deviceId = trim(gtk_entry_get_text(GTK_ENTRY(deviceEntry_)));
+    settings_.accessToken = trim(gtk_entry_get_text(GTK_ENTRY(tokenEntry_)));
+    const std::string contents = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
+        "\naccess_token=" + settings_.accessToken + "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
+    if (!writeFile(settingsPath_, contents)) {
+      setStatus("Cannot save settings.");
+      return;
+    }
+    refreshAsync();
+    home();
+  }
+
+  void exitApp() {
+    cancelPending();
+    gtk_main_quit();
+  }
+
+  void home() {
+    if (!haveState_) { refreshAsync(); return; }
+    renderDashboard();
+  }
+
+  void replacePage(GtkWidget* page) {
+    clearRoot();
+    page_ = gtk_vbox_new(FALSE, 8);
+    gtk_container_add(GTK_CONTAINER(window_), page_);
+    gtk_box_pack_start(GTK_BOX(page_), page, TRUE, TRUE, 0);
+    gtk_widget_show_all(window_);
+  }
+
+  // --- description helpers -------------------------------------------------
+
+  std::string timeRangeLabel(const std::string& start, const std::string& end, bool allDay) const {
+    if (allDay) return "all day";
+    time_t startInstant = 0;
+    time_t endInstant = 0;
+    if (!parseRfc3339(start, &startInstant) || !parseRfc3339(end, &endInstant)) return "";
+    return formatClock(startInstant) + " - " + formatClock(endInstant);
+  }
+
+  static time_t now() { return time(NULL); }
+
+  GdkPixbuf* loadRemotePixbuf(const std::string& url) const {
+    // Only http(s) URLs from the server are fetched; local file paths are not.
+    if (!hasPrefix(url, "http://") && !hasPrefix(url, "https://")) return NULL;
+    const std::string path = dataPath_ + "/picture.bin";
+    if (!fileExists(path)) {
+      std::vector<std::string> args;
+      args.push_back("curl");
+      args.push_back("--fail");
+      args.push_back("--silent");
+      args.push_back("--location");
+      args.push_back("--connect-timeout");
+      args.push_back("10");
+      args.push_back("--max-time");
+      args.push_back("30");
+      args.push_back("-o");
+      args.push_back(path + ".tmp");
+      args.push_back(url);
+      std::string out;
+      std::string err;
+      if (!HttpClient::run(args, &out, &err)) return NULL;
+      if (rename((path + ".tmp").c_str(), path.c_str()) != 0) return NULL;
+    }
+    GError* error = NULL;
+    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(path.c_str(), &error);
+    if (error) g_error_free(error);
+    return pixbuf;
+  }
+
+  // --- members -------------------------------------------------------------
+
+  std::string root_;
+  GtkWidget* window_;
+  std::string settingsPath_;
+  std::string dataPath_;
+  Settings settings_;
+  HttpClient http_;
+
+
+  GtkWidget* page_;
+  GtkWidget* contentBox_;
+  GtkWidget* timerLabel_;
+  GtkWidget* clockLabel_;
+  GtkWidget* statusLabel_;
+
+  GtkWidget* baseEntry_;
+  GtkWidget* deviceEntry_;
+  GtkWidget* tokenEntry_;
+  GtkWidget* titleEntry_;
+  GtkWidget* dateEntry_;
+  GtkWidget* startEntry_;
+  GtkWidget* endEntry_;
+  GtkWidget* descEntry_;
+  GtkWidget* thermoUpEntry_;
+
+  DashboardState state_;
+  bool haveState_ = false;
+  bool loading_ = false;
+  bool backendBusy_ = false;
+  bool draftRetained_ = false;
+  std::string pendingAction_;
+  std::string lastError_;
+  std::string settingsMessage_;
+  pthread_mutex_t mutex_;
+  bool cancelled_ = false;
+  long requestCounter_ = 0;
+  size_t selectedEvent_ = static_cast<size_t>(-1);
+  ActionResult* action_ = NULL;
+};
+
+int runScribeClient(int argc, char** argv, const std::string& root) {
+  gtk_init(&argc, &argv);
+  GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
+  gtk_window_fullscreen(GTK_WINDOW(window));
+  gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
+  g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+  ScribeApp app(root, window);
+  app.start();
+  gtk_widget_show(window);
+  gtk_main();
+  return 0;
+}
+
+// Entry point is provided by main.cpp so both front-ends share the binary.
+int scribe_client_main(int argc, char** argv) {
+  std::string executable = argc > 0 && argv[0] ? argv[0] : ".";
+  const size_t slash = executable.find_last_of('/');
+  const std::string bin = slash == std::string::npos ? "." : executable.substr(0, slash);
+  const size_t parentSlash = bin.find_last_of('/');
+  const std::string root = parentSlash == std::string::npos ? "." : bin.substr(0, parentSlash);
+  return runScribeClient(argc, argv, root);
+}
