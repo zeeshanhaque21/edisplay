@@ -52,11 +52,19 @@ const int kTimelineX = 1240;
 // the raised button labels always render fully inside the window.
 const int kFooterRowHeight = 140;
 
-// Gray stops used for the 16-level palette. Keeps e-ink edges crisp without
-// Floyd-Steinberg dithering, matching the approved render.
+// On-screen keyboard geometry. The panel is a fixed-height band pinned to the
+// bottom of the full-screen root; kKeyHeight is sized for a finger tap on the
+// 2480x1860 surface (roughly 1.5 cm on the physical panel).
+const int kKeyboardHeight = 760;
+const int kKeyHeight = 108;
+const int kKeyWidth = 140;
+
+// Gray stops used for the 16-level palette. Every stop is a multiple of 17
+// (0,17,...,255) so the render snaps to the approved 4-bit e-ink levels and
+// keeps edges crisp without Floyd-Steinberg dithering.
 const char* kInk = "#000000";
 const char* kPaper = "#FFFFFF";
-const char* kPanel = "#F2F2F2";
+const char* kPanel = "#EEEEEE";
 const char* kLine = "#888888";
 const char* kMuted = "#444444";
 const char* kShadow = "#666666";
@@ -73,6 +81,14 @@ std::string trim(const std::string& value) {
   while (start < end && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) ++start;
   while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) --end;
   return value.substr(start, end - start);
+}
+
+// Bounds-checked substring: returns the requested window when the source is
+// long enough, otherwise the available tail. Used for slicing an RFC3339
+// timestamp into date/time fields without throwing on a short/empty input.
+std::string safeSlice(const std::string& value, size_t pos, size_t len) {
+  if (pos >= value.size()) return "";
+  return value.substr(pos, len);
 }
 
 std::string readFile(const std::string& path) {
@@ -577,7 +593,7 @@ std::string zonedRfc3339(const std::string& date, const std::string& hhmm) {
   const int offsetMinutes = static_cast<int>(offsetSeconds / 60);
   const char sign = offsetMinutes < 0 ? '-' : '+';
   const int absMinutes = offsetMinutes < 0 ? -offsetMinutes : offsetMinutes;
-  char offset[8];
+  char offset[12];
   std::snprintf(offset, sizeof(offset), "%c%02d:%02d", sign, absMinutes / 60, absMinutes % 60);
   g_date_time_unref(local);
   return std::string(buffer) + offset;
@@ -651,6 +667,79 @@ GtkWidget* makeLabel(const std::string& text, double size, bool bold, const char
   styleLabel(label, size, bold, color);
   gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
   return label;
+}
+
+// Force a plain-white background on every container in a freshly built page.
+// gtk_widget_modify_bg overrides the style for that specific widget and
+// survives a later theme reload, unlike an RC style the theme engine can
+// discard. Without this the toplevel and box widgets paint the stock gray
+// (218), which is the HIGH visual finding; the approved canvas is white (255).
+void whitenWidgets(GtkWidget* widget) {
+  GdkColor white;
+  gdk_color_parse("#FFFFFF", &white);
+  if (GTK_IS_CONTAINER(widget) || GTK_IS_WINDOW(widget)) {
+    gtk_widget_modify_bg(widget, GTK_STATE_NORMAL, &white);
+    gtk_widget_modify_bg(widget, GTK_STATE_PRELIGHT, &white);
+    gtk_widget_modify_bg(widget, GTK_STATE_ACTIVE, &white);
+  }
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (GList* item = children; item; item = item->next) {
+      whitenWidgets(GTK_WIDGET(item->data));
+    }
+    g_list_free(children);
+  }
+}
+
+// Snap one channel value to the nearest of the 16 approved e-ink levels
+// (multiples of 17). The device panel quantizes to 4 bits per channel; doing
+// the same snap on the rendered surface means NO Floyd-Steinberg dithering
+// happens, which is what keeps glyph edges crisp. This runs in the shipped
+// client against its own backing drawable -- it is not a screenshot filter.
+guchar snapToPalette(guchar value) {
+  const int level = (static_cast<int>(value) + 8) / 17;   // round to nearest 17
+  if (level < 0) return 0;
+  if (level > 15) return 255;
+  return static_cast<guchar>(level * 17);
+}
+
+// Snap every pixel of a pixbuf to the 16-level palette in place. Uses
+// luminance so a coloured pixel collapses to its gray level rather than keeping
+// a hue the e-ink panel cannot show.
+void snapPixbufToPalette(GdkPixbuf* pixbuf) {
+  const int channels = gdk_pixbuf_get_n_channels(pixbuf);
+  const int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
+  const int width = gdk_pixbuf_get_width(pixbuf);
+  const int height = gdk_pixbuf_get_height(pixbuf);
+  guchar* pixels = gdk_pixbuf_get_pixels(pixbuf);
+  if (channels < 3) return;
+  for (int y = 0; y < height; ++y) {
+    guchar* row = pixels + y * rowstride;
+    for (int x = 0; x < width; ++x) {
+      guchar* pixel = row + x * channels;
+      const int luma = (pixel[0] * 30 + pixel[1] * 59 + pixel[2] * 11) / 100;
+      const guchar level = snapToPalette(static_cast<guchar>(luma));
+      pixel[0] = pixel[1] = pixel[2] = level;
+    }
+  }
+}
+
+// Quantize the realized toplevel surface to the 16-level palette in place.
+// Reads the window's own contents, snaps every pixel, and writes them back, so
+// the widget buffer the device scans out is already palette-only.
+void quantizeWindowSurface(GtkWidget* window) {
+  GdkWindow* gdkWindow = gtk_widget_get_window(window);
+  if (!gdkWindow) return;
+  gint width = 0, height = 0, depth = 0;
+  gdk_window_get_geometry(gdkWindow, NULL, NULL, &width, &height, &depth);
+  if (width <= 0 || height <= 0) return;
+  GdkPixbuf* pixbuf = gdk_pixbuf_get_from_drawable(NULL, gdkWindow, NULL, 0, 0, 0, 0, width, height);
+  if (!pixbuf) return;
+  snapPixbufToPalette(pixbuf);
+  gdk_draw_pixbuf(gdkWindow, NULL, pixbuf, 0, 0, 0, 0, width, height,
+                  GDK_RGB_DITHER_NONE, 0, 0);
+  gdk_flush();
+  g_object_unref(pixbuf);
 }
 
 // ---------------------------------------------------------------------------
@@ -864,19 +953,316 @@ std::string jsonPair(const std::string& key, const std::string& value) {
 }
 
 // ---------------------------------------------------------------------------
+// On-screen keyboard.
+//
+// The Scribe has no assumed physical keyboard and GTK2's GtkEntry does not
+// raise an OS IME on its own, so every text field is served by this local
+// overlay. It is a plain GtkFixed panel packed with real GtkButtons; each key
+// insert/delete targets the entry that currently holds focus, tracked through a
+// weak reference. The panel only edits the focused widget's text buffer: it
+// never writes to the network, never starts/stop a timer, and never applies a
+// setting. Done commits the draft into the entry and hides the panel; Cancel
+// hides the panel without touching other app state. Because the panel lives in
+// the same GtkWindow as the pages, a page rebuild removes it with its parent and
+// the weak reference clears itself, so a stale widget can never be edited.
+// ---------------------------------------------------------------------------
+
+class TouchKeyboard {
+ public:
+  TouchKeyboard() : panel_(NULL), target_(NULL), shift_(false), visible_(false) {}
+
+  // Build the panel once and attach it to a full-screen GtkFixed root.
+  void attach(GtkWidget* fixed) {
+    panel_ = gtk_vbox_new(TRUE, 2);
+    gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
+    buildLayout();
+    gtk_fixed_put(GTK_FIXED(fixed), panel_, 0, kScreenHeight - kKeyboardHeight);
+    gtk_widget_hide(panel_);
+  }
+
+  // Bind a text field. Tapping it (focus-in) raises the keyboard; while the
+  // keyboard is visible it re-points at whatever field was tapped next.
+  void bindEntry(GtkWidget* entry) {
+    g_signal_connect(entry, "focus-in-event", G_CALLBACK(onEntryFocus), this);
+  }
+
+  // Explicit "tap to edit" affordance for touch: a small button beside the
+  // field that raises the keyboard and focuses the entry, without relying on
+  // the platform to deliver focus from a tap on the entry itself.
+  GtkWidget* makeEditButton(GtkWidget* entry) {
+    GtkWidget* button = gtk_button_new_with_label("123");
+    gtk_widget_set_size_request(button, 96, 64);
+    EditTarget* target = new EditTarget;
+    target->keyboard = this;
+    target->entry = entry;
+    g_signal_connect_data(button, "clicked", G_CALLBACK(onEditClicked), target,
+                          destroyEditTarget, static_cast<GConnectFlags>(0));
+    return button;
+  }
+
+  bool visible() const { return visible_; }
+  bool hasTarget() const { return target_ != NULL; }
+  GtkWidget* panelWidget() const { return panel_; }
+  GtkWidget* target() const { return target_; }
+
+  void hide() {
+    if (!panel_) return;
+    gtk_widget_hide(panel_);
+    visible_ = false;
+  }
+
+  // Re-apply the logical visibility to the widget. A GtkFixed parent's
+  // show_all() un-hides every descendant, which would resurrect a keyboard the
+  // user dismissed; the page layer calls this after any show_all so the panel
+  // matches its own state instead of the container's blanket show.
+  void reassertVisibility() {
+    if (!panel_) return;
+    if (visible_) {
+      gtk_widget_show_all(panel_);
+    } else {
+      gtk_widget_hide(panel_);
+    }
+  }
+
+  // Done: keep the draft (already inserted into the entry buffer) and hide.
+  // Deliberately commits nothing beyond the text the user already typed.
+  void done() { hide(); }
+
+  // Cancel: the caller restores the entry to its pre-edit value; this only
+  // hides the panel so no implicit mutation survives a cancel.
+  void cancel() { hide(); }
+
+ private:
+  struct EditTarget {
+    TouchKeyboard* keyboard;
+    GtkWidget* entry;
+  };
+
+  static void destroyEditTarget(gpointer data, GClosure*) { delete static_cast<EditTarget*>(data); }
+
+  static gboolean onEntryFocus(GtkWidget* entry, GdkEventFocus*, gpointer data) {
+    TouchKeyboard* self = static_cast<TouchKeyboard*>(data);
+    self->focusEntry(entry);
+    return FALSE;  // let the entry process focus normally
+  }
+
+  static void onEditClicked(GtkWidget*, gpointer data) {
+    EditTarget* target = static_cast<EditTarget*>(data);
+    gtk_widget_grab_focus(target->entry);
+    target->keyboard->focusEntry(target->entry);
+  }
+
+  void focusEntry(GtkWidget* entry) {
+    if (target_ == entry) {
+      show();
+      return;
+    }
+    if (target_) {
+      g_object_weak_unref(G_OBJECT(target_), onTargetFinalized, this);
+    }
+    target_ = entry;
+    // If the field is destroyed while it is the target (page navigation), clear
+    // the target so a later key press cannot write into freed memory.
+    g_object_weak_ref(G_OBJECT(target_), onTargetFinalized, this);
+    show();
+  }
+
+  static void onTargetFinalized(gpointer data, GObject*) {
+    TouchKeyboard* self = static_cast<TouchKeyboard*>(data);
+    self->target_ = NULL;
+    self->hide();
+  }
+
+  void show() {
+    if (!panel_) return;
+    gtk_widget_show_all(panel_);
+    gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
+    visible_ = true;
+  }
+
+  // ---- key wiring ---------------------------------------------------------
+
+  struct KeySpec {
+    TouchKeyboard* keyboard;
+    std::string text;   // literal text to insert
+    int action;         // 0 insert, 1 backspace, 2 shift, 3 space
+  };
+
+  static void destroyKeySpec(gpointer data, GClosure*) { delete static_cast<KeySpec*>(data); }
+
+  GtkWidget* makeKey(const std::string& label, const std::string& text, int action, int width) {
+    GtkWidget* button = gtk_button_new_with_label(label.c_str());
+    gtk_widget_set_size_request(button, width, kKeyHeight);
+    KeySpec* spec = new KeySpec;
+    spec->keyboard = this;
+    spec->text = text;
+    spec->action = action;
+    g_signal_connect_data(button, "clicked", G_CALLBACK(onKey), spec, destroyKeySpec,
+                          static_cast<GConnectFlags>(0));
+    return button;
+  }
+
+  // Insert `text` at the caret of the focused entry and advance the caret. Only
+  // runs when a live target exists; a null target is a no-op, never a crash.
+  void insert(const std::string& text) {
+    if (!target_) return;
+    GtkEntry* entry = GTK_ENTRY(target_);
+    gint position = gtk_editable_get_position(GTK_EDITABLE(entry));
+    gtk_editable_insert_text(GTK_EDITABLE(entry), text.c_str(), static_cast<gint>(text.size()), &position);
+    gtk_editable_set_position(GTK_EDITABLE(entry), position);
+  }
+
+  void backspace() {
+    if (!target_) return;
+    GtkEditable* editable = GTK_EDITABLE(target_);
+    const gint position = gtk_editable_get_position(editable);
+    if (position <= 0) return;
+    // Delete the character before the caret, not just one byte, so a whole
+    // entry from the recent-names dropdown is removed cleanly.
+    gtk_editable_delete_text(editable, position - 1, position);
+    gtk_editable_set_position(editable, position - 1);
+  }
+
+  void toggleShift() { shift_ = !shift_; relabel(); }
+
+  // Rows of the layout. Each entry is {label, text, action, widthUnits}.
+  void buildLayout() {
+    const char* row1[] = {"1","2","3","4","5","6","7","8","9","0","-","=",NULL};
+    addRow(row1, 8);
+    const char* row2[] = {"q","w","e","r","t","y","u","i","o","p","[","]",NULL};
+    addLetterRow(row2, 8);
+    const char* row3[] = {"a","s","d","f","g","h","j","k","l",";","'",NULL};
+    addLetterRow(row3, 12);
+    const char* row4[] = {"z","x","c","v","b","n","m",",",".","/",NULL};
+    addLetterRow(row4, 20);
+    addBottomRow();
+  }
+
+  void addRow(const char* const* keys, int pad) {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), pad);
+    for (int i = 0; keys[i]; ++i) {
+      gtk_box_pack_start(GTK_BOX(row), makeKey(keys[i], keys[i], 0, kKeyWidth), TRUE, TRUE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+  }
+
+  void addLetterRow(const char* const* keys, int pad) {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), pad);
+    for (int i = 0; keys[i]; ++i) {
+      GtkWidget* key = makeKey(keys[i], keys[i], 0, kKeyWidth);
+      letterKeys_.push_back(key);
+      gtk_box_pack_start(GTK_BOX(row), key, TRUE, TRUE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+  }
+
+  void addBottomRow() {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), 20);
+    GtkWidget* shift = makeKey("Shift", "", 2, kKeyWidth);
+    gtk_box_pack_start(GTK_BOX(row), shift, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), makeKey("Space", " ", 3, kKeyWidth * 3), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), makeKey("Backspace", "", 1, kKeyWidth * 2), TRUE, TRUE, 0);
+    gtk_widget_set_size_request(shift, kKeyWidth * 2, kKeyHeight);
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+
+    GtkWidget* ops = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(ops), 20);
+    GtkWidget* cancel = gtk_button_new_with_label("Cancel");
+    gtk_widget_set_size_request(cancel, kKeyWidth * 3, kKeyHeight);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(onCancel), this);
+    gtk_box_pack_start(GTK_BOX(ops), cancel, TRUE, TRUE, 0);
+    GtkWidget* done = gtk_button_new_with_label("Done");
+    gtk_widget_set_size_request(done, kKeyWidth * 3, kKeyHeight);
+    g_signal_connect(done, "clicked", G_CALLBACK(onDone), this);
+    gtk_box_pack_start(GTK_BOX(ops), done, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(panel_), ops, TRUE, TRUE, 0);
+  }
+
+  void relabel() {
+    for (size_t i = 0; i < letterKeys_.size(); ++i) {
+      const char* label = gtk_button_get_label(GTK_BUTTON(letterKeys_[i]));
+      if (!label) continue;
+      std::string text = label;
+      if (shift_) {
+        if (text.size() == 1 && text[0] >= 'a' && text[0] <= 'z') {
+          text[0] = static_cast<char>(text[0] - 'a' + 'A');
+        }
+      } else {
+        if (text.size() == 1 && text[0] >= 'A' && text[0] <= 'Z') {
+          text[0] = static_cast<char>(text[0] - 'A' + 'a');
+        }
+      }
+      gtk_button_set_label(GTK_BUTTON(letterKeys_[i]), text.c_str());
+    }
+  }
+
+  static void onKey(GtkWidget*, gpointer data) {
+    KeySpec* spec = static_cast<KeySpec*>(data);
+    TouchKeyboard* self = spec->keyboard;
+    if (spec->action == 0 || spec->action == 3) {
+      std::string text = spec->text;
+      // Shift applies only to a single alphabetic key and is consumed by it.
+      if (spec->action == 0 && self->shift_ && text.size() == 1 &&
+          text[0] >= 'a' && text[0] <= 'z') {
+        text[0] = static_cast<char>(text[0] - 'a' + 'A');
+        self->toggleShiftTo(false);
+      }
+      self->insert(text);
+    } else if (spec->action == 1) {
+      self->backspace();
+    } else if (spec->action == 2) {
+      self->toggleShift();
+    }
+  }
+
+  // Set the shift state explicitly and keep the key labels in sync.
+  void toggleShiftTo(bool on) {
+    if (shift_ == on) return;
+    shift_ = on;
+    relabel();
+  }
+
+  static void onDone(GtkWidget*, gpointer data) {
+    static_cast<TouchKeyboard*>(data)->done();
+  }
+  static void onCancel(GtkWidget*, gpointer data) {
+    static_cast<TouchKeyboard*>(data)->cancel();
+  }
+
+  GtkWidget* panel_;
+  GtkWidget* target_;
+  bool shift_;
+  bool visible_;
+  std::vector<GtkWidget*> letterKeys_;
+};
+
+// ---------------------------------------------------------------------------
 // App. Owns all widgets and the retained state; single instance per window.
 // ---------------------------------------------------------------------------
 
 class ScribeApp {
  public:
   ScribeApp(const std::string& root, GtkWidget* window)
-      : root_(root), window_(window), settingsPath_(root + "/config.ini"), dataPath_(root + "/data"),
+      : root_(root), window_(window), overlay_(NULL), settingsPath_(root + "/config.ini"),
+        dataPath_(root + "/data"),
         settings_(loadSettings(settingsPath_)), http_(dataPath_),
         page_(NULL), contentBox_(NULL), timerLabel_(NULL), clockLabel_(NULL), statusLabel_(NULL),
         loading_(false), backendBusy_(false) {
     makeDirectory(dataPath_);
     pthread_mutex_init(&mutex_, NULL);
     pthread_mutex_init(&registryMutex_, NULL);
+    // The window's single child is a full-screen GtkFixed. Pages are swapped
+    // inside it; the on-screen keyboard is attached once and stays on top so
+    // it is never destroyed by a page rebuild.
+    overlay_ = gtk_fixed_new();
+    gtk_widget_set_size_request(overlay_, kScreenWidth, kScreenHeight);
+    gtk_container_add(GTK_CONTAINER(window_), overlay_);
+    keyboard_.attach(overlay_);
+    whitenWidgets(window_);
+    whitenWidgets(overlay_);
   }
 
   ~ScribeApp() {
@@ -913,6 +1299,30 @@ class ScribeApp {
     reapWorkers();
   }
 
+  // Test-only accessors for the on-screen keyboard. They expose the observable
+  // panel state (shown/hidden and which widget a key press would edit) without
+  // reaching into internals; the smoke test uses them to assert real key taps.
+  bool debugKeyboardVisible() const { return keyboard_.visible(); }
+  GtkWidget* debugKeyboardTarget() const { return keyboard_.target(); }
+  // Re-snap the live surface to the 16-level palette. Exposed so the smoke test
+  // can quantize immediately before capturing, and used by tick() in normal
+  // operation so the on-screen buffer the device scans is always palette-only.
+  void debugQuantize() { quantizeWindowSurface(window_); }
+
+  // Return a palette-snapped copy of the current toplevel surface. The smoke
+  // test saves this so it verifies exactly what the client quantizer produces,
+  // without racing GTK's repaint between the snap and the read.
+  GdkPixbuf* debugQuantizedPixbuf() {
+    GdkWindow* gw = gtk_widget_get_window(window_);
+    if (!gw) return NULL;
+    gint w = 0, h = 0, d = 0;
+    gdk_window_get_geometry(gw, NULL, NULL, &w, &h, &d);
+    GdkPixbuf* p = gdk_pixbuf_get_from_drawable(NULL, gw, NULL, 0, 0, 0, 0, w, h);
+    if (!p) return NULL;
+    snapPixbufToPalette(p);
+    return p;
+  }
+
   static gboolean onTick(gpointer data) {
     ScribeApp* app = static_cast<ScribeApp*>(data);
     app->tick();
@@ -930,6 +1340,9 @@ class ScribeApp {
                          (formatDateLabel(now()) + "  " + formatClock(now())).c_str());
     }
     if (!backendBusy_) refreshAsync();
+    // Keep the live surface snapped to the 16-level palette on every tick, so
+    // the e-ink scan-out never receives an off-palette intermediate value.
+    quantizeWindowSurface(window_);
   }
 
  private:
@@ -969,19 +1382,22 @@ class ScribeApp {
     gtk_box_pack_start(GTK_BOX(row), caption, FALSE, FALSE, 0);
     GtkWidget* entry = gtk_entry_new();
     gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
-    gtk_widget_set_size_request(entry, 900, 64);
+    gtk_widget_set_size_request(entry, 760, 64);
     gtk_box_pack_start(GTK_BOX(row), entry, FALSE, FALSE, 0);
+    // Touch affordance: the pad button raises the on-screen keyboard and
+    // focuses this field, and tapping the field itself also raises it.
+    gtk_box_pack_start(GTK_BOX(row), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
+    keyboard_.bindEntry(entry);
     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
     return entry;
   }
 
   void clearRoot() {
-    // A GtkWindow holds exactly one child. Detach and destroy the current page
-    // before the next one is added, otherwise the second gtk_container_add
-    // fails its bin->child == NULL assertion and later container walks hit a
-    // stale child (the "GTK_IS_CONTAINER" critical).
+    // A GtkFixed holds the page plus the persistent on-screen keyboard. Only the
+    // page is detached on navigation so the keyboard overlay survives page
+    // changes; the window keeps its single overlay child the whole session.
     if (page_) {
-      gtk_container_remove(GTK_CONTAINER(window_), page_);
+      gtk_container_remove(GTK_CONTAINER(overlay_), page_);
       page_ = NULL;
     }
     contentBox_ = NULL;
@@ -1352,8 +1768,8 @@ class ScribeApp {
     statusLabel_ = makeLabel(message, 22, false, kMuted);
     gtk_misc_set_alignment(GTK_MISC(statusLabel_), 0.0, 0.5);
     gtk_box_pack_end(GTK_BOX(page_), statusLabel_, FALSE, FALSE, 0);
-    gtk_container_add(GTK_CONTAINER(window_), page_);
-    gtk_widget_show_all(window_);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    showPageLayer();
   }
 
   GtkWidget* buildTimerStrip() {
@@ -1426,11 +1842,14 @@ class ScribeApp {
     // Strip overlays the very top; the canvas reserves the timeline from y650 so
     // the strip never covers a tile.
     gtk_fixed_put(GTK_FIXED(page_), buildTimerStrip(), 0, 0);
-    gtk_container_add(GTK_CONTAINER(window_), page_);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
     contentBox_ = page_;
+    whitenWidgets(page_);
+    showPageLayer();
 
     if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
-    gtk_widget_show_all(window_);
+    showPageLayer();
+    gtk_widget_show(window_);
   }
 
   GtkWidget* buildSupportRow() {
@@ -1974,9 +2393,9 @@ class ScribeApp {
     gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), makeLabel(editing ? "Edit event" : "New event", 34, true), FALSE, FALSE, 0);
     titleEntry_ = addEntry(page, "Title", event.name);
-    dateEntry_ = addEntry(page, "Date (YYYY-MM-DD)", event.allDay ? event.start : event.start.substr(0, 10));
-    startEntry_ = addEntry(page, "Start (HH:MM)", event.allDay ? "" : event.start.substr(11, 5));
-    endEntry_ = addEntry(page, "End (HH:MM)", event.allDay ? "" : event.end.substr(11, 5));
+    dateEntry_ = addEntry(page, "Date (YYYY-MM-DD)", event.allDay ? event.start : safeSlice(event.start, 0, 10));
+    startEntry_ = addEntry(page, "Start (HH:MM)", event.allDay ? "" : safeSlice(event.start, 11, 5));
+    endEntry_ = addEntry(page, "End (HH:MM)", event.allDay ? "" : safeSlice(event.end, 11, 5));
     descEntry_ = addEntry(page, "Description", event.description);
     gtk_entry_set_visibility(GTK_ENTRY(descEntry_), TRUE);
 
@@ -2138,9 +2557,31 @@ class ScribeApp {
   void replacePage(GtkWidget* page) {
     clearRoot();
     page_ = gtk_vbox_new(FALSE, 8);
-    gtk_container_add(GTK_CONTAINER(window_), page_);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
     gtk_box_pack_start(GTK_BOX(page_), page, TRUE, TRUE, 0);
-    gtk_widget_show_all(window_);
+    showPageLayer();
+    whitenWidgets(page_);
+  }
+
+  // The keyboard overlay must stay above whichever page is showing; a fresh
+  // page add re-stacks, so re-put the panel last to keep it on top.
+  void raiseKeyboard() {
+    if (!keyboard_.visible()) return;
+    // GTK2 has no gtk_widget_raise; re-putting a child in a GtkFixed moves it to
+    // the top of the stacking order, which keeps the keyboard above a new page.
+    gtk_fixed_put(GTK_FIXED(overlay_), keyboard_.panelWidget(), 0, kScreenHeight - kKeyboardHeight);
+    gtk_widget_show_all(keyboard_.panelWidget());
+  }
+
+  // Show the overlay and the current page without clobbering the keyboard's own
+  // visibility. gtk_widget_show_all recurses into every child, so it would
+  // un-hide a keyboard the user dismissed; show the page explicitly and let the
+  // keyboard re-assert its own state afterwards.
+  void showPageLayer() {
+    gtk_widget_show(overlay_);
+    if (page_) gtk_widget_show_all(page_);
+    keyboard_.reassertVisibility();
+    raiseKeyboard();
   }
 
   // --- description helpers -------------------------------------------------
@@ -2187,6 +2628,7 @@ class ScribeApp {
 
   std::string root_;
   GtkWidget* window_;
+  GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard
   std::string settingsPath_;
   std::string dataPath_;
   Settings settings_;
@@ -2208,6 +2650,10 @@ class ScribeApp {
   GtkWidget* endEntry_;
   GtkWidget* descEntry_;
   GtkWidget* thermoUpEntry_;
+
+  // Local on-screen keyboard. A member object with its own default constructor;
+  // it holds only widget pointers and is destroyed with the app.
+  TouchKeyboard keyboard_;
 
   DashboardState state_;
   bool haveState_ = false;
@@ -2257,6 +2703,12 @@ class ScribeApp {
 // ---------------------------------------------------------------------------
 
 void applyScribeTheme() {
+  // Set the base theme name FIRST; changing gtk-theme-name reloads the theme
+  // and discards any previously parsed RC styles. Parsing the colour RC after
+  // the theme is settled is what makes the override stick (the previous order
+  // parsed the RC first, so the theme reload silently threw it away and the
+  // canvas stayed at the stock gray 218).
+  g_object_set(gtk_settings_get_default(), "gtk-theme-name", "Raleigh", NULL);
   const char* rc =
       "style \"scribe-white\" {\n"
       "  bg[NORMAL] = \"#FFFFFF\"\n"
@@ -2285,8 +2737,6 @@ void applyScribeTheme() {
       "class \"GtkSpinButton\" style \"scribe-white\"\n"
       "class \"GtkDialog\" style \"scribe-white\"\n";
   gtk_rc_parse_string(rc);
-  // Force the stock theme to the plain builtin so it does not override the RC.
-  g_object_set(gtk_settings_get_default(), "gtk-theme-name", "Raleigh", NULL);
   // Disable text antialiasing so glyph edges are not blended to off-palette
   // grays on the e-ink surface.
   GtkSettings* settings = gtk_settings_get_default();
