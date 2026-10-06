@@ -38,6 +38,18 @@ const int kScreenWidth = 2480;
 const int kScreenHeight = 1860;
 const int kToolbarHeight = 96;
 
+// Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
+const int kWeatherX = 74, kWeatherY = 266, kWeatherW = 331, kWeatherH = 244;
+const int kPictureX = 1796, kPictureY = 348, kPictureW = 588, kPictureH = 122;
+const int kTrackerY = 390, kTrackerW = 306, kTrackerH = 120;
+const int kTrackerX[3] = {750, 1082, 1414};
+const int kFocusX = 100, kCalendarX = 1430;
+const int kCardWidth = 970, kCardHeight = 60;
+const int kTimelineX = 1240;
+// Height reserved for the footer row that sits below the dashboard canvas, so
+// the raised button labels always render fully inside the window.
+const int kFooterRowHeight = 140;
+
 // Gray stops used for the 16-level palette. Keeps e-ink edges crisp without
 // Floyd-Steinberg dithering, matching the approved render.
 const char* kInk = "#000000";
@@ -1120,30 +1132,33 @@ class ScribeApp {
     if (!contentBox_) { showDashboardPage("Loading..."); }
     // A successful render clears any stale loading/error status text.
     setStatus("");
+    // The dashboard is an absolute-positioned canvas (approved design JSON), so
+    // the content region is a GtkFixed rather than a flow box. Every element is
+    // placed at its designed coordinate to match the approved 2480x1860 layout.
+    GtkWidget* surface = gtk_fixed_new();
+    gtk_widget_set_size_request(surface, kScreenWidth, kScreenHeight - kFooterRowHeight);
+    gtk_fixed_put(GTK_FIXED(surface), buildSupportRow(), 0, 0);
+    gtk_fixed_put(GTK_FIXED(surface), buildTimeline(), 0, 0);
     GList* children = gtk_container_get_children(GTK_CONTAINER(contentBox_));
     for (GList* item = children; item; item = item->next) gtk_widget_destroy(GTK_WIDGET(item->data));
     g_list_free(children);
-
-    GtkWidget* supportRow = buildSupportRow();
-    gtk_box_pack_start(GTK_BOX(contentBox_), supportRow, FALSE, FALSE, 0);
-
-    GtkWidget* timeline = buildTimeline();
-    gtk_box_pack_start(GTK_BOX(contentBox_), timeline, TRUE, TRUE, 0);
-
-    GtkWidget* footer = buildFooter();
-    gtk_box_pack_start(GTK_BOX(contentBox_), footer, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(contentBox_), surface, TRUE, TRUE, 0);
+    // The footer is a normal box row below the canvas so the raised button
+    // labels always sit fully inside the visible window.
+    gtk_box_pack_end(GTK_BOX(contentBox_), buildFooter(), FALSE, FALSE, 0);
 
     if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
     gtk_widget_show_all(window_);
   }
 
   GtkWidget* buildSupportRow() {
-    // Weather (exact smaller geometry), trackers (placeholders until rules are
+    // Weather (exact designed geometry), trackers (placeholders until rules are
     // confirmed), and the configured picture region. Empty picture stays empty.
-    GtkWidget* row = gtk_hbox_new(FALSE, 24);
+    // Absolute placement matches docs/plans/kindle-dashboard-design.json.
+    GtkWidget* row = gtk_fixed_new();
 
     GtkWidget* weather = gtk_frame_new(NULL);
-    gtk_widget_set_size_request(weather, 331, 244);
+    gtk_widget_set_size_request(weather, kWeatherW, kWeatherH);
     GtkWidget* weatherBox = gtk_vbox_new(FALSE, 4);
     if (state_.weatherAvailable) {
       gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(state_.weatherLocation, 30, true), FALSE, FALSE, 0);
@@ -1154,28 +1169,29 @@ class ScribeApp {
       gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel("Weather unavailable", 24, false, kMuted), FALSE, FALSE, 0);
     }
     gtk_container_add(GTK_CONTAINER(weather), weatherBox);
-    gtk_box_pack_start(GTK_BOX(row), weather, FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(row), weather, kWeatherX, kWeatherY);
 
-    GtkWidget* trackers = gtk_hbox_new(FALSE, 24);
-    if (state_.trackersConfigured && !state_.trackers.empty()) {
-      for (size_t i = 0; i < state_.trackers.size() && i < 3; ++i) {
+    const char* names[] = {"SPAA", "Edge", "Lying"};
+    for (int i = 0; i < 3; ++i) {
+      GtkWidget* cell = gtk_frame_new(NULL);
+      gtk_widget_set_size_request(cell, kTrackerW, kTrackerH);
+      GtkWidget* box = gtk_vbox_new(FALSE, 2);
+      if (state_.trackersConfigured && i < static_cast<int>(state_.trackers.size())) {
         const Tracker& tracker = state_.trackers[i];
         const std::string text = tracker.hasDays
             ? tracker.name + ": " + std::to_string(tracker.days) + " days"
             : tracker.name + ": not configured";
-        gtk_box_pack_start(GTK_BOX(trackers), makeLabel(text, 30, true), FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(box), makeLabel(text, 30, true), FALSE, FALSE, 0);
+      } else {
+        // Unconfirmed rules: show separate, clearly disabled placeholders.
+        gtk_box_pack_start(GTK_BOX(box), makeLabel(std::string(names[i]) + ": disabled", 26, false, kMuted), FALSE, FALSE, 0);
       }
-    } else {
-      // Unconfirmed rules: show separate, clearly disabled placeholders.
-      const char* names[] = {"SPAA", "Edge", "Lying"};
-      for (int i = 0; i < 3; ++i) {
-        gtk_box_pack_start(GTK_BOX(trackers), makeLabel(std::string(names[i]) + ": disabled", 26, false, kMuted), FALSE, FALSE, 0);
-      }
+      gtk_container_add(GTK_CONTAINER(cell), box);
+      gtk_fixed_put(GTK_FIXED(row), cell, kTrackerX[i], kTrackerY);
     }
-    gtk_box_pack_start(GTK_BOX(row), trackers, TRUE, TRUE, 0);
 
     GtkWidget* picture = gtk_frame_new(NULL);
-    gtk_widget_set_size_request(picture, 588, 122);
+    gtk_widget_set_size_request(picture, kPictureW, kPictureH);
     if (state_.pictureAvailable && !state_.pictureUrl.empty()) {
       GdkPixbuf* pixbuf = loadRemotePixbuf(state_.pictureUrl);
       if (pixbuf) {
@@ -1187,55 +1203,101 @@ class ScribeApp {
       }
     }
     // Empty configured picture stays empty: no placeholder, no invented image.
-    gtk_box_pack_start(GTK_BOX(row), picture, FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(row), picture, kPictureX, kPictureY);
     return row;
   }
 
   GtkWidget* buildTimeline() {
-    GtkWidget* area = gtk_hbox_new(FALSE, 0);
+    // Absolute timeline canvas: Focus Log on the left at x100, a clock rail near
+    // x1240, and the Agenda on the right at x1430. Cards are 970x60 within each
+    // column, matching docs/plans/kindle-dashboard-design.json.
+    GtkWidget* area = gtk_fixed_new();
+    const int columnTop = 40;
 
-    GtkWidget* focusColumn = gtk_vbox_new(FALSE, 4);
-    gtk_widget_set_size_request(focusColumn, 970, -1);
-    gtk_box_pack_start(GTK_BOX(focusColumn), makeLabel("Focus Log", 30, true), FALSE, FALSE, 0);
-    GtkWidget* focusList = gtk_vbox_new(FALSE, 6);
-    if (state_.focusLogAvailable) {
-      if (state_.focusLog.empty()) {
-        gtk_box_pack_start(GTK_BOX(focusList), makeLabel("No focus sessions today", 24, false, kMuted), FALSE, FALSE, 0);
-      } else {
-        for (size_t i = 0; i < state_.focusLog.size(); ++i) {
-          const FocusEntry& entry = state_.focusLog[i];
-          const std::string time = timeRangeLabel(entry.start, entry.end, false);
-          gtk_box_pack_start(GTK_BOX(focusList), makeTimelineCard(entry.name, time, false), FALSE, FALSE, 0);
+    // Column headers sit at the top of each column.
+    gtk_fixed_put(GTK_FIXED(area), makeLabel("Focus Log", 30, true), kFocusX, columnTop);
+    gtk_fixed_put(GTK_FIXED(area), makeLabel("Agenda", 30, true), kCalendarX, columnTop);
+
+    // Focus Log column: cards placed at their time-scaled y, lane-offset in x.
+    if (state_.focusLogAvailable && !state_.focusLog.empty()) {
+      std::vector<PlacedEntry> placed(state_.focusLog.size());
+      for (size_t i = 0; i < state_.focusLog.size(); ++i) {
+        const FocusEntry& entry = state_.focusLog[i];
+        placed[i].focus = true;
+        placed[i].focusEntry = &entry;
+        int start = 0, end = 0;
+        if (eventMinutes(entry, false, &start, &end)) {
+          placed[i].startMinute = start;
+          placed[i].endMinute = end;
         }
       }
+      assignLanes(&placed);
+      for (size_t i = 0; i < placed.size(); ++i) {
+        const PlacedEntry& item = placed[i];
+        if (!item.focusEntry) continue;
+        const std::string time = timeRangeLabel(item.focusEntry->start, item.focusEntry->end, false);
+        GtkWidget* card = makeTimelineCard(item.focusEntry->name, time, false);
+        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
+        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
+        gtk_fixed_put(GTK_FIXED(area), card, kFocusX + item.lane * laneWidth, layoutMinute(item.startMinute));
+      }
     } else {
-      gtk_box_pack_start(GTK_BOX(focusList), makeLabel("Focus Log unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+      gtk_fixed_put(GTK_FIXED(area),
+                    makeLabel(state_.focusLogAvailable ? "No focus sessions today" : "Focus Log unavailable",
+                              24, false, kMuted),
+                    kFocusX, columnTop + 60);
     }
-    gtk_box_pack_start(GTK_BOX(focusColumn), focusList, TRUE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(area), focusColumn, FALSE, FALSE, 0);
 
+    // Clock rail (the "now" marker) sits between the two columns.
     GtkWidget* rail = gtk_vbox_new(FALSE, 0);
     gtk_widget_set_size_request(rail, 120, -1);
     gtk_box_pack_start(GTK_BOX(rail), buildClockMarker(), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(area), rail, FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(area), rail, kTimelineX - 60, columnTop);
 
-    GtkWidget* calendarColumn = gtk_vbox_new(FALSE, 4);
-    gtk_widget_set_size_request(calendarColumn, 970, -1);
-    gtk_box_pack_start(GTK_BOX(calendarColumn), makeLabel("Agenda", 30, true), FALSE, FALSE, 0);
-    GtkWidget* calendarList = gtk_vbox_new(FALSE, 6);
-    if (state_.calendarAvailable) {
-      if (state_.events.empty()) {
-        gtk_box_pack_start(GTK_BOX(calendarList), makeLabel("No events today", 24, false, kMuted), FALSE, FALSE, 0);
-      } else {
-        for (size_t i = 0; i < state_.events.size(); ++i) {
-          calendarList = appendCalendarCard(calendarList, i);
+    // Agenda column: same time scale, lanes prevent overlap, all-day events
+    // pin to the top of the column.
+    if (state_.calendarAvailable && !state_.events.empty()) {
+      // All-day events pin to the top of the column and never share lanes with
+      // timed events, so they are excluded from the lane pass.
+      std::vector<PlacedEntry> placed(state_.events.size());
+      std::vector<PlacedEntry*> timed;
+      for (size_t i = 0; i < state_.events.size(); ++i) {
+        const CalendarEvent& event = state_.events[i];
+        placed[i].event = &event;
+        int start = 0, end = 0;
+        if (eventMinutes(event, event.allDay, &start, &end)) {
+          placed[i].startMinute = start;
+          placed[i].endMinute = end;
         }
+        if (!event.allDay) timed.push_back(&placed[i]);
+      }
+      std::vector<PlacedEntry> timedCopy;
+      for (size_t i = 0; i < timed.size(); ++i) timedCopy.push_back(*timed[i]);
+      assignLanes(&timedCopy);
+      for (size_t i = 0; i < timed.size(); ++i) timed[i]->lane = timedCopy[i].lane, timed[i]->laneCount = timedCopy[i].laneCount;
+
+      int allDayRow = 0;
+      for (size_t i = 0; i < placed.size(); ++i) {
+        const PlacedEntry& item = placed[i];
+        if (!item.event) continue;
+        const std::string time = timeRangeLabel(item.event->start, item.event->end, item.event->allDay);
+        GtkWidget* card = makeTimelineCard(item.event->name, time, true);
+        GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
+        EventCallback* data = new EventCallback{this, i};
+        g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
+        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
+        int y = layoutMinute(item.startMinute);
+        int x = kCalendarX + item.lane * laneWidth;
+        if (item.event->allDay) { y = columnTop + 44 + allDayRow * (kCardHeight + 4); ++allDayRow; }
+        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
+        gtk_fixed_put(GTK_FIXED(area), card, x, y);
       }
     } else {
-      gtk_box_pack_start(GTK_BOX(calendarList), makeLabel("Calendar unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+      gtk_fixed_put(GTK_FIXED(area),
+                    makeLabel(state_.calendarAvailable ? "No events today" : "Calendar unavailable",
+                              24, false, kMuted),
+                    kCalendarX, columnTop + 60);
     }
-    gtk_box_pack_start(GTK_BOX(calendarColumn), calendarList, TRUE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(area), calendarColumn, TRUE, TRUE, 0);
     return area;
   }
 
@@ -1279,6 +1341,8 @@ class ScribeApp {
     } else {
       gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
     }
+    // Card internals mirror the design offsets: name at x24 (width 550, left
+    // aligned), divider at x592, time at x618 (width 328, right aligned).
     GtkWidget* row = gtk_hbox_new(FALSE, 0);
     GtkWidget* nameLabel = makeLabel(name, 28, true);
     gtk_misc_set_alignment(GTK_MISC(nameLabel), 0.0, 0.5);
@@ -1287,19 +1351,16 @@ class ScribeApp {
 
     GtkWidget* divider = gtk_vseparator_new();
     gtk_widget_set_size_request(divider, 2, -1);
-    gtk_box_pack_start(GTK_BOX(row), divider, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), divider, FALSE, FALSE, 18);
 
     GtkWidget* timeLabel = makeLabel(time, 28, false);
     gtk_misc_set_alignment(GTK_MISC(timeLabel), 1.0, 0.5);
     gtk_widget_set_size_request(timeLabel, 328, -1);
     gtk_box_pack_end(GTK_BOX(row), timeLabel, FALSE, FALSE, 24);
 
-    if (selectable) {
-      gtk_container_add(GTK_CONTAINER(faceWidget), row);
-    } else {
-      gtk_container_add(GTK_CONTAINER(faceWidget), row);
-    }
+    gtk_container_add(GTK_CONTAINER(faceWidget), row);
     gtk_container_add(GTK_CONTAINER(shadow), faceWidget);
+    gtk_widget_set_size_request(shadow, kCardWidth, kCardHeight);
     gtk_widget_show_all(shadow);
     return shadow;
   }
@@ -1315,6 +1376,8 @@ class ScribeApp {
   }
 
   GtkWidget* buildFooter() {
+    // Footer row below the canvas: thermostat status on the left, control
+    // buttons grouped on the right.
     GtkWidget* footer = gtk_hbox_new(FALSE, 18);
     GtkWidget* thermostat = gtk_hbox_new(FALSE, 12);
     if (state_.thermostat.available) {
