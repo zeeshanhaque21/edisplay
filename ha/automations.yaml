@@ -1,0 +1,53 @@
+# Example automations. Paste into automations.yaml or the UI editor.
+# They assume the rest_command entries from rest_command.yaml and an edisplay screen named `alert`.
+
+- alias: "edisplay: show alert while the front door is open"
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.front_door
+      to: "on"
+      for: "00:05:00"
+  actions:
+    - action: rest_command.edisplay_show
+      data:
+        device: kitchen
+        screen: alert
+        seconds: 1800
+
+- alias: "edisplay: back to normal when the door closes"
+  triggers:
+    - trigger: state
+      entity_id: binary_sensor.front_door
+      to: "off"
+  actions:
+    - action: rest_command.edisplay_clear
+      data:
+        device: kitchen
+
+# edisplay publishes these sensors for every device that wakes (id "study-nook" -> study_nook):
+#   sensor.edisplay_<id>_battery          %, device_class battery
+#   sensor.edisplay_<id>_battery_voltage  V
+#   sensor.edisplay_<id>_rssi             dBm
+#   sensor.edisplay_<id>_last_seen        timestamp
+#   sensor.edisplay_<id>_screen           name of the screen last shown
+# They are not persistent across a Home Assistant restart; they reappear on the device's next wake.
+- alias: "edisplay: battery low"
+  triggers:
+    - trigger: numeric_state
+      entity_id: sensor.edisplay_kitchen_battery
+      below: 15
+  actions:
+    - action: notify.notify
+      data:
+        message: "Kitchen e-paper battery is at {{ states('sensor.edisplay_kitchen_battery') }}%"
+
+- alias: "edisplay: device went quiet"
+  triggers:
+    - trigger: template
+      # sensor.*_last_seen never turns unavailable by itself, so compare against the clock.
+      value_template: >
+        {{ (now() - states('sensor.edisplay_kitchen_last_seen') | as_datetime).total_seconds() > 7200 }}
+  actions:
+    - action: notify.notify
+      data:
+        message: "Kitchen e-paper has not checked in for 2 hours"

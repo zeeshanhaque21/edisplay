@@ -1,0 +1,23 @@
+# Runs on the server. deploy.sh copies it to ~/docker/edisplay/ and starts it.
+services:
+  edisplay:
+    image: edisplay:latest          # built by deploy.sh and loaded over ssh; there is no registry
+    container_name: edisplay
+    restart: unless-stopped
+    ports:
+      - "${EDISPLAY_PORT:-8096}:8080"
+    env_file: .env
+    user: "${PUID:-1000}:${PGID:-100}"   # the account that owns ./data
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - ./data:/data                # generated keys, pushed images and OTA firmware live here
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      com.centurylinklabs.watchtower.enable: "false"   # watchtower would try to pull a registry image
+    healthcheck:
+      test: ["CMD", "/edisplayd", "-health", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

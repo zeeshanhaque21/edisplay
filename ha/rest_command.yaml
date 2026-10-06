@@ -1,0 +1,37 @@
+# Home Assistant -> edisplay. Add to configuration.yaml (or include this file):
+#
+#   rest_command: !include edisplay/rest_command.yaml
+#
+# secrets.yaml needs:
+#   edisplay_bearer: "Bearer <the admin_token from edisplay's config>"
+#
+# Replace edisplay.local:8080 with where the server runs. Devices pick changes up on their
+# next wake (every `refresh` seconds), not instantly: they are asleep to save battery.
+
+edisplay_show:
+  # service: rest_command.edisplay_show
+  # data: {device: kitchen, screen: alert, seconds: 900}
+  url: "http://edisplay.local:8080/api/devices/{{ device }}/override"
+  method: post
+  headers:
+    authorization: !secret edisplay_bearer
+    content-type: application/json
+  payload: '{"screen": "{{ screen }}", "seconds": {{ seconds | default(600) }}}'
+  timeout: 20
+
+edisplay_clear:
+  # service: rest_command.edisplay_clear
+  # data: {device: kitchen}
+  url: "http://edisplay.local:8080/api/devices/{{ device }}/override"
+  method: delete
+  headers:
+    authorization: !secret edisplay_bearer
+  timeout: 20
+
+edisplay_reset:
+  # Makes the device wipe its Wi-Fi and key on its next wake. Use to re-provision a device.
+  url: "http://edisplay.local:8080/api/devices/{{ device }}/reset"
+  method: post
+  headers:
+    authorization: !secret edisplay_bearer
+  timeout: 20

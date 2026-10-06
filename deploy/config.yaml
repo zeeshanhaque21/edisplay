@@ -1,0 +1,58 @@
+# Server config for moonscape. deploy.sh installs it once and never overwrites it, so edit freely.
+# Secrets come from .env next to this file (see ${...}), not from here.
+listen: ":8080"
+base_url: "http://192.168.68.119:8096"   # the address devices use; the container port is published as 8096
+data_dir: /data
+timezone: America/Los_Angeles
+admin_token: ${EDISPLAY_ADMIN_TOKEN}
+auto_register: true
+default_profile: og
+default_refresh: 900
+
+homeassistant:
+  # Demo shows fake values so everything can be tried before Home Assistant is connected.
+  # To connect: put a long-lived ADMIN token in .env as HA_TOKEN, then comment out demo and
+  # uncomment url and token, then `docker compose restart`.
+  demo: true
+  # url: http://192.168.68.112:8123
+  # token: ${HA_TOKEN}
+  publish_telemetry: true
+
+devices:
+  - id: wemos
+    mac: "E8:DB:84:92:F7:46"
+    profile: weact29
+    refresh: 900
+    playlist: [home, energy]
+
+screens:
+  home:
+    root:
+      type: rows
+      pad: 4
+      gap: 4
+      children:
+        - type: cols
+          flex: 3
+          gap: 8
+          children:
+            - {type: value, label: Living room, entity: sensor.living_room_temperature}
+            - {type: value, label: Power, entity: sensor.house_power, unit: W}
+        - {type: rule, flex: 0.1}
+        - type: cols
+          gap: 8
+          children:
+            - {type: bar, label: Battery, entity: sensor.phone_battery}
+            - {type: clock, time: "Mon 15:04", align: right}
+  energy:
+    root:
+      type: rows
+      pad: 4
+      gap: 4
+      children:
+        - {type: spark, label: Power 24h, entity: sensor.house_power, unit: W, flex: 3}
+        - type: list
+          flex: 2
+          items:
+            - {label: Now, entity: sensor.house_power, unit: W}
+            - {label: Outside, entity: sensor.outside_temperature}
