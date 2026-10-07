@@ -93,6 +93,13 @@ def dashboard_state():
     for record in timer_actions:
         if record["body"].get("action") == "start":
             started_name = record["body"].get("name")
+    # Like Home Assistant: an off thermostat reports no target.
+    thermo_mode, thermo_target = "heat", 70
+    for record in REQUESTS["records"]:
+        if record["kind"] == "thermostat":
+            body = record["body"]
+            thermo_mode = body.get("mode", thermo_mode)
+            thermo_target = None if thermo_mode == "off" else body.get("target", thermo_target if thermo_target is not None else 70)
     return {
         "revision": REVISION["value"],
         "server_time": server_time,
@@ -139,9 +146,9 @@ def dashboard_state():
             ],
         },
         "thermostat": {
-            "status": "ok", "indoor_temperature": 71, "unit": "F", "mode": "heat",
-            "target": 70, "target_low": 0, "target_high": 0, "min_temp": 50,
-            "max_temp": 90, "step": 1, "modes": ["heat", "cool", "off"],
+            "status": "ok", "indoor_temperature": 71, "unit": "F", "mode": thermo_mode,
+            "target": thermo_target, "target_low": 0, "target_high": 0, "min_temp": 50,
+            "max_temp": 90, "step": 1, "modes": ["heat", "cool", "heat_cool", "off"],
             "observed_at": now_rfc3339(), "pending": False,
         },
         "trackers": {"status": "ok", "configured": False, "items": [

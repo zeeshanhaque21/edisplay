@@ -165,6 +165,17 @@ int main(int argc, char** argv) {
   CHECK(!fields.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(fields[0]))) == "71", "target entry shows 71");
   CHECK(tapLabel(app, "Apply"), "apply the thermostat target");
 
+  // 5b. Switch the thermostat off: no target is shown or invented.
+  tapAt(app, 2200, 1805);
+  CHECK(findButton(app.debugOverlay(), "Off") != NULL && findButton(app.debugOverlay(), "Heat") != NULL &&
+            findButton(app.debugOverlay(), "Auto") != NULL, "thermostat page offers the reported modes");
+  CHECK(tapLabel(app, "Off"), "switch the thermostat off");
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "mode change returns to the dashboard");
+  tapAt(app, 2200, 1805);
+  CHECK(findButton(app.debugOverlay(), "+ 1") == NULL && findButton(app.debugOverlay(), "Apply") == NULL,
+        "an off thermostat shows no target controls");
+  CHECK(tapLabel(app, "Back"), "leave the thermostat page");
+
   // 6. Settings save persists to disk.
   tapAt(app, 1280, 1805);
   fields = entries(app);

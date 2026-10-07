@@ -65,6 +65,8 @@ assert "/e1" in d[0]["path"] and "calendar_id=primary" in d[0]["path"], d[0]["pa
 assert d[0]["if_match"] == '"etag-1"', f"DELETE If-Match: {d[0]['if_match']}"
 
 t = pick("thermostat", "POST")
-assert len(t) == 1 and t[0]["body"]["target"] == 71 and t[0]["body"]["mode"] == "heat", t
+assert len(t) == 2, t
+assert t[0]["body"]["target"] == 71 and t[0]["body"]["mode"] == "heat", t
+assert t[1]["body"]["mode"] == "off" and "target" not in t[1]["body"], f"mode-only request expected: {t[1]}"
 print("PASS: fixture saw settings, create, patch, delete (once), thermostat with correct headers and bodies")
 PY

@@ -282,6 +282,7 @@ struct ThermostatState {
   double indoorTemperature = 0;
   std::string unit = "F";
   std::string mode;
+  bool hasTarget = false;  // false while the thermostat is off: never invent a target
   double target = 0;
   double targetLow = 0;
   double targetHigh = 0;
@@ -353,7 +354,9 @@ void parseThermostat(cJSON* root, ThermostatState* thermostat) {
   thermostat->unit = jsonString(node, "unit");
   if (thermostat->unit.empty()) thermostat->unit = "F";
   thermostat->mode = jsonString(node, "mode");
-  thermostat->target = jsonDouble(node, "target", 0);
+  cJSON* targetNode = cJSON_GetObjectItem(node, "target");
+  thermostat->hasTarget = targetNode && (targetNode->type & 0xff) == cJSON_Number;
+  thermostat->target = thermostat->hasTarget ? jsonDouble(node, "target", 0) : 0;
   thermostat->targetLow = jsonDouble(node, "target_low", 0);
   thermostat->targetHigh = jsonDouble(node, "target_high", 0);
   thermostat->minTemp = jsonDouble(node, "min_temp", 50);
@@ -2037,7 +2040,7 @@ class ScribeApp {
     // sent it, so return to the dashboard. Other confirmed actions (timer) leave
     // an open editor or modal alone; the adopted state_ is correct on return.
     if (completed == "save event" || completed == "create event" || completed == "delete event" ||
-        completed == "apply thermostat") {
+        completed == "apply thermostat" || completed == "set thermostat mode") {
       userPageActive_ = false;
     }
     if (!userPageActive_ && !modal_) renderDashboard();
@@ -2572,9 +2575,16 @@ class ScribeApp {
     hits.push_back(Hit{1170, 1770, 230, 70, "", &ScribeApp::settings, -1});
     std::string nest = "NEST unavailable";
     if (state_.thermostat.available) {
-      char text[64];
-      std::snprintf(text, sizeof(text), "NEST %.0f %s / Cool %.0f %s", state_.thermostat.indoorTemperature,
-                    state_.thermostat.unit.c_str(), state_.thermostat.target, state_.thermostat.unit.c_str());
+      char text[96];
+      const std::string mode = modeLabel(state_.thermostat.mode);
+      if (state_.thermostat.hasTarget) {
+        std::snprintf(text, sizeof(text), "NEST %.0f %s / %s %.0f %s", state_.thermostat.indoorTemperature,
+                      state_.thermostat.unit.c_str(), mode.c_str(), state_.thermostat.target,
+                      state_.thermostat.unit.c_str());
+      } else {
+        std::snprintf(text, sizeof(text), "NEST %.0f %s / %s", state_.thermostat.indoorTemperature,
+                      state_.thermostat.unit.c_str(), mode.c_str());
+      }
       nest = text;
     }
     placeText(page_, nest, 2010, 1783, 400, 44, 28, true, state_.thermostat.available ? kInk : kMuted, 1.0);
@@ -3022,6 +3032,19 @@ class ScribeApp {
 
   // --- thermostat ----------------------------------------------------------
 
+  static std::string modeLabel(const std::string& mode) {
+    if (mode == "heat_cool") return "Auto";
+    if (mode.empty()) return "Unknown";
+    std::string label = mode;
+    label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(label[0])));
+    return label;
+  }
+
+  bool thermostatHasMode(const char* mode) const {
+    return std::find(state_.thermostat.modes.begin(), state_.thermostat.modes.end(), mode) !=
+           state_.thermostat.modes.end();
+  }
+
   void openThermostat() {
     if (!state_.thermostat.available) { setStatus("Thermostat unavailable."); return; }
     SubPage sp = beginSubpage("Thermostat", state_.thermostat.pending ? "Waiting for the thermostat to confirm" : "Synced with the thermostat", false);
@@ -3029,16 +3052,43 @@ class ScribeApp {
     std::snprintf(current, sizeof(current), "%.0f\u00B0%s", state_.thermostat.indoorTemperature, state_.thermostat.unit.c_str());
     placeText(sp.page, "INDOOR", 70, 230, 600, 44, 28, true);
     placeText(sp.page, current, 70, 280, 700, 170, 130, true);
-    placeText(sp.page, "Mode: " + (state_.thermostat.mode.empty() ? std::string("unknown") : state_.thermostat.mode), 70, 470, 900, 60, 36);
-    sp.y = 620;
-    thermoUpEntry_ = placeField(&sp, "Target", std::to_string(static_cast<int>(state_.thermostat.target)), 360);
-    subpageButton(&sp, 1100, 620, 200, "- 1", &ScribeApp::thermostatDown);
-    subpageButton(&sp, 1340, 620, 200, "+ 1", &ScribeApp::thermostatUp);
-    subpageButton(&sp, 70, 780, 270, "Apply", &ScribeApp::applyThermostat);
-    subpageButton(&sp, 380, 780, 270, "Back", &ScribeApp::home);
+    placeText(sp.page, "MODE", 70, 480, 600, 44, 28, true);
+    placeText(sp.page, modeLabel(state_.thermostat.mode), 70, 524, 900, 60, 40);
+    // One button per mode the thermostat reports; the current mode is the line above.
+    int x = 70;
+    const struct { const char* mode; const char* label; void (ScribeApp::*method)(); } choices[] = {
+        {"off", "Off", &ScribeApp::modeOff}, {"heat", "Heat", &ScribeApp::modeHeat},
+        {"cool", "Cool", &ScribeApp::modeCool}, {"heat_cool", "Auto", &ScribeApp::modeAuto}};
+    for (size_t i = 0; i < 4; ++i) {
+      if (!thermostatHasMode(choices[i].mode)) continue;
+      subpageButton(&sp, x, 620, 270, choices[i].label, choices[i].method);
+      x += 310;
+    }
+    int y = 800;
+    thermoUpEntry_ = NULL;
+    if (state_.thermostat.hasTarget) {
+      sp.y = y;
+      thermoUpEntry_ = placeField(&sp, "Target", std::to_string(static_cast<int>(state_.thermostat.target)), 360);
+      subpageButton(&sp, 1100, y, 200, "- 1", &ScribeApp::thermostatDown);
+      subpageButton(&sp, 1340, y, 200, "+ 1", &ScribeApp::thermostatUp);
+      subpageButton(&sp, 70, y + 160, 270, "Apply", &ScribeApp::applyThermostat);
+      subpageButton(&sp, 380, y + 160, 270, "Back", &ScribeApp::home);
+    } else {
+      placeText(sp.page, "No target is set while the thermostat is " + modeLabel(state_.thermostat.mode) + ".", 70, y, 2000, 50, 30, false, kMuted);
+      subpageButton(&sp, 70, y + 100, 270, "Back", &ScribeApp::home);
+    }
     subpageStatus(&sp, "");
     showSubpage(&sp);
   }
+
+  void setThermostatMode(const char* mode) {
+    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("mode", mode) + "}";
+    sendAction("POST", "/dashboard/thermostat", payload, "set thermostat mode");
+  }
+  void modeOff() { setThermostatMode("off"); }
+  void modeHeat() { setThermostatMode("heat"); }
+  void modeCool() { setThermostatMode("cool"); }
+  void modeAuto() { setThermostatMode("heat_cool"); }
 
   void nudgeThermostat(double delta) {
     if (!thermoUpEntry_) return;
