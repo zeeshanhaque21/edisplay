@@ -528,13 +528,19 @@ bool parseRfc3339(const std::string& value, time_t* out) {
   time_t utc = timegm(&parsed);
 #endif
   if (utc == static_cast<time_t>(-1)) return false;
+  // The Go server sends fractional seconds ("...:30.821052553-07:00"); skip them
+  // so the digits are not mistaken for the zone offset.
+  size_t pos = 19;
+  if (pos < value.size() && value[pos] == '.') {
+    ++pos;
+    while (pos < value.size() && value[pos] >= '0' && value[pos] <= '9') ++pos;
+  }
   long offset = 0;
-  if (value.size() >= 20 && value[19] != 'Z') {
-    const std::string sign = value.substr(19, 1);
-    const int hours = std::atoi(value.substr(20, 2).c_str());
-    const int minutes = value.size() >= 25 ? std::atoi(value.substr(23, 2).c_str()) : 0;
+  if (pos + 3 <= value.size() && (value[pos] == '+' || value[pos] == '-')) {
+    const int hours = std::atoi(value.substr(pos + 1, 2).c_str());
+    const int minutes = value.size() >= pos + 6 ? std::atoi(value.substr(pos + 4, 2).c_str()) : 0;
     offset = hours * 3600 + minutes * 60;
-    if (sign == "-") offset = -offset;
+    if (value[pos] == '-') offset = -offset;
   }
   *out = utc - offset;
   return true;
@@ -926,6 +932,33 @@ bool daySpan(const std::string& start, const std::string& end, bool allDay, int 
 // survives a later theme reload, unlike an RC style the theme engine can
 // discard. Without this the toplevel and box widgets paint the stock gray
 // (218), which is the HIGH visual finding; the approved canvas is white (255).
+// Entries and spin buttons register themselves as drag-and-drop targets, which
+// makes GDK write an XDND property onto the toplevel window. The toplevel here
+// is a GtkOffscreenWindow with no real X window, so the X server answers
+// BadWindow and the whole app dies (seen on the Scribe the moment a page with a
+// text field was added). Nothing here uses drag and drop, so remove it from
+// every widget before it is parented.
+void stripDragDest(GtkWidget* widget) {
+  gtk_drag_dest_unset(widget);
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (GList* item = children; item; item = item->next) stripDragDest(GTK_WIDGET(item->data));
+    g_list_free(children);
+  }
+}
+
+// Test hook: true when any widget under `widget` still has a drag destination.
+bool hasDragDest(GtkWidget* widget) {
+  if (g_object_get_data(G_OBJECT(widget), "gtk-drag-dest")) return true;
+  bool found = false;
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (GList* item = children; item && !found; item = item->next) found = hasDragDest(GTK_WIDGET(item->data));
+    g_list_free(children);
+  }
+  return found;
+}
+
 void whitenWidgets(GtkWidget* widget) {
   GdkColor white;
   gdk_color_parse("#FFFFFF", &white);
@@ -1289,6 +1322,7 @@ class TouchKeyboard {
   // the platform to deliver focus from a tap on the entry itself.
   GtkWidget* makeEditButton(GtkWidget* entry) {
     GtkWidget* button = gtk_button_new_with_label("123");
+    styleLabelPx(gtk_bin_get_child(GTK_BIN(button)), 30, true, kInk, NULL);
     gtk_widget_set_size_request(button, 96, 64);
     EditTarget* target = new EditTarget;
     target->keyboard = this;
@@ -1404,6 +1438,7 @@ class TouchKeyboard {
 
   GtkWidget* makeKey(const std::string& label, const std::string& text, int action, int width) {
     GtkWidget* button = gtk_button_new_with_label(label.c_str());
+    styleLabelPx(gtk_bin_get_child(GTK_BIN(button)), 40, false, kInk, NULL);
     gtk_widget_set_size_request(button, width, kKeyHeight);
     KeySpec* spec = new KeySpec;
     spec->keyboard = this;
@@ -1483,10 +1518,12 @@ class TouchKeyboard {
     GtkWidget* ops = gtk_hbox_new(TRUE, 2);
     gtk_container_set_border_width(GTK_CONTAINER(ops), 20);
     GtkWidget* cancel = gtk_button_new_with_label("Cancel");
+    styleLabelPx(gtk_bin_get_child(GTK_BIN(cancel)), 40, true, kInk, NULL);
     gtk_widget_set_size_request(cancel, kKeyWidth * 3, kKeyHeight);
     g_signal_connect(cancel, "clicked", G_CALLBACK(onCancel), this);
     gtk_box_pack_start(GTK_BOX(ops), cancel, TRUE, TRUE, 0);
     GtkWidget* done = gtk_button_new_with_label("Done");
+    styleLabelPx(gtk_bin_get_child(GTK_BIN(done)), 40, true, kInk, NULL);
     gtk_widget_set_size_request(done, kKeyWidth * 3, kKeyHeight);
     g_signal_connect(done, "clicked", G_CALLBACK(onDone), this);
     gtk_box_pack_start(GTK_BOX(ops), done, TRUE, TRUE, 0);
@@ -1799,23 +1836,6 @@ class ScribeApp {
 
   void addLabel(GtkWidget* box, const std::string& text, double size = 26, bool bold = false) {
     gtk_box_pack_start(GTK_BOX(box), makeLabel(text, size, bold), FALSE, FALSE, 0);
-  }
-
-  GtkWidget* addEntry(GtkWidget* box, const std::string& label, const std::string& value) {
-    GtkWidget* row = gtk_hbox_new(FALSE, 16);
-    GtkWidget* caption = makeLabel(label, 26, false);
-    gtk_widget_set_size_request(caption, 360, -1);
-    gtk_box_pack_start(GTK_BOX(row), caption, FALSE, FALSE, 0);
-    GtkWidget* entry = gtk_entry_new();
-    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
-    gtk_widget_set_size_request(entry, 760, 64);
-    gtk_box_pack_start(GTK_BOX(row), entry, FALSE, FALSE, 0);
-    // Touch affordance: the pad button raises the on-screen keyboard and
-    // focuses this field, and tapping the field itself also raises it.
-    gtk_box_pack_start(GTK_BOX(row), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
-    keyboard_.bindEntry(entry);
-    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
-    return entry;
   }
 
   void clearRoot() {
@@ -2218,68 +2238,19 @@ class ScribeApp {
 
   // --- pages ---------------------------------------------------------------
 
+  // Shown until the first server response, and when the server cannot be
+  // reached. Same title and rule as every other page, never a half-built UI.
   void showDashboardPage(const std::string& message) {
     userPageActive_ = false;
     clearRoot();
-    page_ = gtk_vbox_new(FALSE, 10);
-    gtk_container_set_border_width(GTK_CONTAINER(page_), 14);
-    GtkWidget* header = buildTimerStrip();
-    gtk_box_pack_start(GTK_BOX(page_), header, FALSE, FALSE, 0);
-    contentBox_ = gtk_vbox_new(FALSE, 10);
-    gtk_box_pack_start(GTK_BOX(page_), contentBox_, TRUE, TRUE, 0);
-    statusLabel_ = makeLabel(message, 22, false, kMuted);
-    gtk_misc_set_alignment(GTK_MISC(statusLabel_), 0.0, 0.5);
-    gtk_box_pack_end(GTK_BOX(page_), statusLabel_, FALSE, FALSE, 0);
+    SubPage sp = beginSubpage("FOCUS & FAMILY", "", false);
+    statusLabel_ = placeText(sp.page, message, 70, 230, 2340, 70, 40, false, kMuted);
+    stripDragDest(sp.page);
+    page_ = sp.page;
     gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    dashboardShown_ = true;  // the page draws its own "Exit to reading"
+    whitenWidgets(page_);
     showPageLayer();
-  }
-
-  GtkWidget* buildTimerStrip() {
-    // Persistent strip: countdown + explicit controls on the left, the current
-    // local time (render-zone wall clock, separate from the countdown) on the
-    // right. A single persistent instance is rebuilt per page; the deadline is
-    // server-owned, so a stale snapshot never advances authoritative state.
-    GtkWidget* strip = gtk_hbox_new(FALSE, 14);
-    const std::string countdown = countdownText();
-    timerLabel_ = makeLabel("Timer: " + countdown, 34, true);
-    gtk_box_pack_start(GTK_BOX(strip), timerLabel_, FALSE, FALSE, 0);
-    addButton(strip, "Name / recent", &ScribeApp::openSessionDialog, 300);
-    addButton(strip, "Start", &ScribeApp::timerStart, 150);
-    addButton(strip, "Pause", &ScribeApp::timerPause, 150);
-    addButton(strip, "Resume", &ScribeApp::timerResume, 150);
-    addButton(strip, "Stop", &ScribeApp::timerStop, 150);
-    addButton(strip, "Reset", &ScribeApp::timerReset, 150);
-    addButton(strip, "Next", &ScribeApp::timerNextPhase, 150);
-    if (retry_.valid) addButton(strip, "Retry", &ScribeApp::retryPending, 150);
-    GtkWidget* spacer = gtk_label_new("");
-    gtk_box_pack_start(GTK_BOX(strip), spacer, TRUE, TRUE, 0);
-    clockLabel_ = makeLabel(formatDateLabel(now()) + "  " + formatClock(now()), 34, true);
-    gtk_misc_set_alignment(GTK_MISC(clockLabel_), 1.0, 0.5);
-    gtk_box_pack_end(GTK_BOX(strip), clockLabel_, FALSE, FALSE, 0);
-    return strip;
-  }
-
-  std::string countdownText() const {
-    if (state_.timer.status == "running") {
-      long remaining = state_.timer.remainingSeconds;
-      // Recompute from the deadline so a stale snapshot still counts down.
-      time_t deadline = 0;
-      if (state_.timer.hasDeadline && parseRfc3339(state_.timer.deadline, &deadline)) {
-        const long seconds = static_cast<long>(deadline - now());
-        if (seconds > 0) remaining = seconds;
-      }
-      if (remaining < 0) remaining = 0;
-      char buffer[64];
-      std::snprintf(buffer, sizeof(buffer), "%s %ld:%02ld", state_.timer.phase.c_str(), remaining / 60, remaining % 60);
-      return buffer;
-    }
-    if (state_.timer.status == "paused") return "paused " + state_.timer.name;
-    if (state_.timer.status == "completed") return "completed";
-    // Idle shows the next-session focus length so the adjustable default is
-    // visible before starting.
-    char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "ready %ld/%ld", state_.timer.focusMinutes, state_.timer.breakMinutes);
-    return buffer;
   }
 
   // The dashboard follows the approved Inker screen 4 coordinate for coordinate
@@ -2527,7 +2498,7 @@ class ScribeApp {
       card.name = entry.name;
       const long mins = entry.focusedSeconds > 0 ? entry.focusedSeconds / 60 : card.to - card.from;
       focusedTotal += entry.focusedSeconds;
-      card.sub = std::to_string(mins) + " min";
+      card.sub = mins < 1 ? std::string("<1 min") : std::to_string(mins) + " min";
       card.time = timeRangeLabel(entry.start, entry.end, false);
       focusCards.push_back(card);
     }
@@ -2817,6 +2788,7 @@ class ScribeApp {
   // Install as a full page (editor, detail, settings, thermostat).
   void showSubpage(SubPage* sp) {
     placeHits(sp->page, sp->hits);
+    stripDragDest(sp->page);
     replacePage(sp->page);
     dashboardShown_ = true;  // the page draws its own "Exit to reading"
     repaint();
@@ -2825,6 +2797,7 @@ class ScribeApp {
   // Install as a modal above the current page (name dialog, delete confirm).
   void showSubpageModal(SubPage* sp) {
     placeHits(sp->page, sp->hits);
+    stripDragDest(sp->page);
     whitenWidgets(sp->page);
     showModal(sp->page);
   }
@@ -2939,7 +2912,6 @@ class ScribeApp {
     GtkWidget* descLabel = gtk_label_new(description.c_str());
     styleLabelPx(descLabel, 32, false, kInk, NULL);
     gtk_label_set_line_wrap(GTK_LABEL(descLabel), TRUE);
-    gtk_label_set_selectable(GTK_LABEL(descLabel), TRUE);
     gtk_misc_set_alignment(GTK_MISC(descLabel), 0.0, 0.0);
     gtk_widget_set_size_request(descLabel, 2300, -1);
     gtk_scrolled_window_add_with_viewport(GTK_SCROLLED_WINDOW(descScroll), descLabel);
@@ -3367,8 +3339,10 @@ void applyScribeTheme() {
       "  fg[ACTIVE] = \"#000000\"\n"
       "  text[NORMAL] = \"#000000\"\n"
       "  base[NORMAL] = \"#FFFFFF\"\n"
-      "  base[SELECTED] = \"#FFFFFF\"\n"
-      "  base[ACTIVE] = \"#FFFFFF\"\n"
+      "  base[SELECTED] = \"#000000\"\n"
+      "  text[SELECTED] = \"#FFFFFF\"\n"
+      "  base[ACTIVE] = \"#CCCCCC\"\n"
+      "  text[ACTIVE] = \"#000000\"\n"
       "}\n"
       "class \"GtkWidget\" style \"scribe-white\"\n"
       "class \"GtkWindow\" style \"scribe-white\"\n"
@@ -3388,6 +3362,9 @@ void applyScribeTheme() {
   // grays on the e-ink surface.
   GtkSettings* settings = gtk_settings_get_default();
   g_object_set(settings, "gtk-font-name", "Sans 18", NULL);
+  // Tapping a field must not select its text: an unfocused selection is painted
+  // with the ACTIVE colours and the existing name looked erased.
+  g_object_set(settings, "gtk-entry-select-on-focus", FALSE, NULL);
   // The Kindle X server reports a ~2x DPI; pin 96 so sizes match the approved design.
   g_object_set(settings, "gtk-xft-dpi", 96 * 1024, NULL);
   g_object_set(settings, "gtk-xft-antialias", 0, NULL);
@@ -3397,6 +3374,7 @@ void applyScribeTheme() {
 
 int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_init(&argc, &argv);
+
   applyScribeTheme();
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   const Settings launch = loadSettings(dashboardConfigPath(root));

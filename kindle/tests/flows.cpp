@@ -55,6 +55,13 @@ static std::vector<GtkWidget*> entries(ScribeApp& app) {
   return out;
 }
 
+// A drag destination on any widget makes GDK write XDND onto the offscreen
+// toplevel, which kills the app on a real X server (BadWindow on the Scribe).
+static void checkNoDragDest(ScribeApp& app, const char* where) {
+  std::string msg = std::string("no drag destinations on ") + where;
+  CHECK(!hasDragDest(app.debugOverlay()), msg.c_str());
+}
+
 static bool tapLabel(ScribeApp& app, const std::string& label) {
   GtkWidget* b = findButton(app.debugOverlay(), label);
   if (!b) { g_printerr("MISSING button '%s'\n", label.c_str()); return false; }
@@ -81,8 +88,18 @@ static std::string today() {
   return buffer;
 }
 
+static void checkTimestamps() {
+  time_t zulu = 0, fractional = 0, plus = 0, plain = 0;
+  CHECK(parseRfc3339("2026-10-07T05:20:30Z", &zulu), "parse a Z timestamp");
+  CHECK(parseRfc3339("2026-10-06T22:20:30.821052553-07:00", &fractional), "parse the server's fractional timestamp");
+  CHECK(fractional == zulu, "fractional seconds do not shift the instant");
+  CHECK(parseRfc3339("2026-10-06T22:20:30-07:00", &plain) && plain == zulu, "parse an offset without fractions");
+  CHECK(parseRfc3339("2026-10-07T10:50:30+05:30", &plus) && plus == zulu, "parse a half-hour positive offset");
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
+  checkTimestamps();
   gtk_init(&argc, &argv);
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
@@ -97,6 +114,7 @@ int main(int argc, char** argv) {
 
   // 1. Pick a recent name, commit, see it sent.
   CHECK(tapLabel(app, "Name / recent"), "name dialog opens");
+  checkNoDragDest(app, "the name dialog");
   CHECK(findButton(app.debugOverlay(), "Writing") != NULL, "recent names are listed");
   CHECK(tapLabel(app, "Writing"), "tap a recent name");
   std::vector<GtkWidget*> fields = entries(app);
@@ -108,6 +126,7 @@ int main(int argc, char** argv) {
   // 2. Create an event.
   CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor");
   fields = entries(app);
+  checkNoDragDest(app, "the event editor");
   CHECK(fields.size() == 5, "editor has five fields");
   if (fields.size() == 5) {
     gtk_entry_set_text(GTK_ENTRY(fields[0]), "Flow test");
@@ -139,6 +158,7 @@ int main(int argc, char** argv) {
 
   // 5. Thermostat.
   tapAt(app, 2200, 1805);
+  checkNoDragDest(app, "the thermostat page");
   CHECK(findButton(app.debugOverlay(), "Apply") != NULL, "NEST opens the thermostat page");
   CHECK(tapLabel(app, "+ 1"), "+ 1 raises the target");
   fields = entries(app);
@@ -148,6 +168,7 @@ int main(int argc, char** argv) {
   // 6. Settings save persists to disk.
   tapAt(app, 1280, 1805);
   fields = entries(app);
+  checkNoDragDest(app, "the settings page");
   CHECK(fields.size() == 3, "settings has three fields");
   if (fields.size() == 3) gtk_entry_set_text(GTK_ENTRY(fields[1]), "scribe-test");
   CHECK(tapLabel(app, "Save"), "save settings");
