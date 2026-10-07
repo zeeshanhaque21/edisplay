@@ -92,6 +92,10 @@ func TestPauseStopsAccumulation(t *testing.T) {
 	if got.Timer.FocusedSeconds != 300 {
 		t.Fatalf("paused focused = %d, want 300", got.Timer.FocusedSeconds)
 	}
+	// A paused timer reports what is left, not zero: 25 min minus 5 min banked.
+	if got.Timer.RemainingSeconds != 20*60 {
+		t.Fatalf("paused remaining = %d, want %d", got.Timer.RemainingSeconds, 20*60)
+	}
 	// Resume banks the remaining budget.
 	if _, err := s.Timer(TimerAction{Action: "resume", Revision: got.Revision}); err != nil {
 		t.Fatal(err)

@@ -49,6 +49,20 @@ def dump_requests():
         pass
 
 
+def pacific_today():
+    from zoneinfo import ZoneInfo
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+def local_z(hour, minute, day_offset=0):
+    """Pacific wall-clock time on the current Pacific day, as a UTC Z string."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    day = pacific_today() + timedelta(days=day_offset)
+    wall = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo("America/Los_Angeles"))
+    return wall.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def now_rfc3339():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -60,7 +74,18 @@ def dashboard_state():
     # 21:42Z is 14:42 PDT.
     server_time = "2026-10-06T21:42:38Z"
     timer_actions = [r for r in REQUESTS["records"] if r["kind"] == "timer"]
-    started_focus = any(r["body"].get("action") == "start" for r in timer_actions)
+    # Replay the recorded actions into a small state machine so the dashboard
+    # shows Pause/Resume/Stop exactly when the real server would.
+    status = "idle"
+    for record in timer_actions:
+        action = record["body"].get("action")
+        if action in ("start", "resume"):
+            status = "running"
+        elif action == "pause":
+            status = "paused"
+        elif action in ("stop", "reset"):
+            status = "idle"
+    started_focus = status == "running"
     settings = [r["body"] for r in timer_actions if r["body"].get("action") == "settings"]
     focus_minutes = settings[-1].get("focus_minutes", 25) if settings else 25
     break_minutes = settings[-1].get("break_minutes", 5) if settings else 5
@@ -73,11 +98,11 @@ def dashboard_state():
         "server_time": server_time,
         "timezone": "America/Los_Angeles",
         "timer": {
-            "status": "running" if started_focus else "idle",
+            "status": status,
             "phase": "focus",
             "name": started_name or (RECENT_NAMES[0] if RECENT_NAMES else ""),
             "deadline": "2026-10-06T22:07:38Z" if started_focus else None,
-            "remaining_seconds": 1500,
+            "remaining_seconds": 1500 if status != "idle" else 0,
             "focused_seconds": 300,
             "focus_minutes": focus_minutes,
             "break_minutes": break_minutes,
@@ -88,9 +113,9 @@ def dashboard_state():
             "pending_count": 0,
             "entries": [
                 # 21:00-22:45 PDT so the card lands inside the evening rail.
-                {"id": "f1", "name": "Deep work", "start": "2026-10-07T04:00:00Z",
-                 "end": "2026-10-07T05:45:00Z", "focused_seconds": 6300,
-                 "intervals": [{"start": "2026-10-07T04:00:00Z", "end": "2026-10-07T05:45:00Z"}]},
+                {"id": "f1", "name": "Deep work", "start": local_z(21, 0),
+                 "end": local_z(22, 45), "focused_seconds": 6300,
+                 "intervals": [{"start": local_z(21, 0), "end": local_z(22, 45)}]},
             ],
         },
         "calendar": {
@@ -98,18 +123,18 @@ def dashboard_state():
             "calendars": [{"id": "primary", "name": "Primary", "writable": True}],
             "events": [
                 {"id": "e1", "calendar_id": "primary", "name": "Standup",
-                 "description": "Daily sync", "start": "2026-10-06T21:42:00Z",
-                 "end": "2026-10-06T22:42:00Z",
+                 "description": "Daily sync", "start": local_z(14, 42),
+                 "end": local_z(15, 42),
                  "all_day": False, "etag": "\"etag-1\"", "recurring_event_id": "", "writable": True},
                 # Late-evening event: 23:00-23:59 PDT (06:00-06:59Z next day) to
                 # assert the card fits above the footer at the rail bottom.
                 {"id": "e2", "calendar_id": "primary", "name": "Late review",
-                 "description": "", "start": "2026-10-07T06:00:00Z",
-                 "end": "2026-10-07T06:59:00Z",
+                 "description": "", "start": local_z(23, 0),
+                 "end": local_z(23, 59),
                  "all_day": False, "etag": "\"etag-2\"", "recurring_event_id": "", "writable": True},
                 {"id": "e3", "calendar_id": "primary", "name": "Holiday",
-                 "description": "", "start": "2026-10-06",
-                 "end": "2026-10-07",
+                 "description": "", "start": pacific_today().isoformat(),
+                 "end": (pacific_today() + __import__("datetime").timedelta(days=1)).isoformat(),
                  "all_day": True, "etag": "\"etag-3\"", "recurring_event_id": "", "writable": True},
             ],
         },

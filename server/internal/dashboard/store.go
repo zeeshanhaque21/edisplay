@@ -564,6 +564,18 @@ func (s *Store) focusedSecondsLocked(t *timerState, now time.Time) int {
 }
 
 func (s *Store) remainingLocked(t *timerState, now time.Time) int {
+	if t.Status == StatusPaused {
+		// A paused timer has no deadline; what is left is the phase length
+		// minus the seconds banked before the pause.
+		total := t.FocusMinutes
+		if t.Phase == PhaseBreak {
+			total = t.BreakMinutes
+		}
+		if rem := total*60 - t.Accumulated; rem > 0 {
+			return rem
+		}
+		return 0
+	}
 	if t.Deadline == nil {
 		return 0
 	}

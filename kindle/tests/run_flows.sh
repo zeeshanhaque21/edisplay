@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Functional flow suite. Run inside the build container:
+#   bash /kindle/tests/run_flows.sh /kindle/edisplay-kindle
+set -euo pipefail
+ROOT="${1:-/workspace}"
+OUT="$ROOT/../build-test/flows"
+rm -rf "$OUT"
+mkdir -p "$OUT/root/data"
+PORT=18814
+LOG="$OUT/fixture.json"
+TZ=America/Los_Angeles python3 "$ROOT/../tests/fixture_api.py" --port "$PORT" --log "$LOG" &
+FX=$!
+trap 'kill "$FX" "${XV:-}" 2>/dev/null || true' EXIT
+for _ in $(seq 1 50); do
+  curl -sf -H "Access-Token: test-scribe-token" "http://127.0.0.1:$PORT/api/dashboard" >/dev/null && break
+  sleep 0.1
+done
+cat > "$OUT/root/config.ini" <<EOF
+base_url=http://127.0.0.1:$PORT/api
+device_id=scribe-test
+access_token=test-scribe-token
+interactive=1
+EOF
+if pkg-config --exists cjson; then JSON_PC=cjson; else JSON_PC=libcjson; fi
+g++ -std=c++11 -w -I"$ROOT/src" "$ROOT/../tests/flows.cpp" -o "$OUT/flows" $(pkg-config --cflags --libs gtk+-2.0 "$JSON_PC") -pthread
+Xvfb :97 -screen 0 2480x1860x24 -nolisten tcp -ac &
+XV=$!
+sleep 1
+DISPLAY=:97 TZ=America/Los_Angeles timeout 150 "$OUT/flows" "$OUT/root"
+
+echo "== fixture assertions =="
+python3 - "$LOG" <<'PY'
+import json, re, sys
+records = json.load(open(sys.argv[1]))["records"]
+def pick(kind, method=None, **match):
+    out = []
+    for r in records:
+        if r["kind"] != kind or (method and r["method"] != method):
+            continue
+        if all(r["body"].get(k) == v for k, v in match.items()):
+            out.append(r)
+    return out
+
+assert all(r["token"] == "test-scribe-token" for r in records), "a request lacked the device token"
+assert all(r["body"].get("request_id") for r in records), "a request lacked request_id"
+
+s = pick("timer", action="settings")
+assert s and s[-1]["body"]["name"] == "Writing", f"recent name not sent: {s}"
+
+c = pick("calendar", "POST", name="Flow test")
+assert len(c) == 1, f"event create count {len(c)}"
+b = c[0]["body"]
+assert b["all_day"] is False and b["calendar_id"] == "primary", b
+assert re.search(r"T10:00:00-0[78]:00$", b["start"]) and re.search(r"T11:00:00-0[78]:00$", b["end"]), b
+assert b["description"] == "made by the flow test", b
+
+p = pick("calendar", "PATCH")
+assert len(p) == 1 and p[0]["path"].endswith("/e1"), f"patch: {p}"
+assert p[0]["if_match"] == '"etag-1"', f"PATCH If-Match: {p[0]['if_match']}"
+assert p[0]["body"]["name"] == "Standup renamed", p[0]["body"]
+
+d = pick("calendar", "DELETE")
+assert len(d) == 1, f"deletes: {len(d)} (cancel must not delete)"
+assert "/e1" in d[0]["path"] and "calendar_id=primary" in d[0]["path"], d[0]["path"]
+assert d[0]["if_match"] == '"etag-1"', f"DELETE If-Match: {d[0]['if_match']}"
+
+t = pick("thermostat", "POST")
+assert len(t) == 1 and t[0]["body"]["target"] == 71 and t[0]["body"]["mode"] == "heat", t
+print("PASS: fixture saw settings, create, patch, delete (once), thermostat with correct headers and bodies")
+PY

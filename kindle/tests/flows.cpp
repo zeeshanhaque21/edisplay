@@ -1,0 +1,160 @@
+// Functional flows through the presenter's real tap routing. Each step asserts
+// the UI reaction; run_flows.sh then asserts what reached the fixture server.
+#include "../edisplay-kindle/src/scribe_client.cpp"
+#include <cstdio>
+#include <ctime>
+#include <string>
+#include <vector>
+
+static int failures = 0;
+#define CHECK(cond, msg)                                   \
+  do {                                                     \
+    if (!(cond)) { g_printerr("FAIL: %s\n", msg); ++failures; } \
+    else g_print("PASS: %s\n", msg);                       \
+  } while (0)
+
+static void pump(int rounds) {
+  for (int i = 0; i < rounds; ++i) {
+    while (gtk_events_pending()) gtk_main_iteration();
+    usleep(20000);
+  }
+}
+
+static bool live(GtkWidget* w) { return gtk_widget_get_visible(w) && gtk_widget_get_mapped(w); }
+
+static GtkWidget* findButton(GtkWidget* w, const std::string& label) {
+  if (!live(w)) return NULL;
+  if (GTK_IS_BUTTON(w)) {
+    const char* t = gtk_button_get_label(GTK_BUTTON(w));
+    if (t && label == t) return w;
+  }
+  if (GTK_IS_CONTAINER(w)) {
+    GList* c = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList* it = c; it; it = it->next) {
+      GtkWidget* m = findButton(GTK_WIDGET(it->data), label);
+      if (m) { g_list_free(c); return m; }
+    }
+    g_list_free(c);
+  }
+  return NULL;
+}
+
+static void collectEntries(GtkWidget* w, std::vector<GtkWidget*>* out) {
+  if (!live(w)) return;
+  if (GTK_IS_ENTRY(w) && !GTK_IS_SPIN_BUTTON(w)) out->push_back(w);
+  if (GTK_IS_CONTAINER(w)) {
+    GList* c = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList* it = c; it; it = it->next) collectEntries(GTK_WIDGET(it->data), out);
+    g_list_free(c);
+  }
+}
+
+static std::vector<GtkWidget*> entries(ScribeApp& app) {
+  std::vector<GtkWidget*> out;
+  collectEntries(app.debugOverlay(), &out);
+  return out;
+}
+
+static bool tapLabel(ScribeApp& app, const std::string& label) {
+  GtkWidget* b = findButton(app.debugOverlay(), label);
+  if (!b) { g_printerr("MISSING button '%s'\n", label.c_str()); return false; }
+  int x = 0, y = 0;
+  gtk_widget_translate_coordinates(b, app.debugOverlay(), 0, 0, &x, &y);
+  GtkAllocation a;
+  gtk_widget_get_allocation(b, &a);
+  app.debugTap(x + a.width / 2, y + a.height / 2);
+  pump(60);
+  return true;
+}
+
+static void tapAt(ScribeApp& app, int x, int y) {
+  app.debugTap(x, y);
+  pump(60);
+}
+
+static std::string today() {
+  time_t now = time(NULL);
+  struct tm local;
+  localtime_r(&now, &local);
+  char buffer[16];
+  strftime(buffer, sizeof(buffer), "%Y-%m-%d", &local);
+  return buffer;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) return 2;
+  gtk_init(&argc, &argv);
+  GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
+  gtk_window_move(GTK_WINDOW(window), 0, 0);
+  ScribeApp app(argv[1], window);
+  app.start();
+  gtk_widget_show_all(window);
+  pump(60);
+
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "dashboard shows Start focus");
+  const int standupY = layoutMinute(14 * 60 + 42) - 8 + kCardHeight / 2;
+
+  // 1. Pick a recent name, commit, see it sent.
+  CHECK(tapLabel(app, "Name / recent"), "name dialog opens");
+  CHECK(findButton(app.debugOverlay(), "Writing") != NULL, "recent names are listed");
+  CHECK(tapLabel(app, "Writing"), "tap a recent name");
+  std::vector<GtkWidget*> fields = entries(app);
+  CHECK(!fields.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(fields[0]))) == "Writing",
+        "recent name fills the session field");
+  CHECK(tapLabel(app, "OK"), "commit the session dialog");
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "dialog closed back to the dashboard");
+
+  // 2. Create an event.
+  CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor");
+  fields = entries(app);
+  CHECK(fields.size() == 5, "editor has five fields");
+  if (fields.size() == 5) {
+    gtk_entry_set_text(GTK_ENTRY(fields[0]), "Flow test");
+    gtk_entry_set_text(GTK_ENTRY(fields[1]), today().c_str());
+    gtk_entry_set_text(GTK_ENTRY(fields[2]), "10:00");
+    gtk_entry_set_text(GTK_ENTRY(fields[3]), "11:00");
+    gtk_entry_set_text(GTK_ENTRY(fields[4]), "made by the flow test");
+  }
+  CHECK(tapLabel(app, "Save"), "save the new event");
+  CHECK(findButton(app.debugOverlay(), "+ Event") != NULL, "saving returns to the dashboard");
+
+  // 3. Open an event, cancel a delete, then edit it.
+  tapAt(app, 1900, standupY);
+  CHECK(findButton(app.debugOverlay(), "Delete") != NULL, "tapping a calendar card opens its detail page");
+  CHECK(tapLabel(app, "Delete"), "Delete asks for confirmation");
+  CHECK(findButton(app.debugOverlay(), "Yes") != NULL, "confirmation offers Yes");
+  CHECK(tapLabel(app, "No"), "No cancels the delete");
+  CHECK(findButton(app.debugOverlay(), "Edit") != NULL, "still on the detail page after No");
+  CHECK(tapLabel(app, "Edit"), "Edit opens the editor");
+  fields = entries(app);
+  CHECK(!fields.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(fields[0]))) == "Standup", "editor is prefilled");
+  if (!fields.empty()) gtk_entry_set_text(GTK_ENTRY(fields[0]), "Standup renamed");
+  CHECK(tapLabel(app, "Save"), "save the edit");
+
+  // 4. Delete for real.
+  tapAt(app, 1900, standupY);
+  CHECK(tapLabel(app, "Delete"), "Delete again");
+  CHECK(tapLabel(app, "Yes"), "confirm the delete");
+
+  // 5. Thermostat.
+  tapAt(app, 2200, 1805);
+  CHECK(findButton(app.debugOverlay(), "Apply") != NULL, "NEST opens the thermostat page");
+  CHECK(tapLabel(app, "+ 1"), "+ 1 raises the target");
+  fields = entries(app);
+  CHECK(!fields.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(fields[0]))) == "71", "target entry shows 71");
+  CHECK(tapLabel(app, "Apply"), "apply the thermostat target");
+
+  // 6. Settings save persists to disk.
+  tapAt(app, 1280, 1805);
+  fields = entries(app);
+  CHECK(fields.size() == 3, "settings has three fields");
+  if (fields.size() == 3) gtk_entry_set_text(GTK_ENTRY(fields[1]), "scribe-test");
+  CHECK(tapLabel(app, "Save"), "save settings");
+  const std::string saved = readFile(std::string(argv[1]) + "/config.ini");
+  CHECK(saved.find("device_id=scribe-test") != std::string::npos, "settings were written to config.ini");
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "settings returns to the dashboard");
+
+  g_print("FLOWS DONE failures=%d\n", failures);
+  return failures ? 1 : 0;
+}

@@ -1975,6 +1975,7 @@ class ScribeApp {
     // The owning generation has completed: release the busy slot so the next
     // explicit user action can proceed (MEDIUM-C10). Only here is it cleared.
     backendBusy_ = false;
+    const std::string completed = pendingAction_;
     pendingAction_.clear();
     if (!request->result.ok) {
       setStatus("Action failed: " + request->result.error + " Retry keeps your draft.");
@@ -2012,8 +2013,13 @@ class ScribeApp {
     retry_ = PendingRequest();  // a confirmed transition clears the retained retry
     draftRetained_ = false;
     setStatus("Saved.");
-    // A confirmed action may leave the user on an editor/list page or under a
-    // modal; do not replace it here. The adopted state_ is correct on return.
+    // A confirmed save, delete or thermostat change finishes the page that
+    // sent it, so return to the dashboard. Other confirmed actions (timer) leave
+    // an open editor or modal alone; the adopted state_ is correct on return.
+    if (completed == "save event" || completed == "create event" || completed == "delete event" ||
+        completed == "apply thermostat") {
+      userPageActive_ = false;
+    }
     if (!userPageActive_ && !modal_) renderDashboard();
   }
 
@@ -2607,22 +2613,10 @@ class ScribeApp {
     gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
     contentBox_ = page_;
     whitenWidgets(page_);
-    showPageLayer();
+    // Set before the first repaint so raiseExitHint sees the dashboard draws
+    // its own "Exit to reading" and does not stack the raised overlay on top.
     dashboardShown_ = true;
-  }
-
-  GtkWidget* appendCalendarCard(GtkWidget* box, size_t index) {
-    const CalendarEvent& event = state_.events[index];
-    const std::string time = timeRangeLabel(event.start, event.end, event.allDay);
-    GtkWidget* card = makeTimelineCard(event.name, time, true);
-    // makeTimelineCard nests shadow(eventbox) > faceWidget(GtkButton) > row.
-    // Resolve the button directly; a deeper chain lands on the inner GtkHBox,
-    // which has no clicked signal and silently drops the tap.
-    GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
-    EventCallback* data = new EventCallback{this, index};
-    g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
-    gtk_box_pack_start(GTK_BOX(box), card, FALSE, FALSE, 0);
-    return box;
+    showPageLayer();
   }
 
   struct EventCallback {
@@ -2637,51 +2631,13 @@ class ScribeApp {
 
   static void eventDestroy(gpointer data, GClosure*) { delete static_cast<EventCallback*>(data); }
 
-  GtkWidget* makeTimelineCard(const std::string& name, const std::string& time, bool selectable) {
-    GtkWidget* shadow = gtk_event_box_new();
-    GdkColor ink;
-    gdk_color_parse(kInk, &ink);
-    gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &ink);
-    GtkWidget* faceWidget = selectable ? gtk_button_new() : gtk_event_box_new();
-    GdkColor paper;
-    gdk_color_parse(kPaper, &paper);
-    if (selectable) {
-      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
-      gtk_widget_modify_bg(faceWidget, GTK_STATE_PRELIGHT, &paper);
-    } else {
-      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
-    }
-    // Card internals mirror the design offsets: name at x24 (width 550, left
-    // aligned), divider at x592, time at x618 (width 328, right aligned).
-    GtkWidget* row = gtk_hbox_new(FALSE, 0);
-    GtkWidget* nameLabel = makeLabel(name, 28, true);
-    gtk_misc_set_alignment(GTK_MISC(nameLabel), 0.0, 0.5);
-    gtk_widget_set_size_request(nameLabel, 550, -1);
-    gtk_box_pack_start(GTK_BOX(row), nameLabel, FALSE, FALSE, 24);
-
-    GtkWidget* divider = gtk_vseparator_new();
-    gtk_widget_set_size_request(divider, 2, -1);
-    gtk_box_pack_start(GTK_BOX(row), divider, FALSE, FALSE, 18);
-
-    GtkWidget* timeLabel = makeLabel(time, 28, false);
-    gtk_misc_set_alignment(GTK_MISC(timeLabel), 1.0, 0.5);
-    gtk_widget_set_size_request(timeLabel, 328, -1);
-    gtk_box_pack_end(GTK_BOX(row), timeLabel, FALSE, FALSE, 24);
-
-    keepBg(shadow);
-    keepBg(faceWidget);
-    gtk_container_add(GTK_CONTAINER(faceWidget), row);
-    gtk_container_add(GTK_CONTAINER(shadow), faceWidget);
-    gtk_widget_set_size_request(shadow, kCardWidth, kCardHeight);
-    gtk_widget_show_all(shadow);
-    return shadow;
-  }
-
   // A small analog clock drawn with Cairo on a drawing area. It reflects the
   // render-zone wall clock; the rim is thickened while the timer is running so
   // the active state is visible without a separate indicator.
   GtkWidget* buildAnalogClock(int size, bool active) {
     GtkWidget* area = gtk_drawing_area_new();
+    // Windowless so an opaque modal drawn above the page also covers the clock.
+    gtk_widget_set_has_window(area, FALSE);
     gtk_widget_set_size_request(area, size, size);
     ClockData* data = new ClockData;
     data->size = size;
@@ -2712,6 +2668,7 @@ class ScribeApp {
   static gboolean clockExpose(GtkWidget* widget, GdkEventExpose*, gpointer data) {
     ClockData* clock = static_cast<ClockData*>(data);
     cairo_t* cr = gdk_cairo_create(widget->window);
+    cairo_translate(cr, widget->allocation.x, widget->allocation.y);
     const double center = clock->size / 2.0;
     const double radius = center - 3.0;
     // Face.
@@ -2796,63 +2753,145 @@ class ScribeApp {
     sendAction("POST", "/dashboard/timer", body, "timer settings");
   }
 
-  // In-page modal to choose the session name (editable, with the 10 most recent
-  // names most-recent-first) and the next-session focus/break minutes. This is
-  // the client-side control the review found missing (BLOCKING-C1), rendered
-  // through the offscreen seam so no separate window leaks color.
-  void openSessionDialog() {
-    GtkWidget* panel = gtk_fixed_new();
-    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
-    // Scrim: an opaque white sheet behind the card keeps the palette clean.
-    GtkWidget* card = gtk_vbox_new(FALSE, 18);
-    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
-    gtk_widget_set_size_request(card, 1100, 620);
-    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1100) / 2, (kScreenHeight - 620) / 2);
+  // --- sub-page scaffold ---------------------------------------------------
+  //
+  // Every page other than the dashboard uses the same layout as the approved
+  // design: a large title and rule, big labelled fields, raised buttons and the
+  // drawn "Exit to reading" text. Static decoration is one Cairo layer, text and
+  // fields sit above it, and real GtkButtons are the topmost tap targets.
+  struct SubPage {
+    GtkWidget* page = NULL;
+    DecorData* decor = NULL;
+    std::vector<Hit> hits;
+    int y = 230;
+  };
 
-    gtk_box_pack_start(GTK_BOX(card), makeLabel("Focus session", 34, true), FALSE, FALSE, 0);
+  SubPage beginSubpage(const std::string& title, const std::string& subtitle, bool opaque) {
+    SubPage sp;
+    sp.page = gtk_fixed_new();
+    gtk_widget_set_size_request(sp.page, kScreenWidth, kScreenHeight);
+    sp.decor = new DecorData;
+    GtkWidget* decorArea = gtk_drawing_area_new();
+    gtk_widget_set_size_request(decorArea, kScreenWidth, kScreenHeight);
+    gtk_widget_set_has_window(decorArea, FALSE);
+    g_signal_connect_data(decorArea, "expose-event", G_CALLBACK(decorExpose), sp.decor, decorDestroy,
+                          static_cast<GConnectFlags>(0));
+    gtk_fixed_put(GTK_FIXED(sp.page), decorArea, 0, 0);
+    // A modal sits above the dashboard, so it paints its own white sheet first.
+    if (opaque) sp.decor->rect(0, 0, kScreenWidth, kScreenHeight, 255, -1);
+    placeText(sp.page, title, 70, 28, 1900, 84, 60, true);
+    placeText(sp.page, subtitle, 70, 116, 1900, 44, 28, false, kMuted);
+    placeText(sp.page, "Exit to reading", 2150, 28, 270, 64, 32);
+    sp.decor->rect(70, 180, 2340, 3, 0, -1);
+    return sp;
+  }
 
-    GtkWidget* combo = gtk_combo_box_entry_new_text();
-    for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
-      gtk_combo_box_append_text(GTK_COMBO_BOX(combo), state_.recentNames[i].c_str());
-    }
-    GtkWidget* entry = gtk_bin_get_child(GTK_BIN(combo));
-    gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
-    gtk_entry_set_text(GTK_ENTRY(entry), (sessionName_.empty() ? "Focus" : sessionName_).c_str());
-    gtk_widget_set_size_request(combo, 1000, 64);
-    // Bind the field to the local keyboard so its pad button raises the keys.
+  // Large text entry with its keyboard pad button, one row of the form.
+  GtkWidget* placeField(SubPage* sp, const std::string& label, const std::string& value, int width = 1500) {
+    placeText(sp->page, label, 70, sp->y, 440, 76, 30);
+    GtkWidget* entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
+    PangoFontDescription* font = pango_font_description_new();
+    pango_font_description_set_absolute_size(font, 32 * PANGO_SCALE);
+    gtk_widget_modify_font(entry, font);
+    pango_font_description_free(font);
+    gtk_widget_set_size_request(entry, width, 76);
+    gtk_fixed_put(GTK_FIXED(sp->page), entry, 520, sp->y);
+    GtkWidget* pad = keyboard_.makeEditButton(entry);
+    gtk_widget_set_size_request(pad, 110, 76);
+    gtk_fixed_put(GTK_FIXED(sp->page), pad, 520 + width + 20, sp->y);
     keyboard_.bindEntry(entry);
-    GtkWidget* comboRow = gtk_hbox_new(FALSE, 12);
-    gtk_box_pack_start(GTK_BOX(comboRow), combo, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(comboRow), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), comboRow, FALSE, FALSE, 0);
+    sp->y += 110;
+    return entry;
+  }
 
-    GtkWidget* focusRow = gtk_hbox_new(FALSE, 16);
-    gtk_box_pack_start(GTK_BOX(focusRow), makeLabel("Focus minutes", 28, false), FALSE, FALSE, 0);
+  void subpageButton(SubPage* sp, int x, int y, int w, const std::string& label, void (ScribeApp::*method)()) {
+    designButton(sp->decor, &sp->hits, x, y, w, 86, label, method);
+  }
+
+  GtkWidget* subpageStatus(SubPage* sp, const std::string& text) {
+    statusLabel_ = placeText(sp->page, text, 70, 1780, 2340, 44, 24, false, kMuted);
+    return statusLabel_;
+  }
+
+  // Install as a full page (editor, detail, settings, thermostat).
+  void showSubpage(SubPage* sp) {
+    placeHits(sp->page, sp->hits);
+    replacePage(sp->page);
+    dashboardShown_ = true;  // the page draws its own "Exit to reading"
+    repaint();
+  }
+
+  // Install as a modal above the current page (name dialog, delete confirm).
+  void showSubpageModal(SubPage* sp) {
+    placeHits(sp->page, sp->hits);
+    whitenWidgets(sp->page);
+    showModal(sp->page);
+  }
+
+  // Tap a recent name: copy it into the session name field.
+  struct RecentCallback {
+    ScribeApp* app;
+    std::string name;
+  };
+  static void recentShim(GtkWidget*, gpointer data) {
+    RecentCallback* callback = static_cast<RecentCallback*>(data);
+    if (callback->app->sessionEntry_) gtk_entry_set_text(GTK_ENTRY(callback->app->sessionEntry_), callback->name.c_str());
+  }
+  static void recentDestroy(gpointer data, GClosure*) { delete static_cast<RecentCallback*>(data); }
+
+  void openSessionDialog() {
+    SubPage sp = beginSubpage("Focus session", "Name the task and set the next session lengths", true);
+    GtkWidget* entry = placeField(&sp, "Session name", sessionName_.empty() ? "Focus" : sessionName_);
+    gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
+    sp.y += 0;
+    placeText(sp.page, "Focus minutes", 70, sp.y, 440, 76, 30);
     GtkWidget* focusSpin = gtk_spin_button_new_with_range(1, 180, 5);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(focusSpin), static_cast<double>(state_.timer.focusMinutes));
-    gtk_widget_set_size_request(focusSpin, 200, 60);
-    gtk_box_pack_start(GTK_BOX(focusRow), focusSpin, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), focusRow, FALSE, FALSE, 0);
-
-    GtkWidget* breakRow = gtk_hbox_new(FALSE, 16);
-    gtk_box_pack_start(GTK_BOX(breakRow), makeLabel("Break minutes", 28, false), FALSE, FALSE, 0);
+    PangoFontDescription* font = pango_font_description_new();
+    pango_font_description_set_absolute_size(font, 32 * PANGO_SCALE);
+    gtk_widget_modify_font(focusSpin, font);
+    gtk_widget_set_size_request(focusSpin, 260, 76);
+    gtk_fixed_put(GTK_FIXED(sp.page), focusSpin, 520, sp.y);
+    sp.y += 110;
+    placeText(sp.page, "Break minutes", 70, sp.y, 440, 76, 30);
     GtkWidget* breakSpin = gtk_spin_button_new_with_range(1, 90, 1);
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(breakSpin), static_cast<double>(state_.timer.breakMinutes));
-    gtk_widget_set_size_request(breakSpin, 200, 60);
-    gtk_box_pack_start(GTK_BOX(breakRow), breakSpin, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card), breakRow, FALSE, FALSE, 0);
+    gtk_widget_modify_font(breakSpin, font);
+    pango_font_description_free(font);
+    gtk_widget_set_size_request(breakSpin, 260, 76);
+    gtk_fixed_put(GTK_FIXED(sp.page), breakSpin, 520, sp.y);
+    sp.y += 130;
 
     sessionEntry_ = entry;
     sessionFocusSpin_ = focusSpin;
     sessionBreakSpin_ = breakSpin;
 
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
-    addButton(actions, "OK", &ScribeApp::commitSessionDialog, 200);
-    addButton(actions, "Cancel", &ScribeApp::closeModalAndRepaint, 200);
-    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+    subpageButton(&sp, 70, sp.y, 270, "OK", &ScribeApp::commitSessionDialog);
+    subpageButton(&sp, 380, sp.y, 270, "Cancel", &ScribeApp::closeModalAndRepaint);
+    sp.y += 150;
 
-    whitenWidgets(panel);
-    showModal(panel);
+    if (!state_.recentNames.empty()) {
+      placeText(sp.page, "RECENT", 70, sp.y, 600, 44, 28, true);
+      sp.y += 60;
+      for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
+        const int column = static_cast<int>(i % 2);
+        const int row = static_cast<int>(i / 2);
+        sp.decor->rect(70 + column * 1000, sp.y + row * 86, 960, 70, 255, 170, 1);
+        GtkWidget* button = gtk_button_new_with_label(state_.recentNames[i].c_str());
+        gtk_button_set_relief(GTK_BUTTON(button), GTK_RELIEF_NONE);
+        gtk_widget_set_can_focus(button, FALSE);
+        gtk_widget_set_size_request(button, 960, 70);
+        GtkWidget* label = gtk_bin_get_child(GTK_BIN(button));
+        styleLabelPx(label, 30, false, kInk, NULL);
+        gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
+        gtk_misc_set_padding(GTK_MISC(label), 22, 0);
+        g_signal_connect_data(button, "clicked", G_CALLBACK(recentShim), new RecentCallback{this, state_.recentNames[i]},
+                              recentDestroy, static_cast<GConnectFlags>(0));
+        gtk_fixed_put(GTK_FIXED(sp.page), button, 70 + column * 1000, sp.y + row * 86);
+      }
+    }
+    showSubpageModal(&sp);
   }
 
   // OK handler for the in-page session modal: read the fields, validate, and
@@ -2880,95 +2919,61 @@ class ScribeApp {
 
   // --- calendar ------------------------------------------------------------
 
-  void openCalendar() {
-    if (!state_.calendarAvailable) { setStatus("Calendar provider unavailable."); return; }
-    selectedEvent_ = static_cast<size_t>(-1);
-    showEventPage();
-  }
-
   void openEvent(size_t index) {
     if (index >= state_.events.size()) return;
     selectedEvent_ = index;
     showEventDetailPage();
   }
 
-  void showEventPage() {
-    GtkWidget* page = gtk_vbox_new(FALSE, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
-    GtkWidget* header = buildTimerStrip();
-    gtk_box_pack_start(GTK_BOX(page), header, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel("Calendar", 34, true), FALSE, FALSE, 0);
-    GtkWidget* list = gtk_vbox_new(FALSE, 8);
-    if (state_.events.empty()) {
-      gtk_box_pack_start(GTK_BOX(list), makeLabel("No events today", 26, false, kMuted), FALSE, FALSE, 0);
-    } else {
-      for (size_t i = 0; i < state_.events.size(); ++i) list = appendCalendarCard(list, i);
-    }
-    gtk_box_pack_start(GTK_BOX(page), list, TRUE, FALSE, 0);
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
-    addButton(actions, "New event", &ScribeApp::openEventEditor, 240);
-    addButton(actions, "Home", &ScribeApp::home, 180);
-    gtk_box_pack_end(GTK_BOX(page), actions, FALSE, FALSE, 0);
-    statusLabel_ = makeLabel("", 22, false, kMuted);
-    gtk_box_pack_end(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
-    replacePage(page);
-  }
-
   void showEventDetailPage() {
     if (selectedEvent_ >= state_.events.size()) { home(); return; }
     const CalendarEvent& event = state_.events[selectedEvent_];
-    GtkWidget* page = gtk_vbox_new(FALSE, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
-    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel(event.name, 36, true), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel(timeRangeLabel(event.start, event.end, event.allDay), 26, false, kMuted), FALSE, FALSE, 0);
+    SubPage sp = beginSubpage(event.name, timeRangeLabel(event.start, event.end, event.allDay) + "  -  " +
+                                              calendarNickname(event.calendarId, state_.calendarIds.empty() ? "" : state_.calendarIds[0]),
+                              false);
     // Description is untrusted plain text; rendered as a non-editable label.
     const std::string description = event.description.empty() ? "(no description)" : event.description;
     GtkWidget* descScroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(descScroll, -1, 500);
+    gtk_widget_set_size_request(descScroll, 2340, 1000);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(descScroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     GtkWidget* descLabel = gtk_label_new(description.c_str());
-    styleLabel(descLabel, 26, false, kInk);
+    styleLabelPx(descLabel, 32, false, kInk, NULL);
     gtk_label_set_line_wrap(GTK_LABEL(descLabel), TRUE);
     gtk_label_set_selectable(GTK_LABEL(descLabel), TRUE);
     gtk_misc_set_alignment(GTK_MISC(descLabel), 0.0, 0.0);
+    gtk_widget_set_size_request(descLabel, 2300, -1);
     gtk_scrolled_window_add_with_viewport(GTK_SCROLLED_WINDOW(descScroll), descLabel);
-    gtk_box_pack_start(GTK_BOX(page), descScroll, TRUE, TRUE, 0);
+    gtk_fixed_put(GTK_FIXED(sp.page), descScroll, 70, 230);
 
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    int x = 70;
     if (event.writable) {
-      addButton(actions, "Edit", &ScribeApp::openEventEditor, 200);
-      addButton(actions, "Delete", &ScribeApp::confirmDelete, 200);
+      subpageButton(&sp, x, 1300, 270, "Edit", &ScribeApp::openEventEditor);
+      subpageButton(&sp, x + 310, 1300, 270, "Delete", &ScribeApp::confirmDelete);
+      x += 620;
     } else {
-      gtk_box_pack_start(GTK_BOX(actions), makeLabel("Read-only calendar", 24, false, kMuted), FALSE, FALSE, 0);
+      placeText(sp.page, "Read-only calendar", 70, 1310, 700, 60, 28, false, kMuted);
+      x += 760;
     }
-    addButton(actions, "Back", &ScribeApp::openCalendar, 180);
-    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
-    statusLabel_ = makeLabel("", 22, false, kMuted);
-    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
-    replacePage(page);
+    subpageButton(&sp, x, 1300, 270, "Back", &ScribeApp::home);
+    subpageStatus(&sp, "");
+    showSubpage(&sp);
   }
 
   void openEventEditor() {
     const bool editing = selectedEvent_ < state_.events.size();
     const CalendarEvent event = editing ? state_.events[selectedEvent_] : CalendarEvent();
-    GtkWidget* page = gtk_vbox_new(FALSE, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
-    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel(editing ? "Edit event" : "New event", 34, true), FALSE, FALSE, 0);
-    titleEntry_ = addEntry(page, "Title", event.name);
-    dateEntry_ = addEntry(page, "Date (YYYY-MM-DD)", event.allDay ? event.start : safeSlice(event.start, 0, 10));
-    startEntry_ = addEntry(page, "Start (HH:MM)", event.allDay ? "" : safeSlice(event.start, 11, 5));
-    endEntry_ = addEntry(page, "End (HH:MM)", event.allDay ? "" : safeSlice(event.end, 11, 5));
-    descEntry_ = addEntry(page, "Description", event.description);
+    SubPage sp = beginSubpage(editing ? "Edit event" : "New event",
+                              editing ? "Editing the selected occurrence" : "New event on the primary calendar", false);
+    titleEntry_ = placeField(&sp, "Title", event.name);
+    dateEntry_ = placeField(&sp, "Date (YYYY-MM-DD)", event.allDay ? event.start : safeSlice(event.start, 0, 10), 700);
+    startEntry_ = placeField(&sp, "Start (HH:MM)", event.allDay ? "" : safeSlice(event.start, 11, 5), 400);
+    endEntry_ = placeField(&sp, "End (HH:MM)", event.allDay ? "" : safeSlice(event.end, 11, 5), 400);
+    descEntry_ = placeField(&sp, "Description", event.description);
     gtk_entry_set_visibility(GTK_ENTRY(descEntry_), TRUE);
-
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
-    addButton(actions, "Save", &ScribeApp::saveEvent, 200);
-    addButton(actions, "Cancel", &ScribeApp::cancelEvent, 180);
-    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
-    statusLabel_ = makeLabel(editing ? "Editing selected occurrence." : "New event on the primary calendar.", 22, false, kMuted);
-    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
-    replacePage(page);
+    subpageButton(&sp, 70, sp.y + 20, 270, "Save", &ScribeApp::saveEvent);
+    subpageButton(&sp, 380, sp.y + 20, 270, "Cancel", &ScribeApp::cancelEvent);
+    subpageStatus(&sp, "Leave start and end empty for an all-day event.");
+    showSubpage(&sp);
   }
 
   void saveEvent() {
@@ -3024,21 +3029,10 @@ class ScribeApp {
     if (selectedEvent_ >= state_.events.size()) return;
     // In-page confirmation (no separate GtkWindow). Yes/No are real buttons
     // driven through the presenter; only an explicit Yes dispatches the delete.
-    GtkWidget* panel = gtk_fixed_new();
-    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
-    GtkWidget* card = gtk_vbox_new(FALSE, 20);
-    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
-    gtk_widget_set_size_request(card, 1000, 360);
-    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1000) / 2, (kScreenHeight - 360) / 2);
-    gtk_box_pack_start(GTK_BOX(card), makeLabel("Delete this occurrence?", 32, true), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(card),
-                       makeLabel(state_.events[selectedEvent_].name, 26, false, kMuted), FALSE, FALSE, 0);
-    GtkWidget* actions = gtk_hbox_new(FALSE, 24);
-    addButton(actions, "Yes", &ScribeApp::commitDelete, 200);
-    addButton(actions, "No", &ScribeApp::closeModalAndRepaint, 200);
-    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
-    whitenWidgets(panel);
-    showModal(panel);
+    SubPage sp = beginSubpage("Delete this occurrence?", state_.events[selectedEvent_].name, true);
+    subpageButton(&sp, 70, 300, 270, "Yes", &ScribeApp::commitDelete);
+    subpageButton(&sp, 380, 300, 270, "No", &ScribeApp::closeModalAndRepaint);
+    showSubpageModal(&sp);
   }
 
   // Yes handler for the delete confirmation: re-derive the selected event so a
@@ -3058,27 +3052,36 @@ class ScribeApp {
 
   void openThermostat() {
     if (!state_.thermostat.available) { setStatus("Thermostat unavailable."); return; }
-    GtkWidget* page = gtk_vbox_new(FALSE, 12);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
-    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel("Thermostat", 34, true), FALSE, FALSE, 0);
+    SubPage sp = beginSubpage("Thermostat", state_.thermostat.pending ? "Waiting for the thermostat to confirm" : "Synced with the thermostat", false);
     char current[64];
-    std::snprintf(current, sizeof(current), "Indoor %.0f%s", state_.thermostat.indoorTemperature, state_.thermostat.unit.c_str());
-    gtk_box_pack_start(GTK_BOX(page), makeLabel(current, 28, false), FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel("Mode: " + (state_.thermostat.mode.empty() ? "unknown" : state_.thermostat.mode), 26, false), FALSE, FALSE, 0);
-    char target[64];
-    std::snprintf(target, sizeof(target), "Target %.0f%s", state_.thermostat.target, state_.thermostat.unit.c_str());
-    gtk_box_pack_start(GTK_BOX(page), makeLabel(target, 26, false), FALSE, FALSE, 0);
-    thermoUpEntry_ = addEntry(page, "Target", std::to_string(static_cast<int>(state_.thermostat.target)));
-
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
-    addButton(actions, "Apply", &ScribeApp::applyThermostat, 200);
-    addButton(actions, "Home", &ScribeApp::home, 180);
-    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
-    statusLabel_ = makeLabel(state_.thermostat.pending ? "Pending server readback." : "Synced.", 22, false, kMuted);
-    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
-    replacePage(page);
+    std::snprintf(current, sizeof(current), "%.0f\u00B0%s", state_.thermostat.indoorTemperature, state_.thermostat.unit.c_str());
+    placeText(sp.page, "INDOOR", 70, 230, 600, 44, 28, true);
+    placeText(sp.page, current, 70, 280, 700, 170, 130, true);
+    placeText(sp.page, "Mode: " + (state_.thermostat.mode.empty() ? std::string("unknown") : state_.thermostat.mode), 70, 470, 900, 60, 36);
+    sp.y = 620;
+    thermoUpEntry_ = placeField(&sp, "Target", std::to_string(static_cast<int>(state_.thermostat.target)), 360);
+    subpageButton(&sp, 1100, 620, 200, "- 1", &ScribeApp::thermostatDown);
+    subpageButton(&sp, 1340, 620, 200, "+ 1", &ScribeApp::thermostatUp);
+    subpageButton(&sp, 70, 780, 270, "Apply", &ScribeApp::applyThermostat);
+    subpageButton(&sp, 380, 780, 270, "Back", &ScribeApp::home);
+    subpageStatus(&sp, "");
+    showSubpage(&sp);
   }
+
+  void nudgeThermostat(double delta) {
+    if (!thermoUpEntry_) return;
+    double value = std::atof(gtk_entry_get_text(GTK_ENTRY(thermoUpEntry_)));
+    if (value == 0) value = state_.thermostat.target;
+    value += delta;
+    if (state_.thermostat.minTemp != 0 && value < state_.thermostat.minTemp) value = state_.thermostat.minTemp;
+    if (state_.thermostat.maxTemp != 0 && value > state_.thermostat.maxTemp) value = state_.thermostat.maxTemp;
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.0f", value);
+    gtk_entry_set_text(GTK_ENTRY(thermoUpEntry_), text);
+    repaint();
+  }
+  void thermostatUp() { nudgeThermostat(state_.thermostat.step > 0 ? state_.thermostat.step : 1); }
+  void thermostatDown() { nudgeThermostat(-(state_.thermostat.step > 0 ? state_.thermostat.step : 1)); }
 
   void applyThermostat() {
     const std::string target = trim(gtk_entry_get_text(GTK_ENTRY(thermoUpEntry_)));
@@ -3094,25 +3097,20 @@ class ScribeApp {
   // --- settings ------------------------------------------------------------
 
   void settings() {
-    GtkWidget* page = gtk_vbox_new(FALSE, 18);
-    gtk_container_set_border_width(GTK_CONTAINER(page), 48);
-    gtk_box_pack_start(GTK_BOX(page), makeLabel("edisplay Scribe settings", 34, true), FALSE, FALSE, 0);
-    baseEntry_ = addEntry(page, "API URL", settings_.baseUrl);
-    deviceEntry_ = addEntry(page, "Device ID", settings_.deviceId);
-    tokenEntry_ = addEntry(page, "Access token", settings_.accessToken);
+    SubPage sp = beginSubpage("Settings", "Server connection for this Scribe", false);
+    baseEntry_ = placeField(&sp, "API URL", settings_.baseUrl);
+    deviceEntry_ = placeField(&sp, "Device ID", settings_.deviceId);
+    tokenEntry_ = placeField(&sp, "Access token", settings_.accessToken);
     // LOW-C11: bound every persisted field so a stray paste cannot grow the
     // config or a request header without limit.
     gtk_entry_set_max_length(GTK_ENTRY(baseEntry_), kMaxUrlLength);
     gtk_entry_set_max_length(GTK_ENTRY(deviceEntry_), kMaxIdLength);
     gtk_entry_set_max_length(GTK_ENTRY(tokenEntry_), kMaxTokenLength);
     gtk_entry_set_visibility(GTK_ENTRY(tokenEntry_), FALSE);
-    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
-    addButton(actions, "Save", &ScribeApp::saveSettingsPage, 200);
-    addButton(actions, "Back", &ScribeApp::home, 180);
-    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
-    statusLabel_ = makeLabel(settingsMessage_, 22, false, kMuted);
-    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
-    replacePage(page);
+    subpageButton(&sp, 70, sp.y + 20, 270, "Save", &ScribeApp::saveSettingsPage);
+    subpageButton(&sp, 380, sp.y + 20, 270, "Back", &ScribeApp::home);
+    subpageStatus(&sp, settingsMessage_);
+    showSubpage(&sp);
   }
 
   void saveSettingsPage() {

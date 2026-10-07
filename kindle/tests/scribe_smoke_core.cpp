@@ -277,7 +277,7 @@ int main(int argc, char** argv) {
     g_print("PASS: Cancel hid keyboard and left draft untouched\n");
 
     // Navigate away: the keyboard target must clear.
-    tapButton(app, "Home");
+    tapButton(app, "Cancel");
     if (app.debugKeyboardVisible()) { g_printerr("FAIL: keyboard still shown after navigation\n"); return 1; }
     g_print("PASS: navigation dismissed keyboard and cleared target\n");
   }
