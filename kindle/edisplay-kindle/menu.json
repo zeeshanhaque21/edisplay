@@ -12,6 +12,11 @@
           "name": "edisplay image viewer",
           "action": "sh ./bin/launch.sh --image",
           "exitmenu": true
+        },
+        {
+          "name": "Stop edisplay",
+          "action": "sh ./bin/stop.sh",
+          "exitmenu": false
         }
       ]
     }

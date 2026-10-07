@@ -38,6 +38,11 @@ namespace {
 
 const int kScreenWidth = 2480;
 const int kScreenHeight = 1860;
+// Always-available way out, handled before any widget hit-test so no page,
+// modal or failed refresh can ever trap the user in the app. Kept inside the
+// 2379px of page width the Kindle chrome leaves visible.
+const int kExitZoneX = 2060;
+const int kExitZoneBottom = 150;
 const int kToolbarHeight = 96;
 
 // Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
@@ -1376,6 +1381,8 @@ class ScribeApp {
     gtk_widget_add_events(window_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
     g_signal_connect(window_, "button-press-event", G_CALLBACK(onPresenterPress), this);
     g_signal_connect(window_, "button-release-event", G_CALLBACK(onPresenterRelease), this);
+    gtk_widget_add_events(window_, GDK_KEY_PRESS_MASK);
+    g_signal_connect(window_, "key-press-event", G_CALLBACK(onKeyPress), this);
     // Show the logical tree once so every widget is realized and allocated
     // offscreen before the first repaint reads its pixbuf.
     gtk_widget_show(overlay_);
@@ -1396,6 +1403,9 @@ class ScribeApp {
   }
 
   void start() {
+    // Started first so request delivery and the stop file work on every page,
+    // including the settings page shown when no configuration exists.
+    if (!pollSource_) pollSource_ = g_timeout_add(200, onPoll, this);
     if (settings_.deviceId.empty() || settings_.accessToken.empty()) {
       settingsMessage_ = "Enter server settings, then tap Save.";
       settings();
@@ -1408,7 +1418,6 @@ class ScribeApp {
     // The source id is retained so teardown can remove the timeout before the
     // app is destroyed (no late callback against freed state).
     tickSource_ = g_timeout_add(60000, onTick, this);
-    pollSource_ = g_timeout_add(200, onPoll, this);
   }
 
   // Stop the minute tick, cancel queued network completions and join workers.
@@ -1424,8 +1433,28 @@ class ScribeApp {
   // Re-render the logical offscreen page, snap it to the 16-level palette and
   // present it as the sole onscreen widget. Called whenever widget state,
   // input or server state changes -- never on a continuous full-redraw loop.
+  // Keep the visible "Exit to reading" control above whichever page is showing.
+  void raiseExitHint() {
+    if (!overlay_) return;
+    if (!exitHint_) {
+      exitHint_ = makeRaisedButton("Exit to reading", 300);
+      g_object_ref_sink(exitHint_);
+    }
+    if (gtk_widget_get_parent(exitHint_) == overlay_) gtk_container_remove(GTK_CONTAINER(overlay_), exitHint_);
+    gtk_fixed_put(GTK_FIXED(overlay_), exitHint_, kExitZoneX + 20, 36);
+    gtk_widget_show(exitHint_);
+    raiseKeyboard();
+  }
+
+  static gboolean onKeyPress(GtkWidget*, GdkEventKey* event, gpointer data) {
+    if (event->keyval != 0xff1b) return FALSE;  // Escape
+    static_cast<ScribeApp*>(data)->exitApp();
+    return TRUE;
+  }
+
   void repaint() {
     if (!logical_ || !presenter_) return;
+    raiseExitHint();
     // Pump pending layout/queue so the offscreen tree has redrawn before the
     // pixbuf is read.
     while (gtk_events_pending()) gtk_main_iteration();
@@ -1515,6 +1544,7 @@ class ScribeApp {
 
   // Coordinate -> widget -> action. Returns true when a widget handled the tap.
   bool activateAt(int x, int y) {
+    if (x >= kExitZoneX && y < kExitZoneBottom) { exitApp(); return true; }
     GtkWidget* hit = hitTestWidget(overlay_, x, y);
     GtkWidget* target = hit ? interactiveAncestor(hit) : NULL;
     if (!target) return false;
@@ -1669,6 +1699,13 @@ class ScribeApp {
 
   // Deliver every finished, non-abandoned request exactly once on the GTK thread.
   void pollRequests() {
+    // A stop file (from SSH or the KUAL "Stop dashboard" entry) also quits.
+    const std::string stopPath = dataPath_ + "/stop";
+    if (access(stopPath.c_str(), F_OK) == 0) {
+      unlink(stopPath.c_str());
+      exitApp();
+      return;
+    }
     std::vector<Request*> ready;
     pthread_mutex_lock(&registryMutex_);
     for (size_t i = 0; i < requests_.size(); ++i) {
@@ -2951,6 +2988,7 @@ class ScribeApp {
   GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard (offscreen)
   std::string settingsPath_;
   int rotation_ = 0;
+  GtkWidget* exitHint_ = NULL;
   std::string dataPath_;
   Settings settings_;
   HttpClient http_;
@@ -3081,7 +3119,7 @@ int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_init(&argc, &argv);
   applyScribeTheme();
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe");
+  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
   gtk_window_fullscreen(GTK_WINDOW(window));
   gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
