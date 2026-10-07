@@ -155,6 +155,9 @@ struct Settings {
   std::string deviceId;
   std::string accessToken;
   bool interactive = false;
+  // The Scribe X screen is portrait; the approved layout is landscape. 0 = draw
+  // as is (desktop tests), 1 = rotate clockwise, -1 = counter-clockwise.
+  int rotation = 0;
 };
 
 // Client-side length caps so a stray paste cannot grow the persisted config or
@@ -181,6 +184,7 @@ Settings loadSettings(const std::string& path) {
         if (key == "device_id") settings.deviceId = value;
         if (key == "api_key" || key == "access_token") settings.accessToken = value;
         if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
+        if (key == "rotation") settings.rotation = value == "cw" ? 1 : (value == "ccw" ? -1 : 0);
       }
     }
     if (lineEnd == std::string::npos) break;
@@ -672,6 +676,9 @@ GtkWidget* makeRaisedButton(const std::string& label, int width) {
     gdk_color_parse(kInk, &inkColor);
     gtk_widget_modify_fg(faceLabel, GTK_STATE_NORMAL, &inkColor);
     gtk_widget_modify_fg(faceLabel, GTK_STATE_PRELIGHT, &inkColor);
+    PangoFontDescription* font = pango_font_description_from_string("Sans Bold 20");
+    gtk_widget_modify_font(faceLabel, font);
+    pango_font_description_free(font);
   }
 
   gtk_container_add(GTK_CONTAINER(bevel), face);
@@ -1359,7 +1366,10 @@ class ScribeApp {
     gtk_widget_set_size_request(logical_, kScreenWidth, kScreenHeight);
     gtk_container_add(GTK_CONTAINER(logical_), overlay_);
     presenter_ = gtk_image_new();
-    gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
+    rotation_ = settings_.rotation;
+    gtk_misc_set_alignment(GTK_MISC(presenter_), 0.0, 0.0);
+    if (rotation_) gtk_widget_set_size_request(presenter_, kScreenHeight, kScreenWidth);
+    else gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
     gtk_container_add(GTK_CONTAINER(window_), presenter_);
     gtk_widget_show(presenter_);
     // GtkImage is windowless: receive real pointer events on its owning window.
@@ -1398,6 +1408,7 @@ class ScribeApp {
     // The source id is retained so teardown can remove the timeout before the
     // app is destroyed (no late callback against freed state).
     tickSource_ = g_timeout_add(60000, onTick, this);
+    pollSource_ = g_timeout_add(200, onPoll, this);
   }
 
   // Stop the minute tick, cancel queued network completions and join workers.
@@ -1405,6 +1416,7 @@ class ScribeApp {
   // can touch the app after it goes away.
   void shutdown() {
     if (tickSource_) { g_source_remove(tickSource_); tickSource_ = 0; }
+    if (pollSource_) { g_source_remove(pollSource_); pollSource_ = 0; }
     cancelPending();
     reapWorkers();
   }
@@ -1420,6 +1432,13 @@ class ScribeApp {
     GdkPixbuf* pixbuf = gtk_offscreen_window_get_pixbuf(GTK_OFFSCREEN_WINDOW(logical_));
     if (!pixbuf) return;
     snapPixbufToPalette(pixbuf);
+    if (rotation_) {
+      GdkPixbuf* turned = gdk_pixbuf_rotate_simple(
+          pixbuf, rotation_ > 0 ? GDK_PIXBUF_ROTATE_CLOCKWISE : GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
+      g_object_unref(pixbuf);
+      pixbuf = turned;
+      if (!pixbuf) return;
+    }
     gtk_image_set_from_pixbuf(GTK_IMAGE(presenter_), pixbuf);
     g_object_unref(pixbuf);
     gtk_widget_queue_draw(presenter_);
@@ -1479,7 +1498,12 @@ class ScribeApp {
   static gboolean onPresenterPress(GtkWidget*, GdkEventButton* event, gpointer data) {
     ScribeApp* app = static_cast<ScribeApp*>(data);
     if (event->button != 1) return FALSE;
-    app->activateAt(static_cast<int>(event->x), static_cast<int>(event->y));
+    int x = static_cast<int>(event->x);
+    int y = static_cast<int>(event->y);
+    // Undo the presentation rotation: portrait (x, y) -> landscape page space.
+    if (app->rotation_ > 0) { const int px = x; x = y; y = kScreenHeight - 1 - px; }
+    else if (app->rotation_ < 0) { const int px = x; x = kScreenWidth - 1 - y; y = px; }
+    app->activateAt(x, y);
     return TRUE;
   }
 
@@ -1612,6 +1636,7 @@ class ScribeApp {
     std::string actionLabel;
     bool isAction = false;
     bool done = false;
+    bool delivered = false;
     bool abandoned = false;         // set by teardown; suppresses idle delivery
     pthread_t thread;
     bool threadStarted = false;
@@ -1631,20 +1656,32 @@ class ScribeApp {
     const bool abandoned = request->abandoned;
     pthread_cond_broadcast(&request->cond);
     pthread_mutex_unlock(&request->mutex);
-    // Marshal back to the GTK thread only when the app is still alive and this
-    // request was not abandoned during teardown.
-    if (!abandoned) g_idle_add(onRequestDone, request);
+    (void)abandoned;
+    // The Kindle's GLib 2.29 cannot wake its main loop from another thread, so
+    // no g_idle_add here: the GTK thread polls for finished requests instead.
     return NULL;
   }
 
-  static gboolean onRequestDone(gpointer data) {
-    Request* request = static_cast<Request*>(data);
-    ScribeApp* app = request->app;
-    // A completion may arrive after its request was superseded; the app still
-    // owns the Request, so this dereference is safe as long as the app lives.
-    if (app == NULL) return FALSE;
-    app->finishRequest(request);
-    return FALSE;
+  static gboolean onPoll(gpointer data) {
+    static_cast<ScribeApp*>(data)->pollRequests();
+    return TRUE;
+  }
+
+  // Deliver every finished, non-abandoned request exactly once on the GTK thread.
+  void pollRequests() {
+    std::vector<Request*> ready;
+    pthread_mutex_lock(&registryMutex_);
+    for (size_t i = 0; i < requests_.size(); ++i) {
+      Request* request = requests_[i];
+      pthread_mutex_lock(&request->mutex);
+      if (request->done && !request->abandoned && !request->delivered) {
+        request->delivered = true;
+        ready.push_back(request);
+      }
+      pthread_mutex_unlock(&request->mutex);
+    }
+    pthread_mutex_unlock(&registryMutex_);
+    for (size_t i = 0; i < ready.size(); ++i) finishRequest(ready[i]);
   }
 
   void finishRequest(Request* request) {
@@ -1659,11 +1696,15 @@ class ScribeApp {
     } else {
       onRefreshResult(request);
     }
+    repaint();
     releaseRequest(request);
   }
 
   void onRefreshResult(Request* request) {
     loading_ = false;
+    std::fprintf(stderr, "[DEBUG-dev1] refresh ok=%d status=%ld body=%zu err=%s cancelled=%d\n",
+        request->result.ok, request->result.status, request->result.body.size(),
+        request->result.error.c_str(), 0);
     if (!request->result.ok) {
       // Retain the last-known dashboard and show a clear, bounded error.
       setStatus("Offline: " + request->result.error);
@@ -1678,6 +1719,9 @@ class ScribeApp {
     if (takeCancelled()) return;
     state_ = parseDashboard(request->result.body);
     haveState_ = true;
+    std::fprintf(stderr, "[DEBUG-dev1] parsed cal=%d events=%zu err=%s rev=%s pending=%d userPage=%d modal=%d\n",
+        state_.calendarAvailable, state_.events.size(), state_.error.c_str(), state_.revision.c_str(),
+        (int)!pendingAction_.empty(), (int)userPageActive_, (int)(modal_ != NULL));
     // Do not clobber a user-driven editor/list page or an open modal with a
     // background refresh; the state is adopted so the UI is correct on return.
     if (pendingAction_.empty() && !userPageActive_ && !modal_) renderDashboard();
@@ -2906,6 +2950,7 @@ class ScribeApp {
   GtkWidget* logical_;     // GtkOffscreenWindow holding the logical page
   GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard (offscreen)
   std::string settingsPath_;
+  int rotation_ = 0;
   std::string dataPath_;
   Settings settings_;
   HttpClient http_;
@@ -2971,6 +3016,7 @@ class ScribeApp {
   std::vector<Request*> requests_;
   unsigned long activeGeneration_ = 0;
   guint tickSource_ = 0;
+  guint pollSource_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -3023,7 +3069,9 @@ void applyScribeTheme() {
   // Disable text antialiasing so glyph edges are not blended to off-palette
   // grays on the e-ink surface.
   GtkSettings* settings = gtk_settings_get_default();
-  g_object_set(settings, "gtk-font-name", "Sans 10", NULL);
+  g_object_set(settings, "gtk-font-name", "Sans 18", NULL);
+  // The Kindle X server reports a ~2x DPI; pin 96 so sizes match the approved design.
+  g_object_set(settings, "gtk-xft-dpi", 96 * 1024, NULL);
   g_object_set(settings, "gtk-xft-antialias", 0, NULL);
   g_object_set(settings, "gtk-xft-hinting", 0, NULL);
   g_object_set(settings, "gtk-xft-rgba", "none", NULL);
@@ -3033,7 +3081,7 @@ int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_init(&argc, &argv);
   applyScribeTheme();
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
+  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe");
   gtk_window_fullscreen(GTK_WINDOW(window));
   gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
