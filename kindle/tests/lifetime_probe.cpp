@@ -58,7 +58,9 @@ int main(int argc, char** argv) {
     gtk_widget_show_all(window);
     pump(40);  // let the initial dashboard load complete
 
-    GtkWidget* start = findButton(window, "Start");
+    // The logical page lives in the offscreen tree (the toplevel holds only the
+    // presenter image), so the button is located through the app's overlay.
+    GtkWidget* start = findButton(app.debugOverlay(), "Start");
     if (!start) {
       g_printerr("PROBE: dashboard not loaded; cannot exercise the action path\n");
       return 1;

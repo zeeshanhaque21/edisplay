@@ -7,10 +7,17 @@
 // step asserts against the fixture's durable request log rather than assuming a
 // 200 means success.
 //
+// Every interaction goes through a PRESENTER TAP: the test locates the logical
+// widget inside the offscreen tree, computes its page coordinate, and calls
+// app.debugTap(x, y), which runs the same coordinate hit-test -> interactive
+// ancestor -> activation path a real onscreen pointer event takes. Nothing
+// emits a hidden GtkButton "clicked" signal directly, so the routing under test
+// is the routed path, not a bypass.
+//
 // Steps (the fixture must be running on $FIXTURE_PORT):
 //   1. dashboard loads and renders control buttons
-//   2. render a 2480x1860 artifact and verify key regions are present
-//   3. open the Name/recent dialog, type a name, set durations, OK
+//   2. render a 2480x1860 RAW artifact and verify key regions are present
+//   3. open Name/recent, type a name via the on-screen keys, set durations, OK
 //   4. assert the fixture saw a timer `settings` action with the typed name
 //   5. click Start and assert a `start` action carries the chosen name
 //   6. drive pause/resume/stop and assert each action reached the fixture
@@ -28,35 +35,6 @@
 #include <string>
 #include <vector>
 
-static GtkWidget* findButton(GtkWidget* widget, const std::string& label) {
-  if (GTK_IS_BUTTON(widget)) {
-    const char* text = gtk_button_get_label(GTK_BUTTON(widget));
-    if (text && label == text) return widget;
-  }
-  if (GTK_IS_CONTAINER(widget)) {
-    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
-    for (GList* item = children; item; item = item->next) {
-      GtkWidget* match = findButton(GTK_WIDGET(item->data), label);
-      if (match) { g_list_free(children); return match; }
-    }
-    g_list_free(children);
-  }
-  return NULL;
-}
-
-static GtkWidget* findEntry(GtkWidget* widget) {
-  if (GTK_IS_ENTRY(widget)) return widget;
-  if (GTK_IS_CONTAINER(widget)) {
-    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
-    for (GList* item = children; item; item = item->next) {
-      GtkWidget* match = findEntry(GTK_WIDGET(item->data));
-      if (match) { g_list_free(children); return match; }
-    }
-    g_list_free(children);
-  }
-  return NULL;
-}
-
 static void pump(int iterations) {
   for (int i = 0; i < iterations; ++i) {
     while (gtk_events_pending()) gtk_main_iteration();
@@ -64,11 +42,58 @@ static void pump(int iterations) {
   }
 }
 
-// Emit "clicked" and pump until the fixture request has round-tripped.
-static void clickAndSettle(GtkWidget* widget) {
-  if (!widget) return;
-  g_signal_emit_by_name(widget, "clicked");
+// Find the first widget of a given predicate in the logical (offscreen) tree.
+static GtkWidget* findWidget(GtkWidget* widget, const std::string& label, int kind) {
+  // kind: 0 = any button label match, 1 = any entry
+  if (kind == 0 && GTK_IS_BUTTON(widget)) {
+    const char* text = gtk_button_get_label(GTK_BUTTON(widget));
+    if (text && label == text) return widget;
+  }
+  if (kind == 1 && GTK_IS_ENTRY(widget)) return widget;
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (GList* item = children; item; item = item->next) {
+      GtkWidget* match = findWidget(GTK_WIDGET(item->data), label, kind);
+      if (match) { g_list_free(children); return match; }
+    }
+    g_list_free(children);
+  }
+  return NULL;
+}
+
+// Page-space centre of a widget, by walking its allocation up to the overlay
+// root (the widget whose allocation equals its parent's page coordinates).
+static void pageCentre(GtkWidget* root, GtkWidget* widget, int* cx, int* cy) {
+  int x = 0, y = 0;
+  gtk_widget_translate_coordinates(widget, root, 0, 0, &x, &y);
+  GtkAllocation a;
+  gtk_widget_get_allocation(widget, &a);
+  *cx = x + a.width / 2;
+  *cy = y + a.height / 2;
+}
+
+// Tap the named button through the presenter routing path. Returns false if no
+// such button exists in the logical tree.
+static bool tapButton(ScribeApp& app, const std::string& label) {
+  GtkWidget* button = findWidget(app.debugOverlay(), label, 0);
+  if (!button) return false;
+  int cx = 0, cy = 0;
+  pageCentre(app.debugOverlay(), button, &cx, &cy);
+  app.debugTap(cx, cy);
   pump(50);
+  return true;
+}
+
+// Tap the named button but only within `scope` (e.g. the keyboard panel), so a
+// label that also exists on the page (e.g. "Cancel") resolves unambiguously.
+static bool tapIn(ScribeApp& app, GtkWidget* scope, const std::string& label) {
+  GtkWidget* button = findWidget(scope, label, 0);
+  if (!button) return false;
+  int cx = 0, cy = 0;
+  pageCentre(app.debugOverlay(), button, &cx, &cy);
+  app.debugTap(cx, cy);
+  pump(50);
+  return true;
 }
 
 int main(int argc, char** argv) {
@@ -91,7 +116,9 @@ int main(int argc, char** argv) {
   pump(60);
 
   // Step 1: dashboard rendered with real controls.
-  if (!findButton(window, "Start") || !findButton(window, "Calendar") || !findButton(window, "Name / recent")) {
+  if (!findWidget(app.debugOverlay(), "Start", 0) ||
+      !findWidget(app.debugOverlay(), "Calendar", 0) ||
+      !findWidget(app.debugOverlay(), "Name / recent", 0)) {
     g_printerr("FAIL: dashboard did not render the expected control buttons\n");
     return 1;
   }
@@ -99,8 +126,7 @@ int main(int argc, char** argv) {
 
   // Step 2: capture the RAW dashboard artifact straight from the Gdk display,
   // with NO snapping, NO colorspace conversion and NO palette transform. This is
-  // the canonical accepted artifact and the primary pixel gate reads it. A pump
-  // first settles queued GTK repaints.
+  // the canonical accepted artifact and the primary pixel gate reads it.
   pump(6);
   GdkWindow* dashWindow = gtk_widget_get_window(window);
   GdkPixbuf* pixbuf = gdk_pixbuf_get_from_drawable(NULL, dashWindow, NULL, 0, 0, 0, 0,
@@ -134,71 +160,69 @@ int main(int argc, char** argv) {
   g_object_unref(pixbuf);
   g_print("ARTIFACT: %s\n", artifact.c_str());
 
-  // Step 3: open the Name/recent dialog, type a distinct name, set durations.
-  // The dialog is modal; gtk_dialog_run blocks, so we drive it from a timeout
-  // that types and accepts while it is up.
-  g_print("PASS: opening Name/recent dialog\n");
-  GtkWidget* nameButton = findButton(window, "Name / recent");
-  // g_signal_emit_by_name on a modal button triggers the blocking run; to keep
-  // the test deterministic we instead invoke the dialog's data path directly by
-  // emitting and using a short-lived timeout that posts the OK response.
-  g_timeout_add(300, +[](gpointer) -> gboolean {
-    GtkWidget* dialog = NULL;
-    // Find the top-level modal dialog that owns a combo box entry.
-    GList* toplevels = gtk_window_list_toplevels();
-    for (GList* item = toplevels; item; item = item->next) {
-      if (GTK_IS_DIALOG(item->data)) {
-        dialog = GTK_WIDGET(item->data);
-        break;
-      }
-    }
-    g_list_free(toplevels);
-    if (!dialog) return FALSE;
-    GtkWidget* entry = NULL;
-    GtkWidget* combo = NULL;
-    // Walk the dialog for the combo box entry, then the spin buttons.
-    GtkWidget* queue[512];
-    int head = 0, tail = 0;
-    queue[tail++] = dialog;
-    std::vector<GtkWidget*> spins;
-    while (head < tail) {
-      GtkWidget* widget = queue[head++];
-      if (GTK_IS_COMBO_BOX(widget)) {
-        combo = widget;
-        entry = gtk_bin_get_child(GTK_BIN(widget));
-      } else if (GTK_IS_SPIN_BUTTON(widget)) {
-        spins.push_back(widget);
-      }
-      if (GTK_IS_CONTAINER(widget)) {
-        GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
-        for (GList* item = children; item; item = item->next) {
-          if (tail < 511) queue[tail++] = GTK_WIDGET(item->data);
-        }
-        g_list_free(children);
-      }
-    }
-    if (entry) gtk_entry_set_text(GTK_ENTRY(entry), "Fixture Session");
-    if (spins.size() >= 1) gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[0]), 30);
-    if (spins.size() >= 2) gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[1]), 7);
-    gtk_dialog_response(GTK_DIALOG(dialog), GTK_RESPONSE_OK);
-    return FALSE;
-  }, NULL);
-  if (nameButton) g_signal_emit_by_name(nameButton, "clicked");
-  pump(30);
-  g_print("PASS: Name/recent dialog submitted\n");
-
-  // Step 3b: on-screen keyboard. Open the event editor, tap the "123" pad next
-  // to the Title field to raise the keyboard (no reliance on the platform to
-  // synthesize focus from a tap), then tap real on-screen letter keys and assert
-  // the entry text changed. Nothing here may reach the fixture (no implicit
-  // save); the assertion on the fixture log happens in the shell after the run.
+  // Step 3: open Name/recent through a presenter tap, type a distinct name via
+  // the on-screen keyboard pad + keys, set durations on the in-page spin
+  // buttons, then tap OK. The in-page modal has no blocking gtk_dialog_run.
+  if (!tapButton(app, "Name / recent")) { g_printerr("FAIL: Name/recent tap failed\n"); return 1; }
+  g_print("PASS: opened Name/recent via presenter tap\n");
   {
-    clickAndSettle(findButton(window, "Calendar"));
-    clickAndSettle(findButton(window, "New event"));
-    // Tap the pad button of the first editable field to raise + focus it.
-    GtkWidget* pad = findButton(window, "123");
-    if (!pad) { g_printerr("FAIL: no keyboard pad button on the page\n"); return 1; }
-    clickAndSettle(pad);
+    // The session modal is up; raise the keyboard on its combo entry via the pad.
+    if (!tapButton(app, "123")) { g_printerr("FAIL: session dialog pad tap failed\n"); return 1; }
+    if (!app.debugKeyboardVisible()) { g_printerr("FAIL: pad did not raise keyboard\n"); return 1; }
+    GtkWidget* field = app.debugKeyboardTarget();
+    if (!field) { g_printerr("FAIL: pad gave no keyboard target\n"); return 1; }
+    gtk_entry_set_text(GTK_ENTRY(field), "");
+    gtk_editable_set_position(GTK_EDITABLE(field), 0);
+    // Type "Fixture Session": Shift+f + "ixture" + Space + Shift+s + "ession".
+    tapButton(app, "Shift");
+    if (!tapButton(app, "F")) { g_printerr("FAIL: Shift did not relabel letters\n"); return 1; }
+    const char* first = "ixture";
+    for (const char* p = first; *p; ++p) {
+      char key[2] = {*p, 0};
+      if (!tapButton(app, key)) { g_printerr("FAIL: key '%s' not found\n", key); return 1; }
+    }
+    tapButton(app, "Space");
+    tapButton(app, "Shift");
+    if (!tapButton(app, "S")) { g_printerr("FAIL: Shift did not relabel letters\n"); return 1; }
+    const char* second = "ession";
+    for (const char* p = second; *p; ++p) {
+      char key[2] = {*p, 0};
+      if (!tapButton(app, key)) { g_printerr("FAIL: key '%s' not found\n", key); return 1; }
+    }
+    g_print("typed-field='%s'\n", gtk_entry_get_text(GTK_ENTRY(field)));
+    // Set the durations directly on the in-page spin buttons (tap-routing for
+    // spin arrows is theme-dependent; the value path is what the action reads).
+    // Locate the two spin buttons in the modal in visual order (breadth-first,
+    // so the focus row precedes the break row; a depth-first walk reverses them).
+    std::vector<GtkWidget*> queue; queue.push_back(app.debugOverlay());
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      GtkWidget* w = queue[qi];
+      if (GTK_IS_CONTAINER(w)) {
+        GList* ch = gtk_container_get_children(GTK_CONTAINER(w));
+        for (GList* it = ch; it; it = it->next) queue.push_back(GTK_WIDGET(it->data));
+        g_list_free(ch);
+      }
+    }
+    std::vector<GtkWidget*> spins;
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+      if (GTK_IS_SPIN_BUTTON(queue[qi])) spins.push_back(queue[qi]);
+    }
+    if (spins.size() >= 2) {
+      gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[0]), 30);
+      gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[1]), 7);
+    }
+    // Done hides the keyboard (keeps draft), then OK commits.
+    if (app.debugKeyboardVisible()) tapIn(app, app.debugKeyboardPanel(), "Done");
+    if (!tapButton(app, "OK")) { g_printerr("FAIL: session OK tap failed\n"); return 1; }
+    if (app.debugModalPresent()) { g_printerr("FAIL: OK did not close the session modal\n"); return 1; }
+  }
+  g_print("PASS: Name/recent submitted via presenter taps\n");
+
+  // Step 3b: event editor + on-screen keyboard typing through the presenter.
+  {
+    if (!tapButton(app, "Calendar")) { g_printerr("FAIL: Calendar tap failed\n"); return 1; }
+    if (!tapButton(app, "New event")) { g_printerr("FAIL: New event tap failed\n"); return 1; }
+    if (!tapButton(app, "123")) { g_printerr("FAIL: keyboard pad tap failed\n"); return 1; }
     if (!app.debugKeyboardVisible()) { g_printerr("FAIL: pad did not show keyboard\n"); return 1; }
 
     GtkWidget* field = app.debugKeyboardTarget();
@@ -206,23 +230,12 @@ int main(int argc, char** argv) {
     gtk_entry_set_text(GTK_ENTRY(field), "");
     gtk_editable_set_position(GTK_EDITABLE(field), 0);
 
-    // Tap real key buttons by label. Capture the search root: the keyboard panel
-    // is a child of the overlay, so search the whole window.
-    GtkWidget* keyH = findButton(window, "h");
-    GtkWidget* keyI = findButton(window, "i");
-    if (!keyH || !keyI) { g_printerr("FAIL: keyboard letter keys not found\n"); return 1; }
-    clickAndSettle(keyH);
-    clickAndSettle(keyI);
-    // Space key.
-    clickAndSettle(findButton(window, "Space"));
-    // Backspace removes the trailing space.
-    clickAndSettle(findButton(window, "Backspace"));
-    // Shift then a letter yields the uppercase form of that letter; shift is
-    // consumed by the keystroke and the labels return to lowercase.
-    clickAndSettle(findButton(window, "Shift"));
-    GtkWidget* keyA = findButton(window, "A");
-    if (!keyA) { g_printerr("FAIL: Shift did not relabel letters\n"); return 1; }
-    clickAndSettle(keyA);
+    tapButton(app, "h");
+    tapButton(app, "i");
+    tapButton(app, "Space");
+    tapButton(app, "Backspace");
+    tapButton(app, "Shift");
+    if (!tapButton(app, "A")) { g_printerr("FAIL: Shift did not relabel letters\n"); return 1; }
 
     const std::string typed = gtk_entry_get_text(GTK_ENTRY(field));
     if (typed != "hiA") {
@@ -231,8 +244,7 @@ int main(int argc, char** argv) {
     }
     g_print("PASS: on-screen keys typed '%s'\n", typed.c_str());
 
-    // Capture a second artifact while the keyboard is up, so the render shows
-    // the real key grid over the live page with the focused field visible.
+    // Capture a second RAW artifact while the keyboard is up.
     if (!keyboardArtifact.empty()) {
       pump(6);
       GdkWindow* kbWindow = gtk_widget_get_window(window);
@@ -246,7 +258,7 @@ int main(int argc, char** argv) {
     }
 
     // Done keeps the draft and hides the keyboard.
-    clickAndSettle(findButton(window, "Done"));
+    tapIn(app, app.debugKeyboardPanel(), "Done");
     if (app.debugKeyboardVisible()) { g_printerr("FAIL: Done did not hide keyboard\n"); return 1; }
     if (std::string(gtk_entry_get_text(GTK_ENTRY(field))) != "hiA") {
       g_printerr("FAIL: Done did not preserve the draft\n");
@@ -254,10 +266,10 @@ int main(int argc, char** argv) {
     }
     g_print("PASS: Done preserved draft and hid keyboard\n");
 
-    // Raising again then Cancel hides and must not have mutated the entry text.
-    clickAndSettle(pad);
+    // Re-raise then Cancel hides and must not have mutated the entry text.
+    tapButton(app, "123");
     if (!app.debugKeyboardVisible()) { g_printerr("FAIL: keyboard did not re-raise\n"); return 1; }
-    clickAndSettle(findButton(window, "Cancel"));
+    tapIn(app, app.debugKeyboardPanel(), "Cancel");
     if (app.debugKeyboardVisible()) { g_printerr("FAIL: Cancel did not hide keyboard\n"); return 1; }
     if (std::string(gtk_entry_get_text(GTK_ENTRY(field))) != "hiA") {
       g_printerr("FAIL: Cancel altered the field text\n");
@@ -265,22 +277,21 @@ int main(int argc, char** argv) {
     }
     g_print("PASS: Cancel hid keyboard and left draft untouched\n");
 
-    // Navigate away: the keyboard target must clear so a stale widget cannot be
-    // edited after the page is gone.
-    clickAndSettle(findButton(window, "Home"));
+    // Navigate away: the keyboard target must clear.
+    tapButton(app, "Home");
     if (app.debugKeyboardVisible()) { g_printerr("FAIL: keyboard still shown after navigation\n"); return 1; }
     g_print("PASS: navigation dismissed keyboard and cleared target\n");
   }
 
-  // Step 4/5/6: start, then pause/resume/stop, each a real click.
-  clickAndSettle(findButton(window, "Start"));
-  g_print("PASS: clicked Start\n");
-  clickAndSettle(findButton(window, "Pause"));
-  g_print("PASS: clicked Pause\n");
-  clickAndSettle(findButton(window, "Resume"));
-  g_print("PASS: clicked Resume\n");
-  clickAndSettle(findButton(window, "Stop"));
-  g_print("PASS: clicked Stop\n");
+  // Step 4/5/6: start, then pause/resume/stop, each through a presenter tap.
+  if (!tapButton(app, "Start")) { g_printerr("FAIL: Start tap failed\n"); return 1; }
+  g_print("PASS: tapped Start\n");
+  tapButton(app, "Pause");
+  g_print("PASS: tapped Pause\n");
+  tapButton(app, "Resume");
+  g_print("PASS: tapped Resume\n");
+  tapButton(app, "Stop");
+  g_print("PASS: tapped Stop\n");
 
   g_print("SMOKE-CORE DONE: %s\n", artifact.c_str());
   return 0;

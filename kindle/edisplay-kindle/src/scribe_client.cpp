@@ -622,7 +622,11 @@ GtkWidget* makeRaisedButton(const std::string& label, int width) {
   GdkColor shadowColor;
   gdk_color_parse(kShadow, &shadowColor);
   gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &shadowColor);
-  gtk_widget_set_size_request(shadow, width, 0);
+  // Width is pinned so buttons align; height is left natural (-1) so the
+  // button takes its label's height. Requesting height 0 (an earlier bug)
+  // clamps the realized height to the GTK minimum of 1px, which collapses every
+  // button inside a non-expanding box (e.g. the in-page modals).
+  gtk_widget_set_size_request(shadow, width, -1);
 
   GtkWidget* bevel = gtk_event_box_new();
   GdkColor bevelColor;
@@ -724,22 +728,67 @@ void snapPixbufToPalette(GdkPixbuf* pixbuf) {
   }
 }
 
-// Quantize the realized toplevel surface to the 16-level palette in place.
-// Reads the window's own contents, snaps every pixel, and writes them back, so
-// the widget buffer the device scans out is already palette-only.
-void quantizeWindowSurface(GtkWidget* window) {
-  GdkWindow* gdkWindow = gtk_widget_get_window(window);
-  if (!gdkWindow) return;
-  gint width = 0, height = 0, depth = 0;
-  gdk_window_get_geometry(gdkWindow, NULL, NULL, &width, &height, &depth);
-  if (width <= 0 || height <= 0) return;
-  GdkPixbuf* pixbuf = gdk_pixbuf_get_from_drawable(NULL, gdkWindow, NULL, 0, 0, 0, 0, width, height);
-  if (!pixbuf) return;
-  snapPixbufToPalette(pixbuf);
-  gdk_draw_pixbuf(gdkWindow, NULL, pixbuf, 0, 0, 0, 0, width, height,
-                  GDK_RGB_DITHER_NONE, 0, 0);
-  gdk_flush();
-  g_object_unref(pixbuf);
+// ---------------------------------------------------------------------------
+// Offscreen presentation seam.
+//
+// On an X-backed display the toplevel is composed from the parent drawable plus
+// separate child X windows, so an in-place surface quantize cannot wash the
+// antialiased glyphs that GTK child widgets re-composite above the parent (see
+// docs/research/kindle-dashboard-client-repair-build.md, the falsified
+// late-repaint theory). The shipped client instead renders the whole logical
+// page into a single GtkOffscreenWindow -- one GdkDrawable, no onscreen child
+// windows -- snaps that buffer to the 16-level palette, and presents the snapped
+// buffer as the ONLY onscreen widget. A RAW display capture then contains only
+// R=G=B palette values, at the full 2480x1860 panel resolution, with no dither.
+//
+// The offscreen tree keeps every native GtkWidget, handler, callback and state
+// transition; the presenter forwards real pointer events back into it by
+// coordinate hit-testing, so a tap is genuine input routing, not a test hook.
+// ---------------------------------------------------------------------------
+
+// Nearest widget under a page point that carries interaction semantics. Walks up
+// from the deepest hit so the raised-button nesting (eventbox > eventbox >
+// GtkButton > label) resolves to its GtkButton.
+GtkWidget* interactiveAncestor(GtkWidget* widget) {
+  for (GtkWidget* node = widget; node; node = gtk_widget_get_parent(node)) {
+    if (GTK_IS_BUTTON(node) || GTK_IS_ENTRY(node) || GTK_IS_COMBO_BOX(node) ||
+        GTK_IS_SPIN_BUTTON(node) || GTK_IS_TOGGLE_BUTTON(node)) {
+      if (gtk_widget_get_sensitive(node)) return node;
+    }
+  }
+  return NULL;
+}
+
+// Deepest mapped+visible widget whose area contains (x, y), where (x, y) is in
+// the coordinate space of `root` (the overlay). GTK2 allocations for these
+// widgets are reported in a shared space, so the comparison is done in root
+// space via gtk_widget_translate_coordinates rather than by subtracting each
+// widget's own allocation (which would double-count the parent offset).
+// Children are examined topmost-first so an overlay (keyboard, modal) wins over
+// the page beneath.
+GtkWidget* hitTestWidgetAt(GtkWidget* root, GtkWidget* widget, int x, int y) {
+  if (!gtk_widget_get_visible(widget) || !gtk_widget_get_mapped(widget)) return NULL;
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  int tx = 0, ty = 0;
+  gtk_widget_translate_coordinates(widget, root, 0, 0, &tx, &ty);
+  if (x < tx || y < ty || x >= tx + alloc.width || y >= ty + alloc.height) return NULL;
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    GtkWidget* found = NULL;
+    // Reverse iteration: last child is topmost in a GtkFixed stacking order.
+    for (GList* item = g_list_last(children); item; item = item->prev) {
+      found = hitTestWidgetAt(root, GTK_WIDGET(item->data), x, y);
+      if (found) break;
+    }
+    g_list_free(children);
+    if (found) return found;
+  }
+  return widget;
+}
+
+GtkWidget* hitTestWidget(GtkWidget* root, int x, int y) {
+  return hitTestWidgetAt(root, root, x, y);
 }
 
 // ---------------------------------------------------------------------------
@@ -969,10 +1018,11 @@ std::string jsonPair(const std::string& key, const std::string& value) {
 
 class TouchKeyboard {
  public:
-  TouchKeyboard() : panel_(NULL), target_(NULL), shift_(false), visible_(false) {}
+  TouchKeyboard() : panel_(NULL), host_(NULL), target_(NULL), shift_(false), visible_(false) {}
 
   // Build the panel once and attach it to a full-screen GtkFixed root.
   void attach(GtkWidget* fixed) {
+    host_ = GTK_FIXED(fixed);
     panel_ = gtk_vbox_new(TRUE, 2);
     gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
     buildLayout();
@@ -1077,6 +1127,20 @@ class TouchKeyboard {
     if (!panel_) return;
     gtk_widget_show_all(panel_);
     gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
+    // Re-put the panel last in its host GtkFixed so it sits above any page or
+    // modal that was added after the keyboard was last shown. Without this a
+    // full-screen modal scrim would swallow taps meant for the keys.
+    if (host_) {
+      // Removing a widget whose only reference is its parent can finalize it, so
+      // take an explicit reference across the remove+re-add reorder.
+      g_object_ref(panel_);
+      if (gtk_widget_get_parent(panel_) == GTK_WIDGET(host_)) {
+        gtk_container_remove(GTK_CONTAINER(host_), panel_);
+      }
+      gtk_fixed_put(host_, panel_, 0, kScreenHeight - kKeyboardHeight);
+      g_object_unref(panel_);
+      gtk_widget_show_all(panel_);
+    }
     visible_ = true;
   }
 
@@ -1233,6 +1297,7 @@ class TouchKeyboard {
   }
 
   GtkWidget* panel_;
+  GtkFixed* host_;   // GtkFixed that owns the panel; re-stacked on show()
   GtkWidget* target_;
   bool shift_;
   bool visible_;
@@ -1254,14 +1319,31 @@ class ScribeApp {
     makeDirectory(dataPath_);
     pthread_mutex_init(&mutex_, NULL);
     pthread_mutex_init(&registryMutex_, NULL);
-    // The window's single child is a full-screen GtkFixed. Pages are swapped
-    // inside it; the on-screen keyboard is attached once and stays on top so
-    // it is never destroyed by a page rebuild.
+    // Presentation seam: the logical page lives inside a GtkOffscreenWindow,
+    // which is a single GdkDrawable with no onscreen child X windows. Its
+    // snapped pixbuf is the only widget shown on the real toplevel, so the RAW
+    // display capture is palette-only (see the seam comment above).
+    //
+    //   window_ (onscreen toplevel) -> presenter_ (GtkImage)
+    //   logical_ (GtkOffscreenWindow) -> overlay_ (GtkFixed: page + keyboard)
     overlay_ = gtk_fixed_new();
     gtk_widget_set_size_request(overlay_, kScreenWidth, kScreenHeight);
-    gtk_container_add(GTK_CONTAINER(window_), overlay_);
+    logical_ = gtk_offscreen_window_new();
+    gtk_widget_set_size_request(logical_, kScreenWidth, kScreenHeight);
+    gtk_container_add(GTK_CONTAINER(logical_), overlay_);
+    presenter_ = gtk_image_new();
+    gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
+    gtk_container_add(GTK_CONTAINER(window_), presenter_);
+    // Real pointer input lands on the presenter; route it into the logical tree.
+    gtk_widget_add_events(presenter_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    g_signal_connect(presenter_, "button-press-event", G_CALLBACK(onPresenterPress), this);
+    g_signal_connect(presenter_, "button-release-event", G_CALLBACK(onPresenterRelease), this);
+    // Show the logical tree once so every widget is realized and allocated
+    // offscreen before the first repaint reads its pixbuf.
+    gtk_widget_show(overlay_);
+    gtk_widget_show(logical_);
     keyboard_.attach(overlay_);
-    whitenWidgets(window_);
+    whitenWidgets(logical_);
     whitenWidgets(overlay_);
   }
 
@@ -1299,29 +1381,43 @@ class ScribeApp {
     reapWorkers();
   }
 
-  // Test-only accessors for the on-screen keyboard. They expose the observable
-  // panel state (shown/hidden and which widget a key press would edit) without
-  // reaching into internals; the smoke test uses them to assert real key taps.
+  // Re-render the logical offscreen page, snap it to the 16-level palette and
+  // present it as the sole onscreen widget. Called whenever widget state,
+  // input or server state changes -- never on a continuous full-redraw loop.
+  void repaint() {
+    if (!logical_ || !presenter_) return;
+    // Pump pending layout/queue so the offscreen tree has redrawn before the
+    // pixbuf is read.
+    while (gtk_events_pending()) gtk_main_iteration();
+    GdkPixbuf* pixbuf = gtk_offscreen_window_get_pixbuf(GTK_OFFSCREEN_WINDOW(logical_));
+    if (!pixbuf) return;
+    snapPixbufToPalette(pixbuf);
+    gtk_image_set_from_pixbuf(GTK_IMAGE(presenter_), pixbuf);
+    g_object_unref(pixbuf);
+    gtk_widget_queue_draw(presenter_);
+    if (gtk_widget_get_window(window_)) gdk_flush();
+  }
+
+  // Test-only: expose the observable keyboard state without reaching inside.
   bool debugKeyboardVisible() const { return keyboard_.visible(); }
   GtkWidget* debugKeyboardTarget() const { return keyboard_.target(); }
-  // Re-snap the live surface to the 16-level palette. Exposed so the smoke test
-  // can quantize immediately before capturing, and used by tick() in normal
-  // operation so the on-screen buffer the device scans is always palette-only.
-  void debugQuantize() { quantizeWindowSurface(window_); }
-
-  // Return a palette-snapped copy of the current toplevel surface. The smoke
-  // test saves this so it verifies exactly what the client quantizer produces,
-  // without racing GTK's repaint between the snap and the read.
-  GdkPixbuf* debugQuantizedPixbuf() {
-    GdkWindow* gw = gtk_widget_get_window(window_);
-    if (!gw) return NULL;
-    gint w = 0, h = 0, d = 0;
-    gdk_window_get_geometry(gw, NULL, NULL, &w, &h, &d);
-    GdkPixbuf* p = gdk_pixbuf_get_from_drawable(NULL, gw, NULL, 0, 0, 0, 0, w, h);
-    if (!p) return NULL;
-    snapPixbufToPalette(p);
-    return p;
-  }
+  // Test-only: repaint on demand (the presenter image is otherwise refreshed by
+  // real state/input/mintue events).
+  void debugRepaint() { repaint(); }
+  // Test-only: the on-screen keyboard panel widget, so a test can target keys
+  // and the keyboard's own Done/Cancel specifically (their labels collide with
+  // page buttons such as an editor's Cancel).
+  GtkWidget* debugKeyboardPanel() const { return keyboard_.panelWidget(); }
+  // Test-only: hands back the logical overlay root so the smoke can locate
+  // widgets inside the offscreen tree.
+  GtkWidget* debugOverlay() const { return overlay_; }
+  // Test-only: route a synthetic tap through the SAME presenter path a real
+  // pointer event takes (coordinate hit-test -> interactive ancestor -> click),
+  // so the smoke exercises genuine routing rather than emitting a hidden
+  // signal directly.
+  void debugTap(int x, int y) { activateAt(x, y); }
+  // Test-only: whether an in-page modal is currently in the overlay.
+  bool debugModalPresent() const { return modal_ != NULL; }
 
   static gboolean onTick(gpointer data) {
     ScribeApp* app = static_cast<ScribeApp*>(data);
@@ -1340,13 +1436,51 @@ class ScribeApp {
                          (formatDateLabel(now()) + "  " + formatClock(now())).c_str());
     }
     if (!backendBusy_) refreshAsync();
-    // Keep the live surface snapped to the 16-level palette on every tick, so
-    // the e-ink scan-out never receives an off-palette intermediate value.
-    quantizeWindowSurface(window_);
+    // Re-present the logical page after the in-place label updates; paint only
+    // on the minute tick, not on a continuous full-redraw loop.
+    repaint();
   }
 
  private:
   // --- widget plumbing -----------------------------------------------------
+
+  // Presenter pointer input. A real tap on the onscreen GtkImage is hit-tested
+  // against the logical offscreen tree at the same window coordinate; the
+  // nearest interactive ancestor is then activated through its normal GTK path
+  // (gtk_button_clicked / focus), which is exactly what a physical tap does.
+  static gboolean onPresenterPress(GtkWidget*, GdkEventButton* event, gpointer data) {
+    ScribeApp* app = static_cast<ScribeApp*>(data);
+    if (event->button != 1) return FALSE;
+    app->activateAt(static_cast<int>(event->x), static_cast<int>(event->y));
+    return TRUE;
+  }
+
+  static gboolean onPresenterRelease(GtkWidget*, GdkEventButton*, gpointer) {
+    // Taps fire on press; release is accepted so GTK does not fall through to a
+    // default handler. No second activation, no implicit mutation.
+    return TRUE;
+  }
+
+  // Coordinate -> widget -> action. Returns true when a widget handled the tap.
+  bool activateAt(int x, int y) {
+    GtkWidget* hit = hitTestWidget(overlay_, x, y);
+    GtkWidget* target = hit ? interactiveAncestor(hit) : NULL;
+    if (!target) return false;
+    if (GTK_IS_BUTTON(target)) {
+      // gtk_button_clicked() is GTK's own programmatic click: it emits the same
+      // "clicked" signal a pointer release does, after the button's press/release
+      // state machine. This is the documented public API, not a test backdoor.
+      gtk_button_clicked(GTK_BUTTON(target));
+    } else if (GTK_IS_ENTRY(target)) {
+      // Focus the field; the existing focus-in handler raises the keyboard and
+      // binds the target.
+      gtk_widget_grab_focus(target);
+    } else if (GTK_IS_COMBO_BOX(target) || GTK_IS_SPIN_BUTTON(target)) {
+      gtk_widget_grab_focus(target);
+    }
+    repaint();
+    return true;
+  }
 
   struct Callback {
     ScribeApp* app;
@@ -1516,7 +1650,9 @@ class ScribeApp {
     if (takeCancelled()) return;
     state_ = parseDashboard(request->result.body);
     haveState_ = true;
-    if (pendingAction_.empty()) renderDashboard();
+    // Do not clobber a user-driven editor/list page or an open modal with a
+    // background refresh; the state is adopted so the UI is correct on return.
+    if (pendingAction_.empty() && !userPageActive_ && !modal_) renderDashboard();
     lastError_.clear();
   }
 
@@ -1562,7 +1698,9 @@ class ScribeApp {
     retry_ = PendingRequest();  // a confirmed transition clears the retained retry
     draftRetained_ = false;
     setStatus("Saved.");
-    renderDashboard();
+    // A confirmed action may leave the user on an editor/list page or under a
+    // modal; do not replace it here. The adopted state_ is correct on return.
+    if (!userPageActive_ && !modal_) renderDashboard();
   }
 
   // Retain the exact payload so a user retry re-sends the SAME request_id and
@@ -1753,11 +1891,15 @@ class ScribeApp {
 
   void setStatus(const std::string& text) {
     if (statusLabel_) gtk_label_set_text(GTK_LABEL(statusLabel_), text.c_str());
+    // Status is user-visible state; re-present it so the change reaches the
+    // onscreen image without waiting for the next tick.
+    repaint();
   }
 
   // --- pages ---------------------------------------------------------------
 
   void showDashboardPage(const std::string& message) {
+    userPageActive_ = false;
     clearRoot();
     page_ = gtk_vbox_new(FALSE, 10);
     gtk_container_set_border_width(GTK_CONTAINER(page_), 14);
@@ -1821,6 +1963,7 @@ class ScribeApp {
   }
 
   void renderDashboard() {
+    userPageActive_ = false;
     if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
     if (!contentBox_) { showDashboardPage("Loading..."); }
     // A successful render clears any stale loading/error status text.
@@ -1849,7 +1992,6 @@ class ScribeApp {
 
     if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
     showPageLayer();
-    gtk_widget_show(window_);
   }
 
   GtkWidget* buildSupportRow() {
@@ -2261,21 +2403,21 @@ class ScribeApp {
     sendAction("POST", "/dashboard/timer", body, "timer settings");
   }
 
-  // Modal dialog to choose the session name (editable, with the 10 most recent
+  // In-page modal to choose the session name (editable, with the 10 most recent
   // names most-recent-first) and the next-session focus/break minutes. This is
-  // the client-side control the review found missing (BLOCKING-C1).
+  // the client-side control the review found missing (BLOCKING-C1), rendered
+  // through the offscreen seam so no separate window leaks color.
   void openSessionDialog() {
-    GtkWidget* dialog = gtk_dialog_new_with_buttons("Focus session", GTK_WINDOW(window_),
-        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
-        GTK_STOCK_OK, GTK_RESPONSE_OK, GTK_STOCK_CANCEL, GTK_RESPONSE_CANCEL, NULL);
-    gtk_window_set_default_size(GTK_WINDOW(dialog), 900, -1);
+    GtkWidget* panel = gtk_fixed_new();
+    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
+    // Scrim: an opaque white sheet behind the card keeps the palette clean.
+    GtkWidget* card = gtk_vbox_new(FALSE, 18);
+    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
+    gtk_widget_set_size_request(card, 1100, 620);
+    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1100) / 2, (kScreenHeight - 620) / 2);
 
-    GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
-    GtkWidget* box = gtk_vbox_new(FALSE, 14);
-    gtk_container_set_border_width(GTK_CONTAINER(box), 20);
-    gtk_box_pack_start(GTK_BOX(box), makeLabel("Session name", 28, true), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), makeLabel("Focus session", 34, true), FALSE, FALSE, 0);
 
-    // Editable combo: typing is allowed, and the recent names are the dropdown.
     GtkWidget* combo = gtk_combo_box_entry_new_text();
     for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
       gtk_combo_box_append_text(GTK_COMBO_BOX(combo), state_.recentNames[i].c_str());
@@ -2283,8 +2425,13 @@ class ScribeApp {
     GtkWidget* entry = gtk_bin_get_child(GTK_BIN(combo));
     gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
     gtk_entry_set_text(GTK_ENTRY(entry), (sessionName_.empty() ? "Focus" : sessionName_).c_str());
-    gtk_widget_set_size_request(combo, 820, 64);
-    gtk_box_pack_start(GTK_BOX(box), combo, FALSE, FALSE, 0);
+    gtk_widget_set_size_request(combo, 1000, 64);
+    // Bind the field to the local keyboard so its pad button raises the keys.
+    keyboard_.bindEntry(entry);
+    GtkWidget* comboRow = gtk_hbox_new(FALSE, 12);
+    gtk_box_pack_start(GTK_BOX(comboRow), combo, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(comboRow), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), comboRow, FALSE, FALSE, 0);
 
     GtkWidget* focusRow = gtk_hbox_new(FALSE, 16);
     gtk_box_pack_start(GTK_BOX(focusRow), makeLabel("Focus minutes", 28, false), FALSE, FALSE, 0);
@@ -2292,7 +2439,7 @@ class ScribeApp {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(focusSpin), static_cast<double>(state_.timer.focusMinutes));
     gtk_widget_set_size_request(focusSpin, 200, 60);
     gtk_box_pack_start(GTK_BOX(focusRow), focusSpin, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), focusRow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), focusRow, FALSE, FALSE, 0);
 
     GtkWidget* breakRow = gtk_hbox_new(FALSE, 16);
     gtk_box_pack_start(GTK_BOX(breakRow), makeLabel("Break minutes", 28, false), FALSE, FALSE, 0);
@@ -2300,19 +2447,42 @@ class ScribeApp {
     gtk_spin_button_set_value(GTK_SPIN_BUTTON(breakSpin), static_cast<double>(state_.timer.breakMinutes));
     gtk_widget_set_size_request(breakSpin, 200, 60);
     gtk_box_pack_start(GTK_BOX(breakRow), breakSpin, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(box), breakRow, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), breakRow, FALSE, FALSE, 0);
 
-    gtk_box_pack_start(GTK_BOX(area), box, TRUE, TRUE, 0);
-    gtk_widget_show_all(dialog);
-    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
-    const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(entry)));
-    const long focusMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(focusSpin)));
-    const long breakMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(breakSpin)));
-    gtk_widget_destroy(dialog);
-    if (response != GTK_RESPONSE_OK) return;
+    sessionEntry_ = entry;
+    sessionFocusSpin_ = focusSpin;
+    sessionBreakSpin_ = breakSpin;
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "OK", &ScribeApp::commitSessionDialog, 200);
+    addButton(actions, "Cancel", &ScribeApp::closeModalAndRepaint, 200);
+    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+
+    whitenWidgets(panel);
+    showModal(panel);
+  }
+
+  // OK handler for the in-page session modal: read the fields, validate, and
+  // dispatch the settings action. Never a silent default.
+  void commitSessionDialog() {
+    if (!sessionEntry_) return;
+    const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(sessionEntry_)));
+    const long focusMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionFocusSpin_)));
+    const long breakMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionBreakSpin_)));
+    sessionEntry_ = NULL;
+    sessionFocusSpin_ = NULL;
+    sessionBreakSpin_ = NULL;
+    closeModal();
     if (name.empty()) { setStatus("Enter a session name."); return; }
     sessionName_ = name;
     sendTimerSettings(name, state_.timer.phase, focusMinutes, breakMinutes);
+  }
+
+  void closeModalAndRepaint() {
+    sessionEntry_ = NULL;
+    sessionFocusSpin_ = NULL;
+    sessionBreakSpin_ = NULL;
+    closeModal();
   }
 
   // --- calendar ------------------------------------------------------------
@@ -2459,11 +2629,30 @@ class ScribeApp {
 
   void confirmDelete() {
     if (selectedEvent_ >= state_.events.size()) return;
-    GtkWidget* dialog = gtk_message_dialog_new(GTK_WINDOW(window_), GTK_DIALOG_MODAL,
-        GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO, "Delete this occurrence?");
-    const int response = gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
-    if (response != GTK_RESPONSE_YES) return;
+    // In-page confirmation (no separate GtkWindow). Yes/No are real buttons
+    // driven through the presenter; only an explicit Yes dispatches the delete.
+    GtkWidget* panel = gtk_fixed_new();
+    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
+    GtkWidget* card = gtk_vbox_new(FALSE, 20);
+    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
+    gtk_widget_set_size_request(card, 1000, 360);
+    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1000) / 2, (kScreenHeight - 360) / 2);
+    gtk_box_pack_start(GTK_BOX(card), makeLabel("Delete this occurrence?", 32, true), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card),
+                       makeLabel(state_.events[selectedEvent_].name, 26, false, kMuted), FALSE, FALSE, 0);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 24);
+    addButton(actions, "Yes", &ScribeApp::commitDelete, 200);
+    addButton(actions, "No", &ScribeApp::closeModalAndRepaint, 200);
+    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+    whitenWidgets(panel);
+    showModal(panel);
+  }
+
+  // Yes handler for the delete confirmation: re-derive the selected event so a
+  // stale index cannot delete the wrong occurrence, then dispatch with If-Match.
+  void commitDelete() {
+    closeModal();
+    if (selectedEvent_ >= state_.events.size()) return;
     const CalendarEvent& event = state_.events[selectedEvent_];
     const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "}";
     const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + event.calendarId;
@@ -2550,11 +2739,17 @@ class ScribeApp {
   }
 
   void home() {
+    userPageActive_ = false;
     if (!haveState_) { refreshAsync(); return; }
     renderDashboard();
   }
 
   void replacePage(GtkWidget* page) {
+    // A page installed here is a user-driven editor/list view. Mark it active so
+    // an async dashboard refresh (or action completion) does not replace it out
+    // from under a control the user is editing, which would free live widgets
+    // and drop the draft (MEDIUM-C10/C7 draft-retention).
+    userPageActive_ = true;
     clearRoot();
     page_ = gtk_vbox_new(FALSE, 8);
     gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
@@ -2563,25 +2758,64 @@ class ScribeApp {
     whitenWidgets(page_);
   }
 
+  // --- in-page modal -------------------------------------------------------
+  //
+  // Confirmations and selectors are ordinary GtkWindows by default, which would
+  // composite as separate onscreen X surfaces and bypass the palette seam. They
+  // are instead built as a panel placed INTO the offscreen overlay, so they
+  // render through the same single-drawable path and are driven by the same
+  // presenter input routing as the page beneath them. There is no blocking
+  // gtk_dialog_run: the panel's buttons carry their own handlers.
+
+  void showModal(GtkWidget* panel) {
+    closeModal();
+    modal_ = panel;
+    gtk_fixed_put(GTK_FIXED(overlay_), modal_, 0, 0);
+    gtk_widget_show_all(modal_);
+    // The keyboard must stay the topmost overlay so its keys remain tappable
+    // above a full-screen modal scrim; re-stack it after the modal lands.
+    raiseKeyboard();
+    repaint();
+  }
+
+  void closeModal() {
+    if (!modal_) return;
+    gtk_container_remove(GTK_CONTAINER(overlay_), modal_);
+    modal_ = NULL;
+    // Any entry the modal owned is gone; drop the keyboard target so a later
+    // key press cannot write into a freed widget.
+    keyboard_.hide();
+    repaint();
+  }
+
   // The keyboard overlay must stay above whichever page is showing; a fresh
   // page add re-stacks, so re-put the panel last to keep it on top.
   void raiseKeyboard() {
     if (!keyboard_.visible()) return;
-    // GTK2 has no gtk_widget_raise; re-putting a child in a GtkFixed moves it to
-    // the top of the stacking order, which keeps the keyboard above a new page.
-    gtk_fixed_put(GTK_FIXED(overlay_), keyboard_.panelWidget(), 0, kScreenHeight - kKeyboardHeight);
-    gtk_widget_show_all(keyboard_.panelWidget());
+    // Reorder by remove+re-add: GTK2's gtk_fixed_move only changes x/y and
+    // gtk_fixed_put asserts on an already-parented child, so removal is the only
+    // way to move the panel to the top of the GtkFixed stacking order.
+    GtkWidget* panel = keyboard_.panelWidget();
+    g_object_ref(panel);
+    if (gtk_widget_get_parent(panel) == overlay_) {
+      gtk_container_remove(GTK_CONTAINER(overlay_), panel);
+    }
+    gtk_fixed_put(GTK_FIXED(overlay_), panel, 0, kScreenHeight - kKeyboardHeight);
+    g_object_unref(panel);
+    gtk_widget_show_all(panel);
   }
 
   // Show the overlay and the current page without clobbering the keyboard's own
-  // visibility. gtk_widget_show_all recurses into every child, so it would
-  // un-hide a keyboard the user dismissed; show the page explicitly and let the
-  // keyboard re-assert its own state afterwards.
+  // visibility, then re-present the snapped offscreen page. gtk_widget_show_all
+  // recurses into every child, so it would un-hide a keyboard the user
+  // dismissed; show the page explicitly and let the keyboard re-assert its own
+  // state afterwards.
   void showPageLayer() {
     gtk_widget_show(overlay_);
     if (page_) gtk_widget_show_all(page_);
     keyboard_.reassertVisibility();
     raiseKeyboard();
+    repaint();
   }
 
   // --- description helpers -------------------------------------------------
@@ -2628,7 +2862,9 @@ class ScribeApp {
 
   std::string root_;
   GtkWidget* window_;
-  GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard
+  GtkWidget* presenter_;   // onscreen GtkImage: the only widget on the toplevel
+  GtkWidget* logical_;     // GtkOffscreenWindow holding the logical page
+  GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard (offscreen)
   std::string settingsPath_;
   std::string dataPath_;
   Settings settings_;
@@ -2637,6 +2873,13 @@ class ScribeApp {
 
   GtkWidget* page_;
   GtkWidget* contentBox_;
+  GtkWidget* modal_ = NULL;   // in-page modal overlay (no separate GtkWindow)
+  // True while a user-driven editor/list page (not the dashboard) is installed
+  // via replacePage, so an async refresh/action completion does not replace it.
+  bool userPageActive_ = false;
+  GtkWidget* sessionEntry_ = NULL;
+  GtkWidget* sessionFocusSpin_ = NULL;
+  GtkWidget* sessionBreakSpin_ = NULL;
   GtkWidget* timerLabel_;
   GtkWidget* clockLabel_;
   GtkWidget* statusLabel_;
@@ -2755,8 +2998,8 @@ int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   ScribeApp app(root, window);
-  app.start();
   gtk_widget_show(window);
+  app.start();
   gtk_main();
   return 0;
 }
