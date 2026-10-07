@@ -44,6 +44,11 @@ const int kScreenHeight = 1860;
 const int kExitZoneX = 2060;
 const int kExitZoneBottom = 150;
 const int kToolbarHeight = 96;
+// The Kindle status bar permanently covers the first 101px of the portrait
+// screen, leaving 2379 of the 2480 page columns visible once rotated. Crop the
+// page margin (design margin is 70px) so the right-hand controls stay on screen.
+const int kChromeLoss = 101;
+const int kCropLeft = 52;
 
 // Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
 const int kWeatherX = 74, kWeatherY = 266, kWeatherW = 331, kWeatherH = 244;
@@ -294,6 +299,7 @@ struct DashboardState {
   std::string calendarStatus = "unavailable";
   long calendarPendingCount = 0;
   std::vector<CalendarEvent> events;
+  std::vector<std::string> calendarIds;
   ThermostatState thermostat;
   std::vector<Tracker> trackers;
   bool trackersConfigured = false;
@@ -378,6 +384,10 @@ void parseCalendar(cJSON* root, DashboardState* state) {
   state->calendarStatus = jsonString(node, "status");
   if (state->calendarStatus.empty()) state->calendarStatus = "unavailable";
   state->calendarAvailable = state->calendarStatus != "unavailable";
+  cJSON* calendars = cJSON_GetObjectItem(node, "calendars");
+  if (calendars && (calendars->type & 0xff) == cJSON_Array) {
+    for (cJSON* item = calendars->child; item; item = item->next) state->calendarIds.push_back(jsonString(item, "id"));
+  }
   cJSON* events = cJSON_GetObjectItem(node, "events");
   if (!events || (events->type & 0xff) != cJSON_Array) return;
   for (cJSON* item = events->child; item; item = item->next) {
@@ -529,91 +539,121 @@ bool parseRfc3339(const std::string& value, time_t* out) {
 // used anywhere.
 // ---------------------------------------------------------------------------
 
-// The active render zone. Defaults to the contract zone and is replaced from
-// the parsed dashboard `timezone` field. A single static holder is the source
-// of truth for every render helper below.
-GTimeZone*& activeZoneRef() {
-  static GTimeZone* zone = NULL;
-  if (!zone) zone = g_time_zone_new("America/Los_Angeles");
-  return zone;
+// The render zone is named by the server (contract default America/Los_Angeles).
+// The Kindle ships no tz database, so GLib silently fell back to UTC there and
+// every clock and event time was off by the zone's offset. America/Los_Angeles is
+// therefore computed from the US DST rule; any other zone uses GLib's data.
+std::string& activeZoneName() {
+  static std::string name = "America/Los_Angeles";
+  return name;
 }
 
-void replaceActiveZone(GTimeZone* zone) {
-  if (!zone) return;
-  GTimeZone*& ref = activeZoneRef();
-  if (ref) g_time_zone_unref(ref);
-  ref = zone;
+GTimeZone*& activeZoneRef() {
+  static GTimeZone* zone = NULL;
+  return zone;
 }
 
 void setActiveZone(const std::string& name) {
   if (name.empty()) return;
-  GTimeZone* zone = g_time_zone_new(name.c_str());
-  // g_time_zone_new returns NULL only on allocation failure; keep the current
-  // zone in that case rather than dropping to an unset pointer.
-  replaceActiveZone(zone);
+  activeZoneName() = name;
+  GTimeZone* fresh = g_time_zone_new(name.c_str());
+  GTimeZone*& ref = activeZoneRef();
+  if (ref) g_time_zone_unref(ref);
+  ref = fresh;
 }
 
-GTimeZone* renderZone() { return activeZoneRef(); }
+// Day of month of the nth (1-based) Sunday.
+int nthSunday(int year, int month, int nth) {
+  struct tm first;
+  std::memset(&first, 0, sizeof(first));
+  first.tm_year = year - 1900;
+  first.tm_mon = month - 1;
+  first.tm_mday = 1;
+  first.tm_hour = 12;
+  timegm(&first);  // normalizes tm_wday
+  return 1 + (7 - first.tm_wday) % 7 + 7 * (nth - 1);
+}
+
+long pacificOffsetSeconds(time_t utc) {
+  const time_t standard = utc - 8 * 3600;
+  struct tm local;
+  gmtime_r(&standard, &local);
+  const int year = local.tm_year + 1900;
+  struct tm begin;
+  std::memset(&begin, 0, sizeof(begin));
+  begin.tm_year = year - 1900;
+  begin.tm_mon = 2;
+  begin.tm_mday = nthSunday(year, 3, 2);
+  begin.tm_hour = 10;  // 02:00 PST
+  struct tm end;
+  std::memset(&end, 0, sizeof(end));
+  end.tm_year = year - 1900;
+  end.tm_mon = 10;
+  end.tm_mday = nthSunday(year, 11, 1);
+  end.tm_hour = 9;  // 02:00 PDT
+  return (utc >= timegm(&begin) && utc < timegm(&end)) ? -7 * 3600 : -8 * 3600;
+}
+
+long zoneOffsetSeconds(time_t utc) {
+  if (activeZoneName() == "America/Los_Angeles") return pacificOffsetSeconds(utc);
+  GTimeZone* zone = activeZoneRef();
+  if (!zone) return 0;
+  const gint interval = g_time_zone_find_interval(zone, G_TIME_TYPE_UNIVERSAL, static_cast<gint64>(utc));
+  return g_time_zone_get_offset(zone, interval);
+}
+
+// Broken-down wall clock in the render zone.
+bool zonedTm(time_t utc, struct tm* out) {
+  const time_t shifted = utc + zoneOffsetSeconds(utc);
+  return gmtime_r(&shifted, out) != NULL;
+}
 
 // Local wall-clock minutes since midnight in the render timezone.
 int localMinutes(time_t instant) {
-  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
-  if (!dt) return 0;
-  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
-  g_date_time_unref(dt);
-  if (!zoned) return 0;
-  const int minutes = g_date_time_get_hour(zoned) * 60 + g_date_time_get_minute(zoned);
-  g_date_time_unref(zoned);
-  return minutes;
+  struct tm local;
+  if (!zonedTm(instant, &local)) return 0;
+  return local.tm_hour * 60 + local.tm_min;
 }
 
-std::string formatClock(time_t instant) {
-  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
-  if (!dt) return "";
-  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
-  g_date_time_unref(dt);
-  if (!zoned) return "";
-  gchar* text = g_date_time_format(zoned, "%H:%M");
-  const std::string out = text ? text : "";
-  g_free(text);
-  g_date_time_unref(zoned);
-  return out;
+std::string formatZoned(time_t instant, const char* format) {
+  struct tm local;
+  if (!zonedTm(instant, &local)) return "";
+  char buffer[64];
+  const size_t length = std::strftime(buffer, sizeof(buffer), format, &local);
+  return std::string(buffer, length);
 }
 
-std::string formatDateLabel(time_t instant) {
-  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
-  if (!dt) return "";
-  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
-  g_date_time_unref(dt);
-  if (!zoned) return "";
-  gchar* text = g_date_time_format(zoned, "%a %-d");
-  const std::string out = text ? text : "";
-  g_free(text);
-  g_date_time_unref(zoned);
-  return out;
+std::string formatClock(time_t instant) { return formatZoned(instant, "%H:%M"); }
+std::string formatDateLabel(time_t instant) { return formatZoned(instant, "%a %-d"); }
+std::string formatClock12(time_t instant) { return formatZoned(instant, "%I:%M %p"); }
+std::string formatDateLong(time_t instant) { return formatZoned(instant, "%A, %B %-d"); }
+
+// Render-zone calendar date as YYYYMMDD plus that date's local midnight.
+bool localDay(time_t instant, int* key, time_t* midnight) {
+  struct tm local;
+  if (!zonedTm(instant, &local)) return false;
+  *key = (local.tm_year + 1900) * 10000 + (local.tm_mon + 1) * 100 + local.tm_mday;
+  *midnight = instant - (local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec);
+  return true;
 }
 
-// All-day bounds are YYYY-MM-DD; convert to render-zone midnight minute
-// positions. The end is exclusive at the next local midnight.
+int dateKeyOf(const std::string& date) {
+  if (date.size() < 10) return 0;
+  return std::atoi(date.substr(0, 4).c_str()) * 10000 + std::atoi(date.substr(5, 2).c_str()) * 100 +
+         std::atoi(date.substr(8, 2).c_str());
+}
+
+// All-day bounds are YYYY-MM-DD: they cover whole local days.
 bool allDayMinutes(const std::string& date, int* startMinute, int* endMinute) {
   if (date.size() < 10) return false;
-  const int year = std::atoi(date.substr(0, 4).c_str());
-  const int month = std::atoi(date.substr(5, 2).c_str());
-  const int day = std::atoi(date.substr(8, 2).c_str());
-  // Build local midnight in the render zone directly, so DST boundaries map to
-  // the true local wall clock rather than a fixed offset.
-  GDateTime* local = g_date_time_new(renderZone(), year, month, day, 0, 0, 0);
-  if (!local) return false;
-  const int minutes = g_date_time_get_hour(local) * 60 + g_date_time_get_minute(local);
-  g_date_time_unref(local);
-  *startMinute = minutes;
-  *endMinute = *startMinute + 24 * 60;
+  *startMinute = 0;
+  *endMinute = 24 * 60;
   return true;
 }
 
 // Format a local date + HH:MM as a zoned RFC3339 string in the render zone so
 // the server never has to guess the device timezone (MEDIUM-C8). The offset is
-// derived from the actual offset on that date, so DST is handled correctly.
+// the real offset on that date, so DST is handled correctly.
 std::string zonedRfc3339(const std::string& date, const std::string& hhmm) {
   if (date.size() < 10 || hhmm.size() < 5) return "";
   const int year = std::atoi(date.substr(0, 4).c_str());
@@ -621,17 +661,22 @@ std::string zonedRfc3339(const std::string& date, const std::string& hhmm) {
   const int day = std::atoi(date.substr(8, 2).c_str());
   const int hour = std::atoi(hhmm.substr(0, 2).c_str());
   const int minute = std::atoi(hhmm.substr(3, 2).c_str());
-  GDateTime* local = g_date_time_new(renderZone(), year, month, day, hour, minute, 0);
-  if (!local) return "";
+  struct tm wall;
+  std::memset(&wall, 0, sizeof(wall));
+  wall.tm_year = year - 1900;
+  wall.tm_mon = month - 1;
+  wall.tm_mday = day;
+  wall.tm_hour = hour;
+  wall.tm_min = minute;
+  const time_t asUtc = timegm(&wall);
+  const long guess = zoneOffsetSeconds(asUtc);
+  const long offsetSeconds = zoneOffsetSeconds(asUtc - guess);
   char buffer[64];
   std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:00", year, month, day, hour, minute);
-  const gint offsetSeconds = g_date_time_get_utc_offset(local);
-  const int offsetMinutes = static_cast<int>(offsetSeconds / 60);
-  const char sign = offsetMinutes < 0 ? '-' : '+';
-  const int absMinutes = offsetMinutes < 0 ? -offsetMinutes : offsetMinutes;
+  const long magnitude = offsetSeconds < 0 ? -offsetSeconds : offsetSeconds;
   char offset[12];
-  std::snprintf(offset, sizeof(offset), "%c%02d:%02d", sign, absMinutes / 60, absMinutes % 60);
-  g_date_time_unref(local);
+  std::snprintf(offset, sizeof(offset), "%c%02ld:%02ld", offsetSeconds < 0 ? '-' : '+', magnitude / 3600,
+                (magnitude % 3600) / 60);
   return std::string(buffer) + offset;
 }
 
@@ -646,6 +691,8 @@ std::string minutesLabel(int minutes) {
 // Raised-button rendering. GTK2 has no CSS, so each button is a GtkEventBox
 // containing a two-tone frame: outer shadow offset gives the raised edge.
 // ---------------------------------------------------------------------------
+
+void keepBg(GtkWidget* widget);
 
 struct ButtonSpec {
   std::string label;
@@ -686,6 +733,9 @@ GtkWidget* makeRaisedButton(const std::string& label, int width) {
     pango_font_description_free(font);
   }
 
+  keepBg(shadow);
+  keepBg(bevel);
+  keepBg(face);
   gtk_container_add(GTK_CONTAINER(bevel), face);
   gtk_container_add(GTK_CONTAINER(shadow), bevel);
   gtk_widget_show(face);
@@ -712,6 +762,152 @@ GtkWidget* makeLabel(const std::string& text, double size, bool bold, const char
   return label;
 }
 
+// Pixel-sized text. Inker's fontSize values are pixels on the 2480x1860 canvas, so
+// absolute Pango units reproduce the approved sizes regardless of the display DPI.
+void styleLabelPx(GtkWidget* label, double px, bool bold, const char* color, const char* family) {
+  PangoAttrList* attributes = pango_attr_list_new();
+  pango_attr_list_insert(attributes, pango_attr_size_new_absolute(static_cast<int>(px * PANGO_SCALE)));
+  if (bold) pango_attr_list_insert(attributes, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+  if (family) pango_attr_list_insert(attributes, pango_attr_family_new(family));
+  gtk_label_set_attributes(GTK_LABEL(label), attributes);
+  pango_attr_list_unref(attributes);
+  GdkColor ink;
+  gdk_color_parse(color, &ink);
+  gtk_widget_modify_fg(label, GTK_STATE_NORMAL, &ink);
+}
+
+// Text placed at an absolute box, vertically centred like the Inker text widget.
+GtkWidget* placeText(GtkWidget* fixed, const std::string& text, int x, int y, int w, int h, double px,
+                     bool bold = false, const char* color = kInk, double xalign = 0.0,
+                     const char* family = NULL) {
+  GtkWidget* label = gtk_label_new(text.c_str());
+  styleLabelPx(label, px, bold, color, family);
+  gtk_misc_set_alignment(GTK_MISC(label), xalign, 0.5);
+  gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_size_request(label, w, h);
+  gtk_fixed_put(GTK_FIXED(fixed), label, x, y);
+  return label;
+}
+
+// Widgets whose background is deliberate; whitenWidgets must not repaint them.
+void keepBg(GtkWidget* widget) { g_object_set_data(G_OBJECT(widget), "keep-bg", GINT_TO_POINTER(1)); }
+
+// Static decoration (frames, rules, button faces, rail, connectors) drawn once
+// with Cairo on a single windowless widget under the text and tap targets.
+struct Shape {
+  int kind;  // 0 rect (x,y,w,h), 1 line (x1,y1,x2,y2), 2 circle (cx,cy,r)
+  double a, b, c, d;
+  int fill;    // gray 0..255 or -1
+  int stroke;  // gray 0..255 or -1
+  double lineWidth;
+};
+
+struct DecorData {
+  std::vector<Shape> shapes;
+  void rect(double x, double y, double w, double h, int fill, int stroke, double lineWidth = 2) {
+    Shape shape = {0, x, y, w, h, fill, stroke, lineWidth};
+    shapes.push_back(shape);
+  }
+  void line(double x1, double y1, double x2, double y2, int gray, double lineWidth = 2) {
+    Shape shape = {1, x1, y1, x2, y2, -1, gray, lineWidth};
+    shapes.push_back(shape);
+  }
+  void circle(double x, double y, double radius, int fill, int stroke, double lineWidth = 2) {
+    Shape shape = {2, x, y, radius, 0, fill, stroke, lineWidth};
+    shapes.push_back(shape);
+  }
+};
+
+void decorGray(cairo_t* cr, int gray) { cairo_set_source_rgb(cr, gray / 255.0, gray / 255.0, gray / 255.0); }
+
+gboolean decorExpose(GtkWidget* widget, GdkEventExpose*, gpointer data) {
+  const DecorData* decor = static_cast<DecorData*>(data);
+  cairo_t* cr = gdk_cairo_create(widget->window);
+  cairo_translate(cr, widget->allocation.x, widget->allocation.y);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+  for (size_t i = 0; i < decor->shapes.size(); ++i) {
+    const Shape& shape = decor->shapes[i];
+    if (shape.kind == 0) {
+      if (shape.fill >= 0) {
+        decorGray(cr, shape.fill);
+        cairo_rectangle(cr, shape.a, shape.b, shape.c, shape.d);
+        cairo_fill(cr);
+      }
+      if (shape.stroke >= 0) {
+        decorGray(cr, shape.stroke);
+        cairo_set_line_width(cr, shape.lineWidth);
+        cairo_rectangle(cr, shape.a + shape.lineWidth / 2, shape.b + shape.lineWidth / 2,
+                        shape.c - shape.lineWidth, shape.d - shape.lineWidth);
+        cairo_stroke(cr);
+      }
+    } else if (shape.kind == 1) {
+      decorGray(cr, shape.stroke);
+      cairo_set_line_width(cr, shape.lineWidth);
+      cairo_move_to(cr, shape.a, shape.b);
+      cairo_line_to(cr, shape.c, shape.d);
+      cairo_stroke(cr);
+    } else {
+      cairo_arc(cr, shape.a, shape.b, shape.c, 0, 2 * 3.14159265358979);
+      if (shape.fill >= 0) {
+        decorGray(cr, shape.fill);
+        cairo_fill_preserve(cr);
+      }
+      if (shape.stroke >= 0) {
+        decorGray(cr, shape.stroke);
+        cairo_set_line_width(cr, shape.lineWidth);
+        cairo_stroke(cr);
+      } else {
+        cairo_new_path(cr);
+      }
+    }
+  }
+  cairo_destroy(cr);
+  return FALSE;
+}
+
+void decorDestroy(gpointer data, GClosure*) { delete static_cast<DecorData*>(data); }
+
+// "Primary" for the account's own calendar, otherwise the first name of the id.
+std::string calendarNickname(const std::string& id, const std::string& primaryId) {
+  if (id == primaryId) return "Primary";
+  std::string local = id.substr(0, id.find('@'));
+  const size_t dot = local.find('.');
+  if (dot != std::string::npos) local = local.substr(0, dot);
+  if (!local.empty()) local[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(local[0])));
+  return local;
+}
+
+// Minutes since local midnight of [start, end) clipped to the given local day;
+// false when the entry does not touch that day.
+bool daySpan(const std::string& start, const std::string& end, bool allDay, int todayKey, time_t dayStart,
+             int* from, int* to) {
+  if (allDay) {
+    const int first = dateKeyOf(start);
+    int last = dateKeyOf(end);
+    if (!first) return false;
+    if (!last) last = first + 1;
+    if (todayKey < first || todayKey >= last) return false;
+    *from = 0;
+    *to = 1440;
+    return true;
+  }
+  time_t startInstant = 0;
+  time_t endInstant = 0;
+  if (!parseRfc3339(start, &startInstant)) return false;
+  if (!parseRfc3339(end, &endInstant)) endInstant = startInstant + 900;
+  const time_t dayEnd = dayStart + 86400;
+  if (startInstant >= dayEnd || (endInstant <= dayStart && startInstant < dayStart)) return false;
+  long a = (startInstant - dayStart) / 60;
+  long b = (endInstant - dayStart) / 60;
+  if (a < 0) a = 0;
+  if (a > 1440) a = 1440;
+  if (b > 1440) b = 1440;
+  if (b <= a) b = a + 15 > 1440 ? 1440 : a + 15;
+  *from = static_cast<int>(a);
+  *to = static_cast<int>(b);
+  return true;
+}
+
 // Force a plain-white background on every container in a freshly built page.
 // gtk_widget_modify_bg overrides the style for that specific widget and
 // survives a later theme reload, unlike an RC style the theme engine can
@@ -720,7 +916,7 @@ GtkWidget* makeLabel(const std::string& text, double size, bool bold, const char
 void whitenWidgets(GtkWidget* widget) {
   GdkColor white;
   gdk_color_parse("#FFFFFF", &white);
-  if (GTK_IS_CONTAINER(widget) || GTK_IS_WINDOW(widget)) {
+  if ((GTK_IS_CONTAINER(widget) || GTK_IS_WINDOW(widget)) && !g_object_get_data(G_OBJECT(widget), "keep-bg")) {
     gtk_widget_modify_bg(widget, GTK_STATE_NORMAL, &white);
     gtk_widget_modify_bg(widget, GTK_STATE_PRELIGHT, &white);
     gtk_widget_modify_bg(widget, GTK_STATE_ACTIVE, &white);
@@ -1373,7 +1569,7 @@ class ScribeApp {
     presenter_ = gtk_image_new();
     rotation_ = settings_.rotation;
     gtk_misc_set_alignment(GTK_MISC(presenter_), 0.0, 0.0);
-    if (rotation_) gtk_widget_set_size_request(presenter_, kScreenHeight, kScreenWidth);
+    if (rotation_) gtk_widget_set_size_request(presenter_, kScreenHeight, kScreenWidth - kChromeLoss);
     else gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
     gtk_container_add(GTK_CONTAINER(window_), presenter_);
     gtk_widget_show(presenter_);
@@ -1436,6 +1632,11 @@ class ScribeApp {
   // Keep the visible "Exit to reading" control above whichever page is showing.
   void raiseExitHint() {
     if (!overlay_) return;
+    if (dashboardShown_) {
+      // The dashboard draws its own "Exit to reading" text in the same zone.
+      if (exitHint_ && gtk_widget_get_parent(exitHint_) == overlay_) gtk_container_remove(GTK_CONTAINER(overlay_), exitHint_);
+      return;
+    }
     if (!exitHint_) {
       exitHint_ = makeRaisedButton("Exit to reading", 300);
       g_object_ref_sink(exitHint_);
@@ -1462,8 +1663,10 @@ class ScribeApp {
     if (!pixbuf) return;
     snapPixbufToPalette(pixbuf);
     if (rotation_) {
+      GdkPixbuf* visible = gdk_pixbuf_new_subpixbuf(pixbuf, kCropLeft, 0, kScreenWidth - kChromeLoss, kScreenHeight);
       GdkPixbuf* turned = gdk_pixbuf_rotate_simple(
-          pixbuf, rotation_ > 0 ? GDK_PIXBUF_ROTATE_CLOCKWISE : GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
+          visible, rotation_ > 0 ? GDK_PIXBUF_ROTATE_CLOCKWISE : GDK_PIXBUF_ROTATE_COUNTERCLOCKWISE);
+      g_object_unref(visible);
       g_object_unref(pixbuf);
       pixbuf = turned;
       if (!pixbuf) return;
@@ -1502,15 +1705,9 @@ class ScribeApp {
   }
 
   void tick() {
-    // Update the persistent strip in place; a full refresh is only requested
-    // when fresh state is wanted and no action is in flight.
-    if (timerLabel_) {
-      gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
-    }
-    if (clockLabel_) {
-      gtk_label_set_text(GTK_LABEL(clockLabel_),
-                         (formatDateLabel(now()) + "  " + formatClock(now())).c_str());
-    }
+    // Rebuild the dashboard each minute so the countdown, clock and now-marker
+    // move; a full refresh is only requested when no action is in flight.
+    if (haveState_ && !userPageActive_ && !modal_ && pendingAction_.empty()) renderDashboard();
     if (!backendBusy_) refreshAsync();
     // Re-present the logical page after the in-place label updates; paint only
     // on the minute tick, not on a continuous full-redraw loop.
@@ -1530,8 +1727,8 @@ class ScribeApp {
     int x = static_cast<int>(event->x);
     int y = static_cast<int>(event->y);
     // Undo the presentation rotation: portrait (x, y) -> landscape page space.
-    if (app->rotation_ > 0) { const int px = x; x = y; y = kScreenHeight - 1 - px; }
-    else if (app->rotation_ < 0) { const int px = x; x = kScreenWidth - 1 - y; y = px; }
+    if (app->rotation_ > 0) { const int px = x; x = y + kCropLeft; y = kScreenHeight - 1 - px; }
+    else if (app->rotation_ < 0) { const int px = x; x = kScreenWidth - kChromeLoss - 1 - y + kCropLeft; y = px; }
     app->activateAt(x, y);
     return TRUE;
   }
@@ -1616,6 +1813,7 @@ class ScribeApp {
       gtk_container_remove(GTK_CONTAINER(overlay_), page_);
       page_ = NULL;
     }
+    dashboardShown_ = false;
     contentBox_ = NULL;
     timerLabel_ = NULL;
     clockLabel_ = NULL;
@@ -1739,9 +1937,6 @@ class ScribeApp {
 
   void onRefreshResult(Request* request) {
     loading_ = false;
-    std::fprintf(stderr, "[DEBUG-dev1] refresh ok=%d status=%ld body=%zu err=%s cancelled=%d\n",
-        request->result.ok, request->result.status, request->result.body.size(),
-        request->result.error.c_str(), 0);
     if (!request->result.ok) {
       // Retain the last-known dashboard and show a clear, bounded error.
       setStatus("Offline: " + request->result.error);
@@ -1756,9 +1951,6 @@ class ScribeApp {
     if (takeCancelled()) return;
     state_ = parseDashboard(request->result.body);
     haveState_ = true;
-    std::fprintf(stderr, "[DEBUG-dev1] parsed cal=%d events=%zu err=%s rev=%s pending=%d userPage=%d modal=%d\n",
-        state_.calendarAvailable, state_.events.size(), state_.error.c_str(), state_.revision.c_str(),
-        (int)!pendingAction_.empty(), (int)userPageActive_, (int)(modal_ != NULL));
     // Do not clobber a user-driven editor/list page or an open modal with a
     // background refresh; the state is adopted so the UI is correct on return.
     if (pendingAction_.empty() && !userPageActive_ && !modal_) renderDashboard();
@@ -2071,189 +2263,333 @@ class ScribeApp {
     return buffer;
   }
 
+  // The dashboard follows the approved Inker screen 4 coordinate for coordinate
+  // (docs/plans/kindle-dashboard-design.json plus the saved widget list). Static
+  // decoration is one Cairo layer; text sits above it; tap targets are
+  // transparent flat buttons on top so every control stays a real GtkButton.
+  struct Hit {
+    int x, y, w, h;
+    std::string label;  // drawn by the button itself; empty for card taps
+    void (ScribeApp::*method)();
+    long event;         // calendar event index for card taps, else -1
+  };
+
+  struct Card {
+    int from = 0, to = 0, y = 0;
+    bool allDay = false;
+    std::string name, sub, time;
+    long event = -1;
+  };
+
+  long timerDisplaySeconds() const {
+    const TimerState& timer = state_.timer;
+    if (timer.status == "running") {
+      long remaining = timer.remainingSeconds;
+      time_t deadline = 0;
+      if (timer.hasDeadline && parseRfc3339(timer.deadline, &deadline)) {
+        remaining = static_cast<long>(deadline - now());
+      }
+      return remaining < 0 ? 0 : remaining;
+    }
+    if (timer.status == "paused") return timer.remainingSeconds;
+    if (timer.status == "completed") return 0;
+    return timer.focusMinutes * 60;
+  }
+
+  void designButton(DecorData* decor, std::vector<Hit>* hits, int x, int y, int w, int h,
+                    const std::string& label, void (ScribeApp::*method)()) {
+    decor->rect(x + 10, y + 10, w, h, 102, -1);  // #666 shadow, offset 10
+    decor->rect(x, y, w, h, 238, 0, 2);          // #EEE face, 2px black border
+    Hit hit = {x, y, w, h, label, method, -1};
+    hits->push_back(hit);
+  }
+
+  void layoutCards(std::vector<Card>* cards) const {
+    std::stable_sort(cards->begin(), cards->end(), [](const Card& a, const Card& b) {
+      if (a.allDay != b.allDay) return a.allDay;
+      return a.from < b.from;
+    });
+    int bottom = kTimelineTop - 6;
+    for (size_t i = 0; i < cards->size(); ++i) {
+      Card& card = (*cards)[i];
+      const int wanted = card.allDay ? kTimelineTop : layoutMinute(card.from) - 8;
+      card.y = std::max(wanted, bottom + 6);
+      bottom = card.y + kCardHeight;
+    }
+  }
+
+  void placeLane(GtkWidget* page, DecorData* decor, std::vector<Hit>* hits, std::vector<Card>* cards, int x,
+                 bool focus) {
+    layoutCards(cards);
+    int hidden = 0;
+    for (size_t i = 0; i < cards->size(); ++i) {
+      const Card& card = (*cards)[i];
+      if (card.y + kCardHeight > 1775) { ++hidden; continue; }
+      decor->rect(x, card.y, kCardWidth, kCardHeight, focus ? 238 : 255, 0, 2);
+      decor->line(x + 592, card.y + 8, x + 592, card.y + kCardHeight - 8, 136, 1);
+      if (!card.allDay) {
+        // Connector to the rail with the event's true time marked on the axis.
+        const int markY = layoutMinute(card.from);
+        const int markEnd = layoutMinute(card.to);
+        const int barHeight = std::max(6, markEnd - markY);
+        if (focus) {
+          decor->line(x + kCardWidth, card.y + 30, 1200, card.y + 30, 0, 2);
+          decor->line(1200, card.y + 30, 1238, markY, 0, 2);
+          decor->rect(1219, markY, 11, barHeight, 102, 0, 1);
+          decor->circle(1238, markY, 7, 0, 0, 2);
+        } else {
+          decor->line(x, card.y + 30, 1280, card.y + 30, 0, 2);
+          decor->line(1280, card.y + 30, 1238, markY, 0, 2);
+          decor->rect(1246, markY, 14, barHeight, 255, 0, 2);
+          decor->circle(1238, markY, 7, 255, 0, 2);
+        }
+      }
+      placeText(page, card.name, x + 24, card.y + 3, 560, 34, 28, true);
+      placeText(page, card.sub, x + 24, card.y + 35, 560, 22, 20, false, kMuted);
+      placeText(page, card.time, x + 618, card.y, 328, kCardHeight, 28, false, kInk, 1.0, "Monospace");
+      if (card.event >= 0) {
+        Hit hit = {x, card.y, kCardWidth, kCardHeight, "", NULL, card.event};
+        hits->push_back(hit);
+      }
+    }
+    if (hidden > 0) {
+      char more[32];
+      std::snprintf(more, sizeof(more), "+%d more today", hidden);
+      placeText(page, more, x + 24, 1730, 500, 40, 26, true, kMuted);
+    }
+  }
+
+  void placeHits(GtkWidget* page, const std::vector<Hit>& hits) {
+    for (size_t i = 0; i < hits.size(); ++i) {
+      const Hit& hit = hits[i];
+      GtkWidget* button = hit.label.empty() ? gtk_button_new() : gtk_button_new_with_label(hit.label.c_str());
+      gtk_button_set_relief(GTK_BUTTON(button), GTK_RELIEF_NONE);
+      gtk_button_set_focus_on_click(GTK_BUTTON(button), FALSE);
+      gtk_widget_set_can_focus(button, FALSE);
+      gtk_widget_set_size_request(button, hit.w, hit.h);
+      if (!hit.label.empty()) {
+        GtkWidget* label = gtk_bin_get_child(GTK_BIN(button));
+        styleLabelPx(label, 34, true, kInk, NULL);
+        gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
+        gtk_misc_set_padding(GTK_MISC(label), 22, 0);
+      }
+      if (hit.event >= 0) {
+        g_signal_connect_data(button, "clicked", G_CALLBACK(eventShim),
+                              new EventCallback{this, static_cast<size_t>(hit.event)}, eventDestroy,
+                              static_cast<GConnectFlags>(0));
+      } else if (hit.method) {
+        g_signal_connect_data(button, "clicked", G_CALLBACK(callbackShim), new Callback{this, hit.method},
+                              callbackDestroy, static_cast<GConnectFlags>(0));
+      }
+      gtk_fixed_put(GTK_FIXED(page), button, hit.x, hit.y);
+    }
+  }
+
   void renderDashboard() {
     userPageActive_ = false;
     if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
-    if (!contentBox_) { showDashboardPage("Loading..."); }
-    // A successful render clears any stale loading/error status text.
-    setStatus("");
 
-    // The dashboard is an absolute-positioned canvas (approved design JSON) and
-    // its content origin is (0,0): the persistent strip overlays the top band
-    // instead of stacking above the canvas, so every designed coordinate lands
-    // at its true y (the previous build shifted every region by +80 px).
     clearRoot();
     page_ = gtk_fixed_new();
-    GtkWidget* surface = gtk_fixed_new();
-    gtk_widget_set_size_request(surface, kScreenWidth, kScreenHeight);
-    gtk_fixed_put(GTK_FIXED(surface), buildSupportRow(), 0, 0);
-    gtk_fixed_put(GTK_FIXED(surface), buildTimeline(), 0, 0);
-    gtk_fixed_put(GTK_FIXED(page_), surface, 0, 0);
-    // Footer buttons along the bottom, inside the designed canvas.
-    gtk_fixed_put(GTK_FIXED(page_), buildFooter(), 0, kScreenHeight - kFooterRowHeight);
-    // Strip overlays the very top; the canvas reserves the timeline from y650 so
-    // the strip never covers a tile.
-    gtk_fixed_put(GTK_FIXED(page_), buildTimerStrip(), 0, 0);
-    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
-    contentBox_ = page_;
-    whitenWidgets(page_);
-    showPageLayer();
+    gtk_widget_set_size_request(page_, kScreenWidth, kScreenHeight);
+    DecorData* decor = new DecorData;
+    GtkWidget* decorArea = gtk_drawing_area_new();
+    gtk_widget_set_size_request(decorArea, kScreenWidth, kScreenHeight);
+    gtk_widget_set_has_window(decorArea, FALSE);
+    g_signal_connect_data(decorArea, "expose-event", G_CALLBACK(decorExpose), decor, decorDestroy,
+                          static_cast<GConnectFlags>(0));
+    gtk_fixed_put(GTK_FIXED(page_), decorArea, 0, 0);
+    std::vector<Hit> hits;
 
-    if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
-    showPageLayer();
-  }
+    const time_t current = now();
+    int todayKey = 0;
+    time_t dayStart = 0;
+    localDay(current, &todayKey, &dayStart);
+    const TimerState& timer = state_.timer;
+    const bool running = timer.status == "running";
+    const bool paused = timer.status == "paused";
+    const bool completed = timer.status == "completed";
 
-  GtkWidget* buildSupportRow() {
-    // Weather (exact designed geometry), trackers (placeholders until rules are
-    // confirmed), and the configured picture region. Empty picture stays empty.
-    // Absolute placement matches docs/plans/kindle-dashboard-design.json.
-    GtkWidget* row = gtk_fixed_new();
+    // Header row.
+    placeText(page_, "FOCUS & FAMILY", 70, 28, 800, 72, 36, true);
+    placeText(page_, "NOW", 1000, 32, 110, 46, 30, true);
+    placeText(page_, formatClock12(current), 1110, 18, 350, 66, 42);
+    placeText(page_, formatDateLong(current), 1510, 28, 620, 68, 34);
+    placeText(page_, "Exit to reading", 2150, 28, 270, 64, 32);
 
-    GtkWidget* weather = gtk_frame_new(NULL);
-    gtk_widget_set_size_request(weather, kWeatherW, kWeatherH);
-    GtkWidget* weatherBox = gtk_vbox_new(FALSE, 4);
-    if (state_.weatherAvailable) {
-      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(state_.weatherLocation, 30, true), FALSE, FALSE, 0);
-      char temp[32];
-      std::snprintf(temp, sizeof(temp), "%.0f%s", state_.weatherTemperature, state_.weatherUnit.c_str());
-      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(temp, 52, true), FALSE, FALSE, 0);
+    // Timer block.
+    const long seconds = timerDisplaySeconds();
+    char big[16];
+    std::snprintf(big, sizeof(big), "%02ld:%02ld", seconds / 60, seconds % 60);
+    placeText(page_, big, 70, 94, 460, 158, 116, true);
+    std::string head, sub;
+    if (running) {
+      head = timer.name.empty() ? "Focus" : timer.name;
+      sub = timer.phase == "break" ? "Break in progress" : "Focusing";
+    } else if (paused) {
+      head = "Paused";
+      sub = timer.name;
+    } else if (completed) {
+      head = "Session complete";
+      sub = "Start the next phase when you are ready";
     } else {
-      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel("Weather unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+      head = "Ready to focus";
+      sub = sessionName_.empty() ? "Choose an event or name your task" : "Next: " + sessionName_;
     }
-    gtk_container_add(GTK_CONTAINER(weather), weatherBox);
-    gtk_fixed_put(GTK_FIXED(row), weather, kWeatherX, kWeatherY);
+    const int textWidth = (running || paused || retry_.valid) ? 540 : 820;
+    placeText(page_, head, 565, 106, textWidth, 96, 48, true);
+    placeText(page_, sub, 565, 169, textWidth, 64, 32);
 
-    const char* names[] = {"SPAA", "Edge", "Lying"};
+    const char* startLabel = running ? "Pause" : paused ? "Resume" : completed ? "Next phase" : "Start focus";
+    void (ScribeApp::*startMethod)() = running ? &ScribeApp::timerPause : paused ? &ScribeApp::timerResume
+        : completed ? &ScribeApp::timerNextPhase : &ScribeApp::timerStart;
+    designButton(decor, &hits, 1430, 119, 320, 86, startLabel, startMethod);
+    designButton(decor, &hits, 1780, 119, 340, 86, "Name / recent", &ScribeApp::openSessionDialog);
+    char minutes[32];
+    std::snprintf(minutes, sizeof(minutes), "%ld / %ld min", timer.focusMinutes, timer.breakMinutes);
+    designButton(decor, &hits, 2150, 119, 270, 86, minutes, &ScribeApp::openSessionDialog);
+    if (running || paused) designButton(decor, &hits, 1130, 119, 270, 86, "Stop", &ScribeApp::timerStop);
+    else if (retry_.valid) designButton(decor, &hits, 1130, 119, 270, 86, "Retry", &ScribeApp::retryPending);
+    statusLabel_ = placeText(page_, "", 1430, 222, 990, 44, 22, false, kMuted, 1.0);
+    decor->rect(70, 275, 2340, 3, 0, -1);
+
+    // Weather, trackers, picture.
+    decor->rect(92, 300, 327, 210, -1, 170, 1);
+    if (state_.weatherAvailable) {
+      char temp[32];
+      std::snprintf(temp, sizeof(temp), "%.0f\u00B0%s", state_.weatherTemperature, state_.weatherUnit.c_str());
+      placeText(page_, temp, 130, 320, 260, 80, 52, true);
+      placeText(page_, state_.weatherLocation, 110, 450, 300, 40, 22, false, kMuted);
+    } else {
+      placeText(page_, "Weather unavailable", 110, 390, 300, 40, 22, false, kMuted);
+    }
+    placeText(page_, "DAILY TRACKERS", 750, 304, 970, 38, 26, true);
+    placeText(page_, "Separate end-of-day check-ins", 750, 344, 970, 34, 24);
+    const char* trackerNames[] = {"SPAA", "Edge", "Lying"};
     for (int i = 0; i < 3; ++i) {
-      GtkWidget* cell = gtk_frame_new(NULL);
-      gtk_widget_set_size_request(cell, kTrackerW, kTrackerH);
-      GtkWidget* box = gtk_vbox_new(FALSE, 2);
+      decor->rect(kTrackerX[i], kTrackerY, kTrackerW, kTrackerH, -1, 170, 1);
+      std::string title = trackerNames[i];
+      std::string detail = "Not set up yet";
       if (state_.trackersConfigured && i < static_cast<int>(state_.trackers.size())) {
         const Tracker& tracker = state_.trackers[i];
-        const std::string text = tracker.hasDays
-            ? tracker.name + ": " + std::to_string(tracker.days) + " days"
-            : tracker.name + ": not configured";
-        gtk_box_pack_start(GTK_BOX(box), makeLabel(text, 30, true), FALSE, FALSE, 0);
-      } else {
-        // Unconfirmed rules: show separate, clearly disabled placeholders.
-        gtk_box_pack_start(GTK_BOX(box), makeLabel(std::string(names[i]) + ": disabled", 26, false, kMuted), FALSE, FALSE, 0);
+        title = tracker.name;
+        if (tracker.hasDays) { title += ": " + std::to_string(tracker.days) + " days"; detail = "Check-in pending"; }
       }
-      gtk_container_add(GTK_CONTAINER(cell), box);
-      gtk_fixed_put(GTK_FIXED(row), cell, kTrackerX[i], kTrackerY);
+      placeText(page_, title, kTrackerX[i] + 18, 402, 270, 44, 30, true);
+      placeText(page_, detail, kTrackerX[i] + 18, 454, 270, 34, 22, false, kMuted);
     }
-
-    GtkWidget* picture = gtk_frame_new(NULL);
-    gtk_widget_set_size_request(picture, kPictureW, kPictureH);
+    decor->rect(1780, 300, 620, 210, -1, 170, 1);
+    placeText(page_, "PICTURE", 1804, 304, 572, 44, 26, true);
+    bool pictureShown = false;
     if (state_.pictureAvailable && !state_.pictureUrl.empty()) {
       GdkPixbuf* pixbuf = loadRemotePixbuf(state_.pictureUrl);
       if (pixbuf) {
         GtkWidget* image = gtk_image_new_from_pixbuf(pixbuf);
         g_object_unref(pixbuf);
-        gtk_container_add(GTK_CONTAINER(picture), image);
-      } else {
-        gtk_container_add(GTK_CONTAINER(picture), makeLabel("Picture unavailable", 22, false, kMuted));
+        gtk_fixed_put(GTK_FIXED(page_), image, kPictureX, kPictureY);
+        pictureShown = true;
       }
     }
-    // Empty configured picture stays empty: no placeholder, no invented image.
-    gtk_fixed_put(GTK_FIXED(row), picture, kPictureX, kPictureY);
-    return row;
-  }
+    if (!pictureShown) placeText(page_, "No picture set", 1804, 474, 572, 32, 22, false, kMuted);
 
-  GtkWidget* buildTimeline() {
-    // Absolute timeline canvas: Focus Log on the left at x100, a clock rail near
-    // x1240, and the Agenda on the right at x1430. Cards are 970x60 within each
-    // column, matching docs/plans/kindle-dashboard-design.json.
-    GtkWidget* area = gtk_fixed_new();
-    const int columnTop = 40;
+    // Lane headings.
+    long focusedTotal = 0;
+    std::vector<Card> focusCards;
+    for (size_t i = 0; i < state_.focusLog.size(); ++i) {
+      const FocusEntry& entry = state_.focusLog[i];
+      Card card;
+      if (!daySpan(entry.start, entry.end, false, todayKey, dayStart, &card.from, &card.to)) continue;
+      card.name = entry.name;
+      const long mins = entry.focusedSeconds > 0 ? entry.focusedSeconds / 60 : card.to - card.from;
+      focusedTotal += entry.focusedSeconds;
+      card.sub = std::to_string(mins) + " min";
+      card.time = timeRangeLabel(entry.start, entry.end, false);
+      focusCards.push_back(card);
+    }
+    placeText(page_, "FOCUS LOG", 100, 540, 850, 64, 44, true);
+    std::string focusSub = "Focus Log not connected";
+    if (state_.focusLogAvailable) {
+      char total[48];
+      if (focusedTotal >= 3600) std::snprintf(total, sizeof(total), "%ldh %02ldm", focusedTotal / 3600, (focusedTotal % 3600) / 60);
+      else std::snprintf(total, sizeof(total), "%ldm", focusedTotal / 60);
+      focusSub = std::string("Actual time / ") + total + " today";
+    }
+    placeText(page_, focusSub, 100, 602, 850, 44, 28);
+    placeText(page_, "CALENDAR", 1430, 540, 620, 64, 44, true);
+    const std::string primary = state_.calendarIds.empty() ? "" : state_.calendarIds[0];
+    std::string calendarSub;
+    for (size_t i = 0; i < state_.calendarIds.size(); ++i) {
+      calendarSub += (i ? " / " : "") + calendarNickname(state_.calendarIds[i], primary);
+    }
+    if (calendarSub.empty()) calendarSub = state_.calendarAvailable ? "No calendars" : "Calendar unavailable";
+    placeText(page_, calendarSub, 1430, 602, 1000, 44, 28);
+    designButton(decor, &hits, 2150, 540, 270, 86, "+ Event", &ScribeApp::openEventEditor);
 
-    // Column headers sit at the top of each column.
-    gtk_fixed_put(GTK_FIXED(area), makeLabel("Focus Log", 30, true), kFocusX, columnTop);
-    gtk_fixed_put(GTK_FIXED(area), makeLabel("Agenda", 30, true), kCalendarX, columnTop);
-
-    // Focus Log column: cards placed at their time-scaled y, lane-offset in x.
-    if (state_.focusLogAvailable && !state_.focusLog.empty()) {
-      std::vector<PlacedEntry> placed(state_.focusLog.size());
-      for (size_t i = 0; i < state_.focusLog.size(); ++i) {
-        const FocusEntry& entry = state_.focusLog[i];
-        placed[i].focus = true;
-        placed[i].focusEntry = &entry;
-        int start = 0, end = 0;
-        if (eventMinutes(entry, false, &start, &end)) {
-          placed[i].startMinute = start;
-          placed[i].endMinute = end;
-        }
-      }
-      assignLanes(&placed);
-      for (size_t i = 0; i < placed.size(); ++i) {
-        const PlacedEntry& item = placed[i];
-        if (!item.focusEntry) continue;
-        const std::string time = timeRangeLabel(item.focusEntry->start, item.focusEntry->end, false);
-        GtkWidget* card = makeTimelineCard(item.focusEntry->name, time, false);
-        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
-        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
-        gtk_fixed_put(GTK_FIXED(area), card, kFocusX + item.lane * laneWidth, layoutMinute(item.startMinute));
-      }
-    } else {
-      gtk_fixed_put(GTK_FIXED(area),
-                    makeLabel(state_.focusLogAvailable ? "No focus sessions today" : "Focus Log unavailable",
-                              24, false, kMuted),
-                    kFocusX, columnTop + 60);
+    // Time rail: axis, hour ticks and labels, 6 AM to midnight.
+    decor->rect(1236, kTimelineTop, 4, kTimelineHeight, 0, -1);
+    for (int i = 0; i <= 18; ++i) {
+      const int y = kTimelineTop + i * kTimelineHeight / 18;
+      decor->line(1225, y, 1255, y, 0, 2);
+      const int hour = 6 + i;
+      int hour12 = hour % 12;
+      if (hour12 == 0) hour12 = 12;
+      char label[16];
+      std::snprintf(label, sizeof(label), "%d %s", hour12, (hour % 24) < 12 ? "AM" : "PM");
+      placeText(page_, label, 1300, y - 20, 130, 40, 28);
     }
 
-    // Clock rail (the "now" marker) sits between the two columns, on the same
-    // time baseline as the cards: the rail's internal ticks are relative to the
-    // timeline top (0..kTimelineHeight), so the rail container must start at
-    // kTimelineTop, not the column header top.
-    GtkWidget* rail = gtk_vbox_new(FALSE, 0);
-    gtk_widget_set_size_request(rail, 120, -1);
-    gtk_box_pack_start(GTK_BOX(rail), buildClockMarker(), FALSE, FALSE, 0);
-    gtk_fixed_put(GTK_FIXED(area), rail, kTimelineX - 60, kTimelineTop);
-
-    // Agenda column: same time scale, lanes prevent overlap, all-day events
-    // pin to the top of the column.
-    if (state_.calendarAvailable && !state_.events.empty()) {
-      // All-day events pin to the top of the column and never share lanes with
-      // timed events, so they are excluded from the lane pass.
-      std::vector<PlacedEntry> placed(state_.events.size());
-      std::vector<PlacedEntry*> timed;
-      for (size_t i = 0; i < state_.events.size(); ++i) {
-        const CalendarEvent& event = state_.events[i];
-        placed[i].event = &event;
-        int start = 0, end = 0;
-        if (eventMinutes(event, event.allDay, &start, &end)) {
-          placed[i].startMinute = start;
-          placed[i].endMinute = end;
-        }
-        if (!event.allDay) timed.push_back(&placed[i]);
-      }
-      std::vector<PlacedEntry> timedCopy;
-      for (size_t i = 0; i < timed.size(); ++i) timedCopy.push_back(*timed[i]);
-      assignLanes(&timedCopy);
-      for (size_t i = 0; i < timed.size(); ++i) timed[i]->lane = timedCopy[i].lane, timed[i]->laneCount = timedCopy[i].laneCount;
-
-      int allDayRow = 0;
-      for (size_t i = 0; i < placed.size(); ++i) {
-        const PlacedEntry& item = placed[i];
-        if (!item.event) continue;
-        const std::string time = timeRangeLabel(item.event->start, item.event->end, item.event->allDay);
-        GtkWidget* card = makeTimelineCard(item.event->name, time, true);
-        GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
-        EventCallback* data = new EventCallback{this, i};
-        g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
-        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
-        int y = layoutMinute(item.startMinute);
-        int x = kCalendarX + item.lane * laneWidth;
-        if (item.event->allDay) { y = columnTop + 44 + allDayRow * (kCardHeight + 4); ++allDayRow; }
-        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
-        gtk_fixed_put(GTK_FIXED(area), card, x, y);
-      }
-    } else {
-      gtk_fixed_put(GTK_FIXED(area),
-                    makeLabel(state_.calendarAvailable ? "No events today" : "Calendar unavailable",
-                              24, false, kMuted),
-                    kCalendarX, columnTop + 60);
+    std::vector<Card> eventCards;
+    for (size_t i = 0; i < state_.events.size(); ++i) {
+      const CalendarEvent& event = state_.events[i];
+      Card card;
+      if (!daySpan(event.start, event.end, event.allDay, todayKey, dayStart, &card.from, &card.to)) continue;
+      card.allDay = event.allDay;
+      card.name = event.name;
+      card.sub = calendarNickname(event.calendarId, primary);
+      card.time = timeRangeLabel(event.start, event.end, event.allDay);
+      card.event = static_cast<long>(i);
+      eventCards.push_back(card);
     }
-    return area;
+    if (!state_.focusLogAvailable) {
+      placeText(page_, "Focus Log unavailable", 100, 660, 850, 40, 26, false, kMuted);
+    } else if (focusCards.empty()) {
+      placeText(page_, "No focus sessions today", 100, 660, 850, 40, 26, false, kMuted);
+    }
+    if (!state_.calendarAvailable) {
+      placeText(page_, "Calendar unavailable", 1430, 660, 970, 40, 26, false, kMuted);
+    } else if (eventCards.empty()) {
+      placeText(page_, "No events today", 1430, 660, 970, 40, 26, false, kMuted);
+    }
+    placeLane(page_, decor, &hits, &focusCards, kFocusX, true);
+    placeLane(page_, decor, &hits, &eventCards, kCalendarX, false);
+
+    // Now marker on the rail.
+    int nowMinute = localMinutes(current);
+    if (nowMinute < kTimelineStart) nowMinute = kTimelineStart;
+    if (nowMinute > kTimelineEnd) nowMinute = kTimelineEnd;
+    gtk_fixed_put(GTK_FIXED(page_), buildAnalogClock(56, running), 1212, layoutMinute(nowMinute) - 28);
+
+    // Footer: legend left, settings centre, thermostat right.
+    placeText(page_, "Filled dot / tracked focus", 110, 1783, 700, 44, 26);
+    placeText(page_, "Open dot / scheduled event", 1440, 1783, 600, 44, 26);
+    placeText(page_, "Settings", 1180, 1783, 200, 44, 26, true);
+    hits.push_back(Hit{1170, 1770, 230, 70, "", &ScribeApp::settings, -1});
+    std::string nest = "NEST unavailable";
+    if (state_.thermostat.available) {
+      char text[64];
+      std::snprintf(text, sizeof(text), "NEST %.0f %s / Cool %.0f %s", state_.thermostat.indoorTemperature,
+                    state_.thermostat.unit.c_str(), state_.thermostat.target, state_.thermostat.unit.c_str());
+      nest = text;
+    }
+    placeText(page_, nest, 2010, 1783, 400, 44, 28, true, state_.thermostat.available ? kInk : kMuted, 1.0);
+    hits.push_back(Hit{1990, 1770, 430, 70, "", &ScribeApp::openThermostat, -1});
+
+    placeHits(page_, hits);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    contentBox_ = page_;
+    whitenWidgets(page_);
+    showPageLayer();
+    dashboardShown_ = true;
   }
 
   GtkWidget* appendCalendarCard(GtkWidget* box, size_t index) {
@@ -2313,60 +2649,13 @@ class ScribeApp {
     gtk_widget_set_size_request(timeLabel, 328, -1);
     gtk_box_pack_end(GTK_BOX(row), timeLabel, FALSE, FALSE, 24);
 
+    keepBg(shadow);
+    keepBg(faceWidget);
     gtk_container_add(GTK_CONTAINER(faceWidget), row);
     gtk_container_add(GTK_CONTAINER(shadow), faceWidget);
     gtk_widget_set_size_request(shadow, kCardWidth, kCardHeight);
     gtk_widget_show_all(shadow);
     return shadow;
-  }
-
-  // Hour rail: a vertical axis from 6 AM to midnight with hour labels and ticks,
-  // a small analog clock at the current time, and dots marking event starts on
-  // the rail (HIGH-C3). Labels are derived from the hour grid, not the fixture.
-  GtkWidget* buildClockMarker() {
-    GtkWidget* rail = gtk_fixed_new();
-    gtk_widget_set_size_request(rail, 120, kTimelineHeight);
-    for (int hour = 6; hour <= 24; ++hour) {
-      const int minute = hour * 60;
-      const int y = layoutMinute(minute) - kTimelineTop;
-      if (y < -10 || y > kTimelineHeight + 10) continue;
-      int hour12 = hour % 12;
-      if (hour12 == 0) hour12 = 12;
-      char label[16];
-      std::snprintf(label, sizeof(label), "%d %s", hour12, hour < 12 ? "AM" : "PM");
-      GtkWidget* hourLabel = makeLabel(label, 22, false, kMuted);
-      gtk_fixed_put(GTK_FIXED(rail), hourLabel, 0, y - 12);
-      GtkWidget* tick = gtk_vseparator_new();
-      gtk_widget_set_size_request(tick, 2, 14);
-      gtk_fixed_put(GTK_FIXED(rail), tick, 60, y - 7);
-    }
-
-    // Event start dots on the rail: a filled marker at each timed start.
-    for (size_t i = 0; i < state_.events.size(); ++i) {
-      if (state_.events[i].allDay) continue;
-      int start = 0, end = 0;
-      if (!eventMinutes(state_.events[i], false, &start, &end)) continue;
-      const int y = layoutMinute(start) - kTimelineTop;
-      if (y < 0 || y > kTimelineHeight) continue;
-      GtkWidget* dot = gtk_label_new("\u25CF");
-      styleLabel(dot, 16, true, kInk);
-      gtk_misc_set_alignment(GTK_MISC(dot), 0.5, 0.5);
-      gtk_fixed_put(GTK_FIXED(rail), dot, 58, y - 8);
-    }
-
-    // Analog clock at the current time, positioned along the rail. The hands
-    // are drawn from the render-zone wall clock, so the rail and the top-bar
-    // clock agree regardless of the host zone.
-    const int nowY = clampRailY(localMinutes(now()));
-    GtkWidget* clock = buildAnalogClock(56, state_.timer.status == "running");
-    gtk_fixed_put(GTK_FIXED(rail), clock, 30, nowY - 28);
-    return rail;
-  }
-
-  int clampRailY(int minute) const {
-    if (minute < kTimelineStart) return kTimelineTop - kTimelineTop;
-    if (minute > kTimelineEnd) minute = kTimelineEnd;
-    return layoutMinute(minute) - kTimelineTop;
   }
 
   // A small analog clock drawn with Cairo on a drawing area. It reflects the
@@ -2381,15 +2670,10 @@ class ScribeApp {
     data->hour = 0;
     data->minute = 0;
     {
-      GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(now()));
-      if (dt) {
-        GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
-        g_date_time_unref(dt);
-        if (zoned) {
-          data->hour = g_date_time_get_hour(zoned);
-          data->minute = g_date_time_get_minute(zoned);
-          g_date_time_unref(zoned);
-        }
+      struct tm wall;
+      if (zonedTm(now(), &wall)) {
+        data->hour = wall.tm_hour;
+        data->minute = wall.tm_min;
       }
     }
     g_signal_connect_data(area, "expose-event", G_CALLBACK(clockExpose), data, clockDestroy,
@@ -2431,28 +2715,6 @@ class ScribeApp {
     cairo_stroke(cr);
     cairo_destroy(cr);
     return TRUE;
-  }
-
-  GtkWidget* buildFooter() {
-    // Footer row below the canvas: thermostat status on the left, control
-    // buttons grouped on the right.
-    GtkWidget* footer = gtk_hbox_new(FALSE, 18);
-    GtkWidget* thermostat = gtk_hbox_new(FALSE, 12);
-    if (state_.thermostat.available) {
-      char temp[64];
-      std::snprintf(temp, sizeof(temp), "%.0f%s → target %.0f", state_.thermostat.indoorTemperature,
-                    state_.thermostat.unit.c_str(), state_.thermostat.target);
-      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(temp, 26, true), FALSE, FALSE, 0);
-      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(state_.thermostat.pending ? "pending" : "synced", 22, false, kMuted), FALSE, FALSE, 0);
-    } else {
-      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel("Thermostat unavailable", 24, false, kMuted), FALSE, FALSE, 0);
-    }
-    gtk_box_pack_start(GTK_BOX(footer), thermostat, TRUE, TRUE, 0);
-    addButton(footer, "Calendar", &ScribeApp::openCalendar, 220);
-    addButton(footer, "Thermostat", &ScribeApp::openThermostat, 220);
-    addButton(footer, "Settings", &ScribeApp::settings, 200);
-    addButton(footer, "Exit", &ScribeApp::exitApp, 160);
-    return footer;
   }
 
   // --- timer actions -------------------------------------------------------
@@ -2988,6 +3250,7 @@ class ScribeApp {
   GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard (offscreen)
   std::string settingsPath_;
   int rotation_ = 0;
+  bool dashboardShown_ = false;
   GtkWidget* exitHint_ = NULL;
   std::string dataPath_;
   Settings settings_;

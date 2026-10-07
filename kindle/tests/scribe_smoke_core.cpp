@@ -116,8 +116,8 @@ int main(int argc, char** argv) {
   pump(60);
 
   // Step 1: dashboard rendered with real controls.
-  if (!findWidget(app.debugOverlay(), "Start", 0) ||
-      !findWidget(app.debugOverlay(), "Calendar", 0) ||
+  if (!findWidget(app.debugOverlay(), "Start focus", 0) ||
+      !findWidget(app.debugOverlay(), "+ Event", 0) ||
       !findWidget(app.debugOverlay(), "Name / recent", 0)) {
     g_printerr("FAIL: dashboard did not render the expected control buttons\n");
     return 1;
@@ -220,8 +220,7 @@ int main(int argc, char** argv) {
 
   // Step 3b: event editor + on-screen keyboard typing through the presenter.
   {
-    if (!tapButton(app, "Calendar")) { g_printerr("FAIL: Calendar tap failed\n"); return 1; }
-    if (!tapButton(app, "New event")) { g_printerr("FAIL: New event tap failed\n"); return 1; }
+    if (!tapButton(app, "+ Event")) { g_printerr("FAIL: + Event tap failed\n"); return 1; }
     if (!tapButton(app, "123")) { g_printerr("FAIL: keyboard pad tap failed\n"); return 1; }
     if (!app.debugKeyboardVisible()) { g_printerr("FAIL: pad did not show keyboard\n"); return 1; }
 
@@ -284,7 +283,8 @@ int main(int argc, char** argv) {
   }
 
   // Step 4/5/6: start, then pause/resume/stop, each through a presenter tap.
-  if (!tapButton(app, "Start")) { g_printerr("FAIL: Start tap failed\n"); return 1; }
+  // The editor page keeps the compact timer strip, whose button is "Start".
+  if (!tapButton(app, "Start focus") && !tapButton(app, "Start")) { g_printerr("FAIL: Start tap failed\n"); return 1; }
   g_print("PASS: tapped Start\n");
   tapButton(app, "Pause");
   g_print("PASS: tapped Pause\n");

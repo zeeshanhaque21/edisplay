@@ -154,8 +154,11 @@ func (a *Adapter) Events(ctx context.Context) (any, error) {
 		view.Calendars = append(view.Calendars, api.CalendarMetaView{ID: id, Name: name, Writable: writable})
 	}
 	now := a.now().In(a.loc)
-	timeMin := now.Format(time.RFC3339)
-	timeMax := now.AddDate(0, 0, a.eventPage).Format(time.RFC3339)
+	// The agenda covers the whole local day, so events that already started
+	// (or finished) earlier today still appear on the timeline.
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, a.loc)
+	timeMin := dayStart.Format(time.RFC3339)
+	timeMax := dayStart.AddDate(0, 0, a.eventPage).Format(time.RFC3339)
 	for _, id := range a.order {
 		role, rerr := a.cal.AccessRoleOf(ctx, id)
 		writable := rerr == nil && role.CanWrite()

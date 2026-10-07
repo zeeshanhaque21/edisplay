@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   pump(60);  // allow the worker thread + idle marshal to finish
 
   // The loaded dashboard must show real content, not just an error/loading page.
-  const bool loaded = findButton(window, "Start") != NULL && findButton(window, "Calendar") != NULL;
+  const bool loaded = findButton(window, "Start focus") != NULL && findButton(window, "Calendar") != NULL;
   if (!loaded) {
     g_printerr("FAIL: dashboard did not render control buttons after fixture load\n");
     return 1;
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
 
   // Drive a real timer callback: click Start, pump so the worker POSTs to the
   // fixture, then confirm the fixture recorded the mutation.
-  GtkWidget* start = findButton(window, "Start");
+  GtkWidget* start = findButton(window, "Start focus");
   if (start) {
     g_signal_emit_by_name(start, "clicked");
     pump(60);

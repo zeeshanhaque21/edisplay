@@ -60,7 +60,9 @@ int main(int argc, char** argv) {
 
     // The logical page lives in the offscreen tree (the toplevel holds only the
     // presenter image), so the button is located through the app's overlay.
-    GtkWidget* start = findButton(app.debugOverlay(), "Start");
+    GtkWidget* start = findButton(app.debugOverlay(), "Start focus");
+    if (!start) start = findButton(app.debugOverlay(), "Start");
+    if (!start) start = findButton(app.debugOverlay(), "Pause");  // slow server reports a running timer
     if (!start) {
       g_printerr("PROBE: dashboard not loaded; cannot exercise the action path\n");
       return 1;

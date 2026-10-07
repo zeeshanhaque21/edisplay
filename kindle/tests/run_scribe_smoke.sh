@@ -27,7 +27,8 @@ FIXTURE_LOG="$OUT/fixture-requests.json"
 rm -f "$FIXTURE_LOG" "$KEYBOARD_ARTIFACT"
 
 echo "== 1. cross-compile ARM target =="
-meson setup --reconfigure "$ROOT/build-kindlehf" "$ROOT" \
+rm -rf "$ROOT/build-kindlehf"
+meson setup "$ROOT/build-kindlehf" "$ROOT" \
   --cross-file /root/x-tools/arm-kindlehf-linux-gnueabihf/meson-crosscompile.txt >"$OUT/arm-setup.log" 2>&1 || {
   echo "ARM configure failed"; tail -20 "$OUT/arm-setup.log"; exit 1; }
 if ! meson compile -C "$ROOT/build-kindlehf" >"$OUT/arm-build.log" 2>&1; then
