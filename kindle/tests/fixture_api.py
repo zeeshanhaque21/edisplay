@@ -49,6 +49,22 @@ def dump_requests():
         pass
 
 
+DUE = {"on": False}  # POST /__due makes the evening check-in due
+PICTURE_ID = "0123456789abcdef"
+
+
+def picture_png():
+    """A 620x210 8-bit gray gradient on the 16-level palette (multiples of 17)."""
+    import struct
+    import zlib
+    w, h = 620, 210
+    row = b"\x00" + bytes(((x * 16 // w) % 16) * 17 for x in range(w))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * h)) + chunk(b"IEND", b""))
+
+
 def pacific_today():
     from zoneinfo import ZoneInfo
     return datetime.now(ZoneInfo("America/Los_Angeles")).date()
@@ -106,6 +122,20 @@ def dashboard_state():
             body = record["body"]
             thermo_mode = body.get("mode", thermo_mode)
             thermo_target = None if thermo_mode == "off" else body.get("target", thermo_target if thermo_target is not None else 70)
+    # Trackers start at day 2; a reset or a slipped check-in makes today day 1.
+    names = {"spaa": "SPAA", "edge": "Edge", "lying": "Lying"}
+    tracker_days = {k: 2 for k in names}
+    answered = set()
+    for record in REQUESTS["records"]:
+        if record["kind"] != "tracker":
+            continue
+        body = record["body"]
+        tid = body.get("tracker_id")
+        if tid not in tracker_days:
+            continue
+        if body.get("on_track") is not True:
+            tracker_days[tid] = 1
+        answered.add(tid)
     return {
         "revision": REVISION["value"],
         "server_time": server_time,
@@ -157,13 +187,11 @@ def dashboard_state():
             "max_temp": 90, "step": 1, "modes": ["heat", "cool", "heat_cool", "off"],
             "observed_at": now_rfc3339(), "pending": False,
         },
-        "trackers": {"status": "ok", "configured": False, "items": [
-            {"id": "spaa", "name": "SPAA", "days": None, "due_dates": [], "history": []},
-            {"id": "edge", "name": "Edge", "days": None, "due_dates": [], "history": []},
-            {"id": "lying", "name": "Lying", "days": None, "due_dates": [], "history": []},
-        ]},
+        "trackers": {"status": "ok", "configured": True, "today": pacific_today().isoformat(), "prompt_time": "20:00",
+                     "items": [{"id": k, "name": names[k], "days": tracker_days[k], "due_dates": [], "answers": [],
+                                "check_in_due": DUE["on"] and k not in answered} for k in names]},
         "weather": {"status": "unavailable"},
-        "picture": {"status": "unavailable", "url": ""},
+        "picture": {"status": "ok", "id": PICTURE_ID, "name": "fixture.png", "path": "/dashboard/picture/" + PICTURE_ID},
     }
 
 
@@ -210,6 +238,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.rstrip("/") == "/api/dashboard":
             self._send(200, dashboard_state())
+            return
+        if self.path == "/api/dashboard/picture/" + PICTURE_ID:
+            body = picture_png()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         self._send(404, {"error": {"code": "not_found", "message": "Unknown path."}})
 
@@ -262,8 +298,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/api/dashboard/thermostat":
             self._mutate("thermostat")
             return
-        if self.path.rstrip("/") == "/api/dashboard/trackers/check-in":
-            self._send(503, {"error": {"code": "unavailable", "message": "Trackers not configured."}})
+        if self.path.rstrip("/") in ("/api/dashboard/trackers/check-in", "/api/dashboard/trackers/reset"):
+            self._mutate("tracker")
+            return
+        if self.path == "/__due":
+            DUE["on"] = True
+            self._send(200, {})
             return
         if self.path.rstrip("/") == "/api/dashboard/calendar/events":
             self._mutate("calendar")

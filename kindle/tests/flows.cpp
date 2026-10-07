@@ -20,6 +20,36 @@ static void pump(int rounds) {
   }
 }
 
+static bool hasLabelText(GtkWidget* w, const std::string& text) {
+  if (!gtk_widget_get_visible(w) || !gtk_widget_get_mapped(w)) return false;
+  if (GTK_IS_LABEL(w) && text == gtk_label_get_text(GTK_LABEL(w))) return true;
+  if (GTK_IS_CONTAINER(w)) {
+    GList* kids = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList* it = kids; it; it = it->next) {
+      if (hasLabelText(GTK_WIDGET(it->data), text)) { g_list_free(kids); return true; }
+    }
+    g_list_free(kids);
+  }
+  return false;
+}
+
+// A mapped image whose pixbuf is exactly the picture box.
+static bool hasPictureBox(GtkWidget* w) {
+  if (!gtk_widget_get_visible(w) || !gtk_widget_get_mapped(w)) return false;
+  if (GTK_IS_IMAGE(w)) {
+    GdkPixbuf* pb = gtk_image_get_pixbuf(GTK_IMAGE(w));
+    if (pb && gdk_pixbuf_get_width(pb) == kPictureW && gdk_pixbuf_get_height(pb) == kPictureH) return true;
+  }
+  if (GTK_IS_CONTAINER(w)) {
+    GList* kids = gtk_container_get_children(GTK_CONTAINER(w));
+    for (GList* it = kids; it; it = it->next) {
+      if (hasPictureBox(GTK_WIDGET(it->data))) { g_list_free(kids); return true; }
+    }
+    g_list_free(kids);
+  }
+  return false;
+}
+
 static bool live(GtkWidget* w) { return gtk_widget_get_visible(w) && gtk_widget_get_mapped(w); }
 
 static GtkWidget* findButton(GtkWidget* w, const std::string& label) {
@@ -217,6 +247,43 @@ int main(int argc, char** argv) {
         "an off thermostat shows no target controls");
   CHECK(tapLabel(app, "Back"), "leave the thermostat page");
 
+  // 5c. Trackers count days and the picture box shows today's picture.
+  CHECK(hasLabelText(app.debugOverlay(), "Day 2"), "trackers show day 2");
+  CHECK(hasPictureBox(app.debugOverlay()), "the picture box shows the uploaded picture");
+  CHECK(fileExists(std::string(argv[1]) + "/data/picture-0123456789abcdef.png"), "the picture is cached under its id");
+  tapAt(app, 900, 450);  // SPAA
+  CHECK(findButton(app.debugOverlay(), "Reset") != NULL && hasLabelText(app.debugOverlay(), "SPAA is on day 2. Resetting makes today day 1."),
+        "tapping a tracker asks before resetting");
+  CHECK(tapLabel(app, "Cancel"), "Cancel keeps the counter");
+  CHECK(hasLabelText(app.debugOverlay(), "Day 2"), "still day 2 after Cancel");
+  tapAt(app, 900, 450);
+  CHECK(tapLabel(app, "Reset"), "confirm the reset");
+  CHECK(hasLabelText(app.debugOverlay(), "Day 1"), "SPAA is back to day 1");
+
+  // 5d. The evening check-in appears when due, can wait, and files each answer.
+  CHECK(findButton(app.debugOverlay(), "On track") == NULL, "no check-in before it is due");
+  if (argc > 2) {
+    const std::string cmd = std::string("curl -s -X POST http://127.0.0.1:") + argv[2] + "/__due > /dev/null";
+    if (system(cmd.c_str()) != 0) g_printerr("could not mark the check-in due\n");
+  }
+  app.debugRefresh();
+  pump(120);
+  CHECK(findButton(app.debugOverlay(), "On track") != NULL && findButton(app.debugOverlay(), "Slipped") != NULL,
+        "the check-in appears once it is due");
+  CHECK(!hasLabelText(app.debugOverlay(), "SPAA  -  day 1"), "an already-reset tracker is not asked again");
+  CHECK(tapLabel(app, "Later"), "Later closes the check-in");
+  app.debugRefresh();
+  pump(120);
+  CHECK(findButton(app.debugOverlay(), "On track") == NULL, "a postponed check-in does not nag");
+  app.debugEndSnooze();
+  app.debugRefresh();
+  pump(120);
+  CHECK(findButton(app.debugOverlay(), "Slipped") != NULL, "it returns after the wait");
+  CHECK(tapLabel(app, "Slipped"), "Edge slipped");
+  CHECK(findButton(app.debugOverlay(), "On track") != NULL, "the next tracker is asked");
+  CHECK(tapLabel(app, "On track"), "Lying on track");
+  CHECK(findButton(app.debugOverlay(), "On track") == NULL && !app.debugModalPresent(), "all answered: back to the dashboard");
+
   // 6. Settings save persists to disk.
   tapAt(app, 1280, 1805);
   fields = entries(app);
@@ -226,6 +293,7 @@ int main(int argc, char** argv) {
   CHECK(tapLabel(app, "Save"), "save settings");
   const std::string saved = readFile(std::string(argv[1]) + "/config.ini");
   CHECK(saved.find("device_id=scribe-test") != std::string::npos, "settings were written to config.ini");
+  CHECK(saved.find("proxy=socks5h://127.0.0.1:") != std::string::npos, "saving settings keeps the proxy setting");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "settings returns to the dashboard");
 
   g_print("FLOWS DONE failures=%d\n", failures);

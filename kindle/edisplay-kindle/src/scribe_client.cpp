@@ -54,7 +54,7 @@ const char* kFullscreenTitle = "L:A_N:application_ID:org.edisplay.scribe_WS:true
 
 // Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
 const int kWeatherX = 74, kWeatherY = 266, kWeatherW = 331, kWeatherH = 244;
-const int kPictureX = 1796, kPictureY = 348, kPictureW = 588, kPictureH = 122;
+const int kPictureX = 1780, kPictureY = 300, kPictureW = 620, kPictureH = 210;  // the whole box
 const int kTrackerY = 390, kTrackerW = 306, kTrackerH = 120;
 const int kTrackerX[3] = {750, 1082, 1414};
 const int kFocusX = 100, kCalendarX = 1430;
@@ -170,6 +170,10 @@ struct Settings {
   // The Scribe X screen is portrait; the approved layout is landscape. 0 = draw
   // as is (desktop tests), 1 = rotate clockwise, -1 = counter-clockwise.
   int rotation = 0;
+  // Optional local SOCKS proxy for every request (the Tailscale daemon on the
+  // device). Only a loopback socks5h:// URL is accepted, so the access token
+  // can never be sent through an arbitrary proxy.
+  std::string proxy;
   // Kindle window-manager title; its tokens (PC, WS, ...) decide the chrome.
   std::string windowTitle;
 };
@@ -199,6 +203,7 @@ Settings loadSettings(const std::string& path) {
         if (key == "api_key" || key == "access_token") settings.accessToken = value;
         if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
         if (key == "window_title") settings.windowTitle = value;
+        if (key == "proxy" && (hasPrefix(value, "socks5h://127.0.0.1:") || hasPrefix(value, "socks5h://localhost:"))) settings.proxy = value;
         if (key == "rotation") settings.rotation = value == "cw" ? 1 : (value == "ccw" ? -1 : 0);
       }
     }
@@ -263,6 +268,7 @@ struct Tracker {
   bool configured = false;
   bool hasDays = false;
   long days = 0;
+  bool checkInDue = false;
 };
 
 struct TimerState {
@@ -309,6 +315,7 @@ struct DashboardState {
   ThermostatState thermostat;
   std::vector<Tracker> trackers;
   bool trackersConfigured = false;
+  std::string trackersToday;  // the local date a check-in answer is filed under
   bool weatherAvailable = false;
   std::string weatherLocation;
   double weatherTemperature = 0;
@@ -318,7 +325,8 @@ struct DashboardState {
   double weatherLow = 0;
   bool weatherHasRange = false;
   bool pictureAvailable = false;
-  std::string pictureUrl;
+  std::string pictureId;
+  std::string picturePath;  // relative to the API base URL
   std::string error;
 };
 
@@ -371,11 +379,12 @@ void parseThermostat(cJSON* root, ThermostatState* thermostat) {
   }
 }
 
-void parseTrackers(cJSON* root, std::vector<Tracker>* trackers, bool* configured) {
+void parseTrackers(cJSON* root, std::vector<Tracker>* trackers, bool* configured, std::string* today) {
   cJSON* node = cJSON_GetObjectItem(root, "trackers");
   if (!node) return;
   const std::string status = jsonString(node, "status");
   *configured = jsonBool(node, "configured", false) && status != "unavailable";
+  *today = jsonString(node, "today");
   cJSON* items = cJSON_GetObjectItem(node, "items");
   if (!items || (items->type & 0xff) != cJSON_Array) return;
   for (cJSON* item = items->child; item; item = item->next) {
@@ -386,6 +395,7 @@ void parseTrackers(cJSON* root, std::vector<Tracker>* trackers, bool* configured
     cJSON* days = cJSON_GetObjectItem(item, "days");
     tracker.hasDays = days && (days->type & 0xff) == cJSON_Number;
     if (tracker.hasDays) tracker.days = static_cast<long>(days->valuedouble);
+    tracker.checkInDue = jsonBool(item, "check_in_due", false);
     trackers->push_back(tracker);
   }
 }
@@ -462,10 +472,15 @@ void parseWeatherPicture(cJSON* root, DashboardState* state) {
   cJSON* picture = cJSON_GetObjectItem(root, "picture");
   if (picture) {
     const std::string status = jsonString(picture, "status");
-    const std::string url = jsonString(picture, "url");
-    if (!status.empty() && status != "unavailable" && !url.empty()) {
+    const std::string id = jsonString(picture, "id");
+    const std::string path = jsonString(picture, "path");
+    // The id names the cache file, so only a plain hex id is accepted.
+    bool plainId = !id.empty() && id.size() <= 32;
+    for (size_t i = 0; i < id.size(); ++i) plainId = plainId && std::isxdigit(static_cast<unsigned char>(id[i]));
+    if (status == "ok" && plainId && hasPrefix(path, "/dashboard/picture/")) {
       state->pictureAvailable = true;
-      state->pictureUrl = url;
+      state->pictureId = id;
+      state->picturePath = path;
     }
   }
 }
@@ -493,7 +508,7 @@ DashboardState parseDashboard(const std::string& json) {
   setActiveZone(state.timezone);
   parseTimer(root, &state.timer);
   parseThermostat(root, &state.thermostat);
-  parseTrackers(root, &state.trackers, &state.trackersConfigured);
+  parseTrackers(root, &state.trackers, &state.trackersConfigured, &state.trackersToday);
   parseCalendar(root, &state);
   parseFocusLog(root, &state);
   parseWeatherPicture(root, &state);
@@ -1100,6 +1115,8 @@ class HttpClient {
  public:
   explicit HttpClient(const std::string& dataDir) : dataDir_(dataDir) {}
 
+  void setProxy(const std::string& proxy) { proxy_ = proxy; }
+
   // Runs a command synchronously. Public so the picture fetch can reuse it.
   static bool run(const std::vector<std::string>& arguments, std::string* output, std::string* error) {
     std::vector<gchar*> argv;
@@ -1132,6 +1149,10 @@ class HttpClient {
     args.push_back("10");
     args.push_back("--max-time");
     args.push_back("45");
+    if (!proxy_.empty()) {
+      args.push_back("--proxy");
+      args.push_back(proxy_);
+    }
     args.push_back("-X");
     args.push_back(request.method);
     args.push_back("-H");
@@ -1172,6 +1193,7 @@ class HttpClient {
 
  private:
   std::string dataDir_;
+  std::string proxy_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1640,6 +1662,7 @@ class ScribeApp {
     gtk_container_add(GTK_CONTAINER(logical_), overlay_);
     presenter_ = gtk_image_new();
     rotation_ = settings_.rotation;
+    http_.setProxy(settings_.proxy);
     gtk_misc_set_alignment(GTK_MISC(presenter_), 0.0, 0.0);
     if (rotation_) gtk_widget_set_size_request(presenter_, kScreenHeight, kScreenWidth - kChromeLoss);
     else gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
@@ -1767,6 +1790,8 @@ class ScribeApp {
   // so the smoke exercises genuine routing rather than emitting a hidden
   // signal directly.
   void debugTap(int x, int y) { activateAt(x, y); }
+  void debugRefresh() { refreshAsync(); }
+  void debugEndSnooze() { checkInSnoozeUntil_ = 0; }
   // Test-only: whether an in-page modal is currently in the overlay.
   bool debugModalPresent() const { return modal_ != NULL; }
 
@@ -2291,7 +2316,8 @@ class ScribeApp {
     int x, y, w, h;
     std::string label;  // drawn by the button itself; empty for card taps
     void (ScribeApp::*method)();
-    long event;         // calendar event index for card taps, else -1
+    long event;         // calendar event / tracker index for indexed taps, else -1
+    void (ScribeApp::*indexed)(size_t);  // when set, called with `event`
   };
 
   struct Card {
@@ -2393,7 +2419,11 @@ class ScribeApp {
         gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
         gtk_misc_set_padding(GTK_MISC(label), 22, 0);
       }
-      if (hit.event >= 0) {
+      if (hit.indexed) {
+        g_signal_connect_data(button, "clicked", G_CALLBACK(indexedShim),
+                              new IndexedCallback{this, hit.indexed, static_cast<size_t>(hit.event)}, indexedDestroy,
+                              static_cast<GConnectFlags>(0));
+      } else if (hit.event >= 0) {
         g_signal_connect_data(button, "clicked", G_CALLBACK(eventShim),
                               new EventCallback{this, static_cast<size_t>(hit.event)}, eventDestroy,
                               static_cast<GConnectFlags>(0));
@@ -2492,25 +2522,25 @@ class ScribeApp {
       placeText(page_, "Weather unavailable", 110, 390, 300, 40, 22, false, kMuted);
     }
     placeText(page_, "DAILY TRACKERS", 750, 304, 970, 38, 26, true);
-    placeText(page_, "Separate end-of-day check-ins", 750, 344, 970, 34, 24);
+    placeText(page_, "Tap a counter to reset it", 750, 344, 970, 34, 24);
     const char* trackerNames[] = {"SPAA", "Edge", "Lying"};
     for (int i = 0; i < 3; ++i) {
       decor->rect(kTrackerX[i], kTrackerY, kTrackerW, kTrackerH, -1, 170, 1);
-      std::string title = trackerNames[i];
-      std::string detail = "Not set up yet";
-      if (state_.trackersConfigured && i < static_cast<int>(state_.trackers.size())) {
-        const Tracker& tracker = state_.trackers[i];
-        title = tracker.name;
-        if (tracker.hasDays) { title += ": " + std::to_string(tracker.days) + " days"; detail = "Check-in pending"; }
+      const bool counted = state_.trackersConfigured && i < static_cast<int>(state_.trackers.size()) &&
+                           state_.trackers[i].hasDays;
+      placeText(page_, counted ? state_.trackers[i].name : std::string(trackerNames[i]), kTrackerX[i] + 18, 396, 270, 40, 28, true);
+      if (counted) {
+        placeText(page_, "Day " + std::to_string(state_.trackers[i].days), kTrackerX[i] + 18, 436, 270, 66, 52, true);
+        Hit hit = {kTrackerX[i], kTrackerY, kTrackerW, kTrackerH, "", NULL, i, &ScribeApp::openTrackerReset};
+        hits.push_back(hit);
+      } else {
+        placeText(page_, "Not set up yet", kTrackerX[i] + 18, 454, 270, 34, 22, false, kMuted);
       }
-      placeText(page_, title, kTrackerX[i] + 18, 402, 270, 44, 30, true);
-      placeText(page_, detail, kTrackerX[i] + 18, 454, 270, 34, 22, false, kMuted);
     }
     decor->rect(1780, 300, 620, 210, -1, 170, 1);
-    placeText(page_, "PICTURE", 1804, 304, 572, 44, 26, true);
     bool pictureShown = false;
-    if (state_.pictureAvailable && !state_.pictureUrl.empty()) {
-      GdkPixbuf* pixbuf = loadRemotePixbuf(state_.pictureUrl);
+    if (state_.pictureAvailable) {
+      GdkPixbuf* pixbuf = loadPicture(state_.pictureId, state_.picturePath);
       if (pixbuf) {
         GtkWidget* image = gtk_image_new_from_pixbuf(pixbuf);
         g_object_unref(pixbuf);
@@ -2518,7 +2548,10 @@ class ScribeApp {
         pictureShown = true;
       }
     }
-    if (!pictureShown) placeText(page_, "No picture set", 1804, 474, 572, 32, 22, false, kMuted);
+    if (!pictureShown) {
+      placeText(page_, "PICTURE", 1804, 304, 572, 44, 26, true);
+      placeText(page_, state_.pictureAvailable ? "Picture unavailable" : "No picture set", 1804, 474, 572, 32, 22, false, kMuted);
+    }
 
     // Lane headings.
     long focusedTotal = 0;
@@ -2627,6 +2660,7 @@ class ScribeApp {
     // its own "Exit to reading" and does not stack the raised overlay on top.
     dashboardShown_ = true;
     showPageLayer();
+    maybeShowCheckIn();
   }
 
   struct EventCallback {
@@ -2640,6 +2674,17 @@ class ScribeApp {
   }
 
   static void eventDestroy(gpointer data, GClosure*) { delete static_cast<EventCallback*>(data); }
+
+  struct IndexedCallback {
+    ScribeApp* app;
+    void (ScribeApp::*fn)(size_t);
+    size_t index;
+  };
+  static void indexedShim(GtkWidget*, gpointer data) {
+    IndexedCallback* callback = static_cast<IndexedCallback*>(data);
+    (callback->app->*(callback->fn))(callback->index);
+  }
+  static void indexedDestroy(gpointer data, GClosure*) { delete static_cast<IndexedCallback*>(data); }
 
   // A small analog clock drawn with Cairo on a drawing area. It reflects the
   // render-zone wall clock; the rim is thickened while the timer is running so
@@ -2818,6 +2863,14 @@ class ScribeApp {
     keyboard_.bindEntry(entry);
     sp->y += 110;
     return entry;
+  }
+
+  void subpageIndexedButton(SubPage* sp, int x, int y, int w, const std::string& label,
+                            void (ScribeApp::*fn)(size_t), size_t index) {
+    sp->decor->rect(x + 10, y + 10, w, 86, 102, -1);
+    sp->decor->rect(x, y, w, 86, 238, 0, 2);
+    Hit hit = {x, y, w, 86, label, NULL, static_cast<long>(index), fn};
+    sp->hits.push_back(hit);
   }
 
   void subpageButton(SubPage* sp, int x, int y, int w, const std::string& label, void (ScribeApp::*method)()) {
@@ -3073,6 +3126,72 @@ class ScribeApp {
     sendAction("DELETE", path, payload, "delete event", event.etag);
   }
 
+  // --- trackers ------------------------------------------------------------
+
+  // Tapping a counter asks first; only an explicit Reset sends anything.
+  void openTrackerReset(size_t index) {
+    if (index >= state_.trackers.size() || !state_.trackers[index].hasDays) return;
+    const Tracker& tracker = state_.trackers[index];
+    resetIndex_ = index;
+    SubPage sp = beginSubpage("Reset " + tracker.name + "?",
+                              tracker.name + " is on day " + std::to_string(tracker.days) +
+                                  ". Resetting makes today day 1.", true);
+    subpageButton(&sp, 70, 300, 330, "Reset", &ScribeApp::commitTrackerReset);
+    subpageButton(&sp, 440, 300, 330, "Cancel", &ScribeApp::closeModalAndRepaint);
+    showSubpageModal(&sp);
+  }
+
+  void commitTrackerReset() {
+    closeModal();
+    if (resetIndex_ >= state_.trackers.size()) return;
+    const std::string body = "{" + jsonPair("request_id", nextRequestId()) + ",\"revision\":" +
+        (state_.revision.empty() ? "0" : state_.revision) + "," +
+        jsonPair("tracker_id", state_.trackers[resetIndex_].id) + "}";
+    sendAction("POST", "/dashboard/trackers/reset", body, "reset tracker");
+  }
+
+  // The evening check-in. The server says which trackers are due (from its
+  // prompt time until each is answered), so the device holds no schedule.
+  void maybeShowCheckIn() {
+    if (modal_ || userPageActive_ || !haveState_ || !state_.trackersConfigured || !pendingAction_.empty()) return;
+    if (state_.trackersToday.empty() || now() < checkInSnoozeUntil_) return;
+    for (size_t i = 0; i < state_.trackers.size(); ++i) {
+      if (state_.trackers[i].checkInDue) { openCheckIn(); return; }
+    }
+  }
+
+  void openCheckIn() {
+    SubPage sp = beginSubpage("Daily check-in", "Did you stay on track today? Slipped starts that counter again at day 1.", true);
+    int y = 260;
+    for (size_t i = 0; i < state_.trackers.size(); ++i) {
+      const Tracker& tracker = state_.trackers[i];
+      if (!tracker.checkInDue) continue;
+      placeText(sp.page, tracker.name + "  -  day " + std::to_string(tracker.days), 70, y, 1050, 86, 40, true);
+      subpageIndexedButton(&sp, 1180, y, 360, "On track", &ScribeApp::checkInOnTrack, i);
+      subpageIndexedButton(&sp, 1580, y, 360, "Slipped", &ScribeApp::checkInSlipped, i);
+      y += 140;
+    }
+    subpageButton(&sp, 70, y + 40, 300, "Later", &ScribeApp::checkInLater);
+    showSubpageModal(&sp);
+  }
+
+  void checkInAnswer(size_t index, bool onTrack) {
+    closeModal();
+    if (index >= state_.trackers.size() || state_.trackersToday.empty()) return;
+    const std::string body = "{" + jsonPair("request_id", nextRequestId()) + ",\"revision\":" +
+        (state_.revision.empty() ? "0" : state_.revision) + "," +
+        jsonPair("tracker_id", state_.trackers[index].id) + "," + jsonPair("date", state_.trackersToday) +
+        ",\"on_track\":" + (onTrack ? "true" : "false") + "}";
+    sendAction("POST", "/dashboard/trackers/check-in", body, "check in");
+  }
+  void checkInOnTrack(size_t index) { checkInAnswer(index, true); }
+  void checkInSlipped(size_t index) { checkInAnswer(index, false); }
+  // Not now: ask again in half an hour.
+  void checkInLater() {
+    checkInSnoozeUntil_ = now() + 30 * 60;
+    closeModal();
+  }
+
   // --- thermostat ----------------------------------------------------------
 
   static std::string modeLabel(const std::string& mode) {
@@ -3185,9 +3304,15 @@ class ScribeApp {
     // Persist both key names: the dashboard reads `access_token`, the image
     // client reads `api_key`. Writing both keeps one config file usable by
     // either front-end without clobbering the other's expected key.
-    const std::string contents = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
+    const std::string base = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
         "\naccess_token=" + settings_.accessToken + "\napi_key=" + settings_.accessToken +
         "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
+    // Keep the keys this page has no field for: saving must not drop them.
+    std::string extra;
+    if (settings_.rotation) extra += std::string("rotation=") + (settings_.rotation > 0 ? "cw" : "ccw") + "\n";
+    if (!settings_.proxy.empty()) extra += "proxy=" + settings_.proxy + "\n";
+    if (!settings_.windowTitle.empty()) extra += "window_title=" + settings_.windowTitle + "\n";
+    const std::string contents = base + extra;
     if (!writeFile(settingsPath_, contents)) {
       setStatus("Cannot save settings.");
       return;
@@ -3295,31 +3420,50 @@ class ScribeApp {
 
   static time_t now() { return time(NULL); }
 
-  GdkPixbuf* loadRemotePixbuf(const std::string& url) const {
-    // Only http(s) URLs from the server are fetched; local file paths are not.
-    if (!hasPrefix(url, "http://") && !hasPrefix(url, "https://")) return NULL;
-    const std::string path = dataPath_ + "/picture.bin";
-    if (!fileExists(path)) {
+  // Today's picture, downloaded once per picture id and kept on disk. A failed
+  // download is not retried for five minutes so a dead server cannot stall every
+  // redraw of the dashboard.
+  GdkPixbuf* loadPicture(const std::string& id, const std::string& path) {
+    const std::string file = dataPath_ + "/picture-" + id + ".png";
+    if (!fileExists(file)) {
+      if (id == pictureFailedId_ && now() - pictureFailedAt_ < 300) return NULL;
+      std::string base = settings_.baseUrl;
+      while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
       std::vector<std::string> args;
       args.push_back("curl");
       args.push_back("--fail");
       args.push_back("--silent");
-      args.push_back("--location");
       args.push_back("--connect-timeout");
       args.push_back("10");
       args.push_back("--max-time");
       args.push_back("30");
+      if (!settings_.proxy.empty()) {
+        args.push_back("--proxy");
+        args.push_back(settings_.proxy);
+      }
+      args.push_back("-H");
+      args.push_back("Access-Token: " + settings_.accessToken);
       args.push_back("-o");
-      args.push_back(path + ".tmp");
-      args.push_back(url);
-      std::string out;
-      std::string err;
-      if (!HttpClient::run(args, &out, &err)) return NULL;
-      if (rename((path + ".tmp").c_str(), path.c_str()) != 0) return NULL;
+      args.push_back(file + ".tmp");
+      args.push_back(base + path);
+      std::string out, err;
+      if (!HttpClient::run(args, &out, &err) || rename((file + ".tmp").c_str(), file.c_str()) != 0) {
+        remove((file + ".tmp").c_str());
+        pictureFailedId_ = id;
+        pictureFailedAt_ = now();
+        return NULL;
+      }
+      // One picture is kept; drop the previous day's.
+      if (!pictureCachedId_.empty() && pictureCachedId_ != id) remove((dataPath_ + "/picture-" + pictureCachedId_ + ".png").c_str());
+      pictureCachedId_ = id;
     }
     GError* error = NULL;
-    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(path.c_str(), &error);
+    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(file.c_str(), &error);
     if (error) g_error_free(error);
+    if (pixbuf && (gdk_pixbuf_get_width(pixbuf) != kPictureW || gdk_pixbuf_get_height(pixbuf) != kPictureH)) {
+      g_object_unref(pixbuf);  // not what the server promised; draw nothing rather than distort the layout
+      return NULL;
+    }
     return pixbuf;
   }
 
@@ -3335,6 +3479,10 @@ class ScribeApp {
   bool dashboardShown_ = false;
   GtkWidget* exitHint_ = NULL;
   std::string dataPath_;
+  std::string pictureCachedId_, pictureFailedId_;
+  time_t pictureFailedAt_ = 0;
+  size_t resetIndex_ = 0;
+  time_t checkInSnoozeUntil_ = 0;
   Settings settings_;
   HttpClient http_;
 

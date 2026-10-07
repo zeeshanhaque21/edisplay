@@ -10,24 +10,36 @@ PORT=18814
 LOG="$OUT/fixture.json"
 TZ=America/Los_Angeles python3 "$ROOT/../tests/fixture_api.py" --port "$PORT" --log "$LOG" &
 FX=$!
-trap 'kill "$FX" "${XV:-}" 2>/dev/null || true' EXIT
+trap 'kill "$FX" "${XV:-}" "${PROXY_PID:-}" 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do
   curl -sf -H "Access-Token: test-scribe-token" "http://127.0.0.1:$PORT/api/dashboard" >/dev/null && break
   sleep 0.1
 done
+# Every request goes through a local SOCKS5 relay, as on the device where it is
+# the Tailscale daemon. The relay log proves the client really used it.
+PROXY_PORT=$((PORT + 1))
+: > "$OUT/proxy.log"
+python3 "$(dirname "$0")/socks_proxy.py" "$PROXY_PORT" "$OUT/proxy.log" &
+PROXY_PID=$!
 cat > "$OUT/root/config.ini" <<EOF
 base_url=http://127.0.0.1:$PORT/api
 device_id=scribe-test
 access_token=test-scribe-token
 interactive=1
+proxy=socks5h://127.0.0.1:$PROXY_PORT
 EOF
 if pkg-config --exists cjson; then JSON_PC=cjson; else JSON_PC=libcjson; fi
 g++ -std=c++11 -w -I"$ROOT/src" "$ROOT/../tests/flows.cpp" -o "$OUT/flows" $(pkg-config --cflags --libs gtk+-2.0 "$JSON_PC") -pthread
 Xvfb :97 -screen 0 2480x1860x24 -nolisten tcp -ac &
 XV=$!
 sleep 1
-DISPLAY=:97 TZ=America/Los_Angeles timeout 150 "$OUT/flows" "$OUT/root"
+DISPLAY=:97 TZ=America/Los_Angeles timeout 150 "$OUT/flows" "$OUT/root" "$PORT"
 
+echo "== proxy assertions =="
+# The client must have reached the API, and downloaded the picture, via the relay.
+grep -q "^CONNECT 127.0.0.1:$PORT$" "$OUT/proxy.log" || { echo "FAIL: no request went through the SOCKS proxy"; exit 1; }
+[ "$(grep -c "^CONNECT 127.0.0.1:$PORT$" "$OUT/proxy.log")" -ge 10 ] || { echo "FAIL: too few proxied requests"; exit 1; }
+echo "PASS: $(grep -c "^CONNECT" "$OUT/proxy.log") client connections went through the SOCKS proxy"
 echo "== fixture assertions =="
 python3 - "$LOG" <<'PY'
 import json, re, sys
@@ -74,5 +86,16 @@ t = pick("thermostat", "POST")
 assert len(t) == 2, t
 assert t[0]["body"]["target"] == 71 and t[0]["body"]["mode"] == "heat", t
 assert t[1]["body"]["mode"] == "off" and "target" not in t[1]["body"], f"mode-only request expected: {t[1]}"
+from datetime import datetime
+from zoneinfo import ZoneInfo
+today = datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
+tr = [r for r in records if r["kind"] == "tracker"]
+resets = [r for r in tr if r["path"].endswith("/trackers/reset")]
+assert len(resets) == 1 and resets[0]["body"]["tracker_id"] == "spaa", f"cancel must not reset; resets: {resets}"
+checks = [r for r in tr if r["path"].endswith("/trackers/check-in")]
+got = {(r["body"]["tracker_id"], r["body"]["on_track"]) for r in checks}
+assert got == {("edge", False), ("lying", True)}, f"check-ins: {got}"
+assert all(r["body"]["date"] == today for r in checks), "check-ins must be filed under the server's local date"
+assert all(r["method"] == "POST" for r in tr)
 print("PASS: fixture saw settings, create, patch, delete (once), thermostat with correct headers and bodies")
 PY
