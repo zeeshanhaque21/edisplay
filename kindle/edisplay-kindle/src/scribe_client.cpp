@@ -44,11 +44,13 @@ const int kScreenHeight = 1860;
 const int kExitZoneX = 2060;
 const int kExitZoneBottom = 150;
 const int kToolbarHeight = 96;
-// The Kindle status bar permanently covers the first 101px of the portrait
-// screen, leaving 2379 of the 2480 page columns visible once rotated. Crop the
-// page margin (design margin is 70px) so the right-hand controls stay on screen.
-const int kChromeLoss = 101;
-const int kCropLeft = 52;
+// Pixels of the portrait screen the window manager keeps for its own chrome, and
+// the page columns cropped to compensate. Both are 0 with the full-screen title
+// below; a title without WS:true leaves a 101px status bar (use 101 and 52).
+const int kChromeLoss = 0;
+const int kCropLeft = 0;
+// "WS:true" asks the window manager for the whole 1860x2480 screen.
+const char* kFullscreenTitle = "L:A_N:application_ID:org.edisplay.scribe_WS:true";
 
 // Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
 const int kWeatherX = 74, kWeatherY = 266, kWeatherW = 331, kWeatherH = 244;
@@ -168,6 +170,8 @@ struct Settings {
   // The Scribe X screen is portrait; the approved layout is landscape. 0 = draw
   // as is (desktop tests), 1 = rotate clockwise, -1 = counter-clockwise.
   int rotation = 0;
+  // Kindle window-manager title; its tokens (PC, WS, ...) decide the chrome.
+  std::string windowTitle;
 };
 
 // Client-side length caps so a stray paste cannot grow the persisted config or
@@ -194,6 +198,7 @@ Settings loadSettings(const std::string& path) {
         if (key == "device_id") settings.deviceId = value;
         if (key == "api_key" || key == "access_token") settings.accessToken = value;
         if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
+        if (key == "window_title") settings.windowTitle = value;
         if (key == "rotation") settings.rotation = value == "cw" ? 1 : (value == "ccw" ? -1 : 0);
       }
     }
@@ -3382,7 +3387,9 @@ int runScribeClient(int argc, char** argv, const std::string& root) {
   gtk_init(&argc, &argv);
   applyScribeTheme();
   GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
+  const Settings launch = loadSettings(dashboardConfigPath(root));
+  gtk_window_set_title(GTK_WINDOW(window), launch.windowTitle.empty()
+      ? kFullscreenTitle : launch.windowTitle.c_str());
   gtk_window_fullscreen(GTK_WINDOW(window));
   gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
