@@ -22,6 +22,7 @@ import (
 	"edisplay/internal/hass"
 	"edisplay/internal/render"
 	"edisplay/internal/scribe"
+	"edisplay/internal/weather"
 )
 
 var version = "dev"
@@ -271,6 +272,14 @@ func wireScribe(log *slog.Logger, cfg *config.Config, srvAPI *api.Server) *scrib
 
 	if calProvider != nil || thProvider != nil {
 		srvAPI.SetProviders(calProvider, thProvider)
+	}
+	if w := in.Weather; w != nil {
+		wc, werr := weather.New(weather.Options{Latitude: w.Latitude, Longitude: w.Longitude, Label: w.Label, Unit: w.Unit})
+		if werr != nil {
+			log.Error("weather could not be built; weather stays unavailable", "err", werr)
+		} else {
+			srvAPI.SetWeather(wc)
+		}
 	}
 	// Focus Log sync is OFF until the operator explicitly provisions a Focus Log
 	// calendar id. Without an explicit id, no Focus Log calendar is created and

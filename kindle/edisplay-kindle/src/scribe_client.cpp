@@ -312,6 +312,10 @@ struct DashboardState {
   std::string weatherLocation;
   double weatherTemperature = 0;
   std::string weatherUnit = "F";
+  std::string weatherCondition;
+  double weatherHigh = 0;
+  double weatherLow = 0;
+  bool weatherHasRange = false;
   bool pictureAvailable = false;
   std::string pictureUrl;
   std::string error;
@@ -446,6 +450,10 @@ void parseWeatherPicture(cJSON* root, DashboardState* state) {
       state->weatherTemperature = jsonDouble(weather, "temperature", 0);
       state->weatherUnit = jsonString(weather, "unit");
       if (state->weatherUnit.empty()) state->weatherUnit = "F";
+      state->weatherCondition = jsonString(weather, "condition");
+      state->weatherHigh = jsonDouble(weather, "high", 0);
+      state->weatherLow = jsonDouble(weather, "low", 0);
+      state->weatherHasRange = state->weatherHigh != 0 || state->weatherLow != 0;
     }
   }
   cJSON* picture = cJSON_GetObjectItem(root, "picture");
@@ -2463,8 +2471,14 @@ class ScribeApp {
     if (state_.weatherAvailable) {
       char temp[32];
       std::snprintf(temp, sizeof(temp), "%.0f\u00B0%s", state_.weatherTemperature, state_.weatherUnit.c_str());
-      placeText(page_, temp, 130, 320, 260, 80, 52, true);
-      placeText(page_, state_.weatherLocation, 110, 450, 300, 40, 22, false, kMuted);
+      placeText(page_, state_.weatherLocation, 112, 312, 290, 34, 24, true, kMuted);
+      placeText(page_, temp, 112, 352, 290, 80, 62, true);
+      placeText(page_, state_.weatherCondition, 112, 436, 290, 32, 26);
+      if (state_.weatherHasRange) {
+        char range[48];
+        std::snprintf(range, sizeof(range), "H %.0f\u00B0  L %.0f\u00B0", state_.weatherHigh, state_.weatherLow);
+        placeText(page_, range, 112, 470, 290, 32, 24, false, kMuted);
+      }
     } else {
       placeText(page_, "Weather unavailable", 110, 390, 300, 40, 22, false, kMuted);
     }

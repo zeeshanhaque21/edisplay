@@ -73,6 +73,9 @@ type Interactive struct {
 	// FocusMinutes and BreakMinutes seed the default session durations.
 	FocusMinutes int `yaml:"focus_minutes"`
 	BreakMinutes int `yaml:"break_minutes"`
+	// Weather enables the dashboard weather box. It stays unavailable until a
+	// location is configured; no location is ever assumed.
+	Weather *WeatherConf `yaml:"weather"`
 	// Timezone is the IANA zone used for all tracker local-date semantics. It
 	// must be a real resolvable zone when interactive is enabled; the server
 	// time.Local is never used for interactive devices because local-date
@@ -82,6 +85,14 @@ type Interactive struct {
 	// Loc is the resolved timezone location. It is set during validation and is
 	// never serialized.
 	Loc *time.Location `yaml:"-"`
+}
+
+// WeatherConf places the weather box. Unit is "F" (default) or "C".
+type WeatherConf struct {
+	Latitude  float64 `yaml:"latitude"`
+	Longitude float64 `yaml:"longitude"`
+	Label     string  `yaml:"label"`
+	Unit      string  `yaml:"unit"`
 }
 
 // TrackerConf names one tracker. InitialDays is nil until the user confirms
@@ -381,6 +392,14 @@ func (c *Config) validateInteractive() error {
 		// Local wall-clock time only; a timezone is implied by the server config.
 		if _, err := time.Parse("15:04", in.PromptTime); err != nil {
 			return fmt.Errorf("interactive.tracker_prompt_time must be HH:MM: %w", err)
+		}
+	}
+	if w := in.Weather; w != nil {
+		if w.Latitude < -90 || w.Latitude > 90 || w.Longitude < -180 || w.Longitude > 180 {
+			return errors.New("interactive.weather: latitude/longitude out of range")
+		}
+		if w.Unit != "" && w.Unit != "F" && w.Unit != "C" {
+			return errors.New("interactive.weather.unit must be F or C")
 		}
 	}
 	tseen := map[string]bool{}

@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -182,5 +183,28 @@ func TestDashboardSectionsAreHonest(t *testing.T) {
 		if sec == nil || sec["status"] != dashboard.StatusUnavailable {
 			t.Fatalf("%s = %v, want unavailable", k, dash2[k])
 		}
+	}
+}
+
+type fakeWeather struct{ err error }
+
+func (f fakeWeather) Read(context.Context) (any, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	return map[string]any{"status": dashboard.StatusOK, "location": "Chatsworth", "temperature": 72.0, "unit": "F"}, nil
+}
+
+func TestDashboardWeatherProvider(t *testing.T) {
+	e := setupPrompt(t, nil)
+	e.api.SetWeather(fakeWeather{})
+	_, dash := e.req(t, "GET", "/api/dashboard", "scribe-key-123456", "")
+	if sec, _ := dash["weather"].(map[string]any); sec == nil || sec["status"] != dashboard.StatusOK || sec["location"] != "Chatsworth" {
+		t.Fatalf("live weather = %v", dash["weather"])
+	}
+	e.api.SetWeather(fakeWeather{err: errors.New("down")})
+	_, dash = e.req(t, "GET", "/api/dashboard", "scribe-key-123456", "")
+	if sec, _ := dash["weather"].(map[string]any); sec == nil || sec["status"] != dashboard.StatusUnavailable {
+		t.Fatalf("failing weather = %v, want unavailable", dash["weather"])
 	}
 }

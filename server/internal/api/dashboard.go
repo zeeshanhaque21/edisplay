@@ -40,6 +40,10 @@ type (
 		// DeleteEvent deletes one occurrence guarded by the supplied ETag.
 		DeleteEvent(ctx context.Context, calendarID, eventID, etag string) error
 	}
+	// WeatherProvider reads current conditions for the configured location.
+	WeatherProvider interface {
+		Read(ctx context.Context) (any, error)
+	}
 	// ThermostatProvider reads and applies the allowlisted climate entity.
 	ThermostatProvider interface {
 		Read(ctx context.Context) (any, error)
@@ -75,6 +79,7 @@ type ThermostatWrite struct {
 type dashProvider struct {
 	cal CalendarProvider
 	th  ThermostatProvider
+	wx  WeatherProvider
 }
 
 // dashStores lazily opens one durable store per interactive device.
@@ -155,6 +160,42 @@ func (s *Server) SetProviders(cal CalendarProvider, th ThermostatProvider) {
 	}
 	s.prov.cal = cal
 	s.prov.th = th
+}
+
+// SetWeather injects the optional weather provider; nil keeps weather in its
+// explicit unavailable state. Like SetProviders it is a startup-time seam.
+func (s *Server) SetWeather(wx WeatherProvider) {
+	s.provMu.Lock()
+	defer s.provMu.Unlock()
+	if s.prov == nil {
+		s.prov = &dashProvider{}
+	}
+	s.prov.wx = wx
+}
+
+func (s *Server) weatherProvider() WeatherProvider {
+	s.provMu.RLock()
+	defer s.provMu.RUnlock()
+	if s.prov == nil {
+		return nil
+	}
+	return s.prov.wx
+}
+
+// weatherSection reads the weather provider for the dashboard GET and degrades
+// to the explicit unavailable state on any failure.
+func (s *Server) weatherSection() any {
+	wx := s.weatherProvider()
+	if wx == nil {
+		return unavailableState("weather")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
+	defer cancel()
+	v, err := wx.Read(ctx)
+	if err != nil || v == nil {
+		return map[string]any{"status": dashboard.StatusUnavailable, "reason": "Weather is temporarily unavailable."}
+	}
+	return v
 }
 
 // calendarProvider returns the injected calendar provider, or nil when none is
@@ -359,7 +400,7 @@ func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 	}
 	weather := any(snap.Weather)
 	if weather == nil {
-		weather = unavailableState("weather")
+		weather = s.weatherSection()
 	}
 	pic := any(snap.Picture)
 	if pic == nil {
