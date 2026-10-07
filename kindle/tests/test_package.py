@@ -22,7 +22,8 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(menu.attrib["type"], "json")
         contents = json.loads((APP / menu.text).read_text())
         self.assertTrue(contents["items"], "KUAL menu must not be empty")
-        for item in contents["items"]:
+        self.assertEqual(contents["items"][0]["name"], "edisplay Kindle")
+        for item in contents["items"][0]["items"]:
             self.assertTrue(item["action"].split())
             self.assertTrue(self._script(item["action"]).is_file(),
                             f"missing script for action: {item['action']}")
@@ -33,7 +34,7 @@ class PackageTest(unittest.TestCase):
         # explicit mode flag so no label implies the dashboard while launching
         # the image client.
         contents = json.loads((APP / "menu.json").read_text())
-        items = {item["name"]: item["action"] for item in contents["items"]}
+        items = {item["name"]: item["action"] for item in contents["items"][0]["items"]}
         dashboard = [a for n, a in items.items() if "dashboard" in a]
         image = [a for n, a in items.items() if "--image" in a]
         self.assertTrue(dashboard, "menu must expose a dashboard entry with an explicit flag")

@@ -1,14 +1,19 @@
 {
   "items": [
     {
-      "name": "Calendar + Pomodoro (dashboard)",
-      "action": "sh ./bin/launch.sh --dashboard",
-      "exitmenu": true
-    },
-    {
-      "name": "edisplay image viewer",
-      "action": "sh ./bin/launch.sh --image",
-      "exitmenu": true
+      "name": "edisplay Kindle",
+      "items": [
+        {
+          "name": "Calendar + Pomodoro (dashboard)",
+          "action": "sh ./bin/launch.sh --dashboard",
+          "exitmenu": true
+        },
+        {
+          "name": "edisplay image viewer",
+          "action": "sh ./bin/launch.sh --image",
+          "exitmenu": true
+        }
+      ]
     }
   ]
 }

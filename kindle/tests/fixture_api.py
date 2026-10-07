@@ -69,7 +69,7 @@ def dashboard_state():
         if record["body"].get("action") == "start":
             started_name = record["body"].get("name")
     return {
-        "revision": str(REVISION["value"]),
+        "revision": REVISION["value"],
         "server_time": server_time,
         "timezone": "America/Los_Angeles",
         "timer": {

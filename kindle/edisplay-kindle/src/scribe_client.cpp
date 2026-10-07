@@ -442,7 +442,16 @@ DashboardState parseDashboard(const std::string& json) {
     state.error = "Invalid dashboard response.";
     return state;
   }
-  state.revision = jsonString(root, "revision");
+  cJSON* revision = cJSON_GetObjectItem(root, "revision");
+  if (revision && (revision->type & 0xff) == cJSON_Number &&
+      revision->valuedouble >= 0 && revision->valuedouble <= 9007199254740991.0 &&
+      std::floor(revision->valuedouble) == revision->valuedouble) {
+    char value[32];
+    std::snprintf(value, sizeof(value), "%.0f", revision->valuedouble);
+    state.revision = value;
+  } else {
+    state.error = "Invalid dashboard revision.";
+  }
   state.serverTime = jsonString(root, "server_time");
   const std::string timezone = jsonString(root, "timezone");
   if (!timezone.empty()) state.timezone = timezone;
@@ -1352,10 +1361,11 @@ class ScribeApp {
     presenter_ = gtk_image_new();
     gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
     gtk_container_add(GTK_CONTAINER(window_), presenter_);
-    // Real pointer input lands on the presenter; route it into the logical tree.
-    gtk_widget_add_events(presenter_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
-    g_signal_connect(presenter_, "button-press-event", G_CALLBACK(onPresenterPress), this);
-    g_signal_connect(presenter_, "button-release-event", G_CALLBACK(onPresenterRelease), this);
+    gtk_widget_show(presenter_);
+    // GtkImage is windowless: receive real pointer events on its owning window.
+    gtk_widget_add_events(window_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    g_signal_connect(window_, "button-press-event", G_CALLBACK(onPresenterPress), this);
+    g_signal_connect(window_, "button-release-event", G_CALLBACK(onPresenterRelease), this);
     // Show the logical tree once so every widget is realized and allocated
     // offscreen before the first repaint reads its pixbuf.
     gtk_widget_show(overlay_);
@@ -2367,7 +2377,7 @@ class ScribeApp {
   // --- timer actions -------------------------------------------------------
 
   std::string mutationEnvelope(const std::string& action) {
-    return "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("revision", state_.revision) +
+    return "{" + jsonPair("request_id", nextRequestId()) + ",\"revision\":" + (state_.revision.empty() ? "0" : state_.revision) +
            "," + jsonPair("action", action) + "}";
   }
 
@@ -2384,7 +2394,7 @@ class ScribeApp {
     // the user actually chose (BLOCKING-C1), not a hardcoded default.
     const std::string name = sessionName_.empty() ? "Focus" : sessionName_;
     std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
-        jsonPair("revision", state_.revision) + "," + jsonPair("action", "start") + "," +
+        "\"revision\":" + (state_.revision.empty() ? "0" : state_.revision) + "," + jsonPair("action", "start") + "," +
         jsonPair("name", name) + "}";
     startedName_ = name;
     sendAction("POST", "/dashboard/timer", body, "start timer");
@@ -2416,7 +2426,7 @@ class ScribeApp {
     std::snprintf(focus, sizeof(focus), "%ld", focusMinutes);
     std::snprintf(brk, sizeof(brk), "%ld", breakMinutes);
     const std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
-        jsonPair("revision", state_.revision) + "," + jsonPair("action", "settings") + "," +
+        "\"revision\":" + (state_.revision.empty() ? "0" : state_.revision) + "," + jsonPair("action", "settings") + "," +
         jsonPair("name", name) + "," + jsonPair("phase", phase) + "," +
         "\"focus_minutes\":" + std::string(focus) + "," +
         "\"break_minutes\":" + std::string(brk) + "}";

@@ -115,7 +115,12 @@ func LoadCalendarCredentials(ctx context.Context, opt CredentialOptions) (*calen
 	var src oauth2.TokenSource
 	if opt.ClientID != "" && opt.ClientSecret != "" && tf.RefreshToken != "" {
 		cfg := &oauth2.Config{ClientID: opt.ClientID, ClientSecret: opt.ClientSecret, Endpoint: googleTokenEndpoint}
-		src = cfg.TokenSource(context.WithValue(ctx, oauth2.HTTPClient, base), tok)
+		// Refresh outlives startup validation; wireScribe cancels its load context.
+		refreshClient := *base
+		if refreshClient.Timeout == 0 {
+			refreshClient.Timeout = 15 * time.Second
+		}
+		src = cfg.TokenSource(context.WithValue(context.WithoutCancel(ctx), oauth2.HTTPClient, &refreshClient), tok)
 	} else {
 		// No refresh client configured: the loaded access token is used as-is
 		// until it expires. This still fails closed at request time.
