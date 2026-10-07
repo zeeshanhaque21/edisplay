@@ -2091,11 +2091,14 @@ class ScribeApp {
                     kFocusX, columnTop + 60);
     }
 
-    // Clock rail (the "now" marker) sits between the two columns.
+    // Clock rail (the "now" marker) sits between the two columns, on the same
+    // time baseline as the cards: the rail's internal ticks are relative to the
+    // timeline top (0..kTimelineHeight), so the rail container must start at
+    // kTimelineTop, not the column header top.
     GtkWidget* rail = gtk_vbox_new(FALSE, 0);
     gtk_widget_set_size_request(rail, 120, -1);
     gtk_box_pack_start(GTK_BOX(rail), buildClockMarker(), FALSE, FALSE, 0);
-    gtk_fixed_put(GTK_FIXED(area), rail, kTimelineX - 60, columnTop);
+    gtk_fixed_put(GTK_FIXED(area), rail, kTimelineX - 60, kTimelineTop);
 
     // Agenda column: same time scale, lanes prevent overlap, all-day events
     // pin to the top of the column.
