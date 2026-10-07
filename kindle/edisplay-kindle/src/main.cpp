@@ -210,8 +210,10 @@ class App {
 
     const std::string filename = jsonString(response, "filename");
     const std::string imageUrl = jsonString(response, "image_url");
+    // The server's filename is the frame hash and carries no extension, so do
+    // not require a dot. safeToken already bounds and constrains the charset,
+    // and the local cache path appends its own .png suffix.
     if (!safeToken(filename) || filename == "." || filename == ".." ||
-        filename.find('.') == std::string::npos ||
         imageUrl.empty() || !(hasPrefix(imageUrl, "http://") || hasPrefix(imageUrl, "https://"))) {
       showDashboard("Server response missing image.");
       return;
@@ -424,9 +426,11 @@ class App {
 int scribe_client_main(int argc, char** argv);
 
 int main(int argc, char** argv) {
-  // Opt-in dispatch: `interactive=1` in config.ini or --interactive selects the
-  // native dashboard from scribe_client.cpp; otherwise the image client runs
-  // exactly as before.
+  // Opt-in dispatch: `--dashboard`/`--interactive` on the command line, or
+  // `interactive=1` in config.ini, selects the native Calendar + Pomodoro
+  // dashboard from scribe_client.cpp; otherwise the image client runs exactly
+  // as before. The dashboard reads config.dashboard.ini when present so it
+  // never rewrites the image client's config.ini.
   std::string executablePath = argc > 0 && argv[0] ? argv[0] : ".";
   size_t slashPos = executablePath.find_last_of('/');
   std::string binDir = slashPos == std::string::npos ? "." : executablePath.substr(0, slashPos);
@@ -435,7 +439,7 @@ int main(int argc, char** argv) {
 
   bool interactive = false;
   for (int i = 1; i < argc; ++i) {
-    if (std::string(argv[i]) == "--interactive") interactive = true;
+    if (std::string(argv[i]) == "--interactive" || std::string(argv[i]) == "--dashboard") interactive = true;
   }
   if (!interactive) {
     std::ifstream configStream((rootDir + "/config.ini").c_str());

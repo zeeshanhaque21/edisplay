@@ -157,6 +157,13 @@ struct Settings {
   bool interactive = false;
 };
 
+// Client-side length caps so a stray paste cannot grow the persisted config or
+// a request field without bound. Mirrors the entry caps in the settings page.
+const int kMaxUrlLength = 300;
+const int kMaxIdLength = 128;
+const int kMaxTokenLength = 256;
+const int kMaxNameLength = 120;
+
 Settings loadSettings(const std::string& path) {
   Settings settings;
   settings.baseUrl = "http://edisplay.local:8080/api";
@@ -185,8 +192,19 @@ Settings loadSettings(const std::string& path) {
 bool configWantsInteractive(int argc, char** argv, const std::string& root) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--interactive") == 0) return true;
+    if (std::strcmp(argv[i], "--dashboard") == 0) return true;
   }
   return loadSettings(root + "/config.ini").interactive;
+}
+
+// The dashboard keeps its own config file so that selecting the interactive
+// front-end never rewrites the image client's `config.ini` (which stores the
+// legacy `api_key` key). `config.dashboard.ini` is used when present; the
+// shared `config.ini` remains the fallback so existing devices keep working.
+std::string dashboardConfigPath(const std::string& root) {
+  const std::string dedicated = root + "/config.dashboard.ini";
+  if (fileExists(dedicated)) return dedicated;
+  return root + "/config.ini";
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,7 +1329,7 @@ class TouchKeyboard {
 class ScribeApp {
  public:
   ScribeApp(const std::string& root, GtkWidget* window)
-      : root_(root), window_(window), overlay_(NULL), settingsPath_(root + "/config.ini"),
+      : root_(root), window_(window), overlay_(NULL), settingsPath_(dashboardConfigPath(root)),
         dataPath_(root + "/data"),
         settings_(loadSettings(settingsPath_)), http_(dataPath_),
         page_(NULL), contentBox_(NULL), timerLabel_(NULL), clockLabel_(NULL), statusLabel_(NULL),
@@ -2710,6 +2728,11 @@ class ScribeApp {
     baseEntry_ = addEntry(page, "API URL", settings_.baseUrl);
     deviceEntry_ = addEntry(page, "Device ID", settings_.deviceId);
     tokenEntry_ = addEntry(page, "Access token", settings_.accessToken);
+    // LOW-C11: bound every persisted field so a stray paste cannot grow the
+    // config or a request header without limit.
+    gtk_entry_set_max_length(GTK_ENTRY(baseEntry_), kMaxUrlLength);
+    gtk_entry_set_max_length(GTK_ENTRY(deviceEntry_), kMaxIdLength);
+    gtk_entry_set_max_length(GTK_ENTRY(tokenEntry_), kMaxTokenLength);
     gtk_entry_set_visibility(GTK_ENTRY(tokenEntry_), FALSE);
     GtkWidget* actions = gtk_hbox_new(FALSE, 16);
     addButton(actions, "Save", &ScribeApp::saveSettingsPage, 200);
@@ -2724,8 +2747,12 @@ class ScribeApp {
     settings_.baseUrl = trim(gtk_entry_get_text(GTK_ENTRY(baseEntry_)));
     settings_.deviceId = trim(gtk_entry_get_text(GTK_ENTRY(deviceEntry_)));
     settings_.accessToken = trim(gtk_entry_get_text(GTK_ENTRY(tokenEntry_)));
+    // Persist both key names: the dashboard reads `access_token`, the image
+    // client reads `api_key`. Writing both keeps one config file usable by
+    // either front-end without clobbering the other's expected key.
     const std::string contents = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
-        "\naccess_token=" + settings_.accessToken + "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
+        "\naccess_token=" + settings_.accessToken + "\napi_key=" + settings_.accessToken +
+        "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
     if (!writeFile(settingsPath_, contents)) {
       setStatus("Cannot save settings.");
       return;
