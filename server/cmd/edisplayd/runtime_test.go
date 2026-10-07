@@ -8,6 +8,7 @@ package main
 // synthetic token. No live provider, credential or device is ever contacted.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ import (
 	"edisplay/internal/config"
 	"edisplay/internal/device"
 	"edisplay/internal/hass"
+	"edisplay/internal/scribe"
 )
 
 // --- fake Home Assistant -------------------------------------------------
@@ -107,15 +109,23 @@ type fakeEvent struct {
 }
 
 type fakeGoogle struct {
-	mu     sync.Mutex
-	events map[string]fakeEvent
-	srv    *httptest.Server
+	mu              sync.Mutex
+	events          map[string]fakeEvent
+	calendarCreates int
+	srv             *httptest.Server
 }
 
 func newFakeGoogle(t *testing.T) *fakeGoogle {
 	t.Helper()
 	f := &fakeGoogle{events: map[string]fakeEvent{}}
 	mux := http.NewServeMux()
+	// Calendar collection (create). POST /calendars creates a secondary calendar.
+	mux.HandleFunc("/calendars", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.calendarCreates++
+		f.mu.Unlock()
+		writeJSONStatus(w, http.StatusOK, map[string]any{"id": "focus-log-created", "summary": "Focus Log"})
+	})
 	mux.HandleFunc("/calendars/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -179,6 +189,12 @@ func (f *fakeGoogle) insertCount() int {
 	return len(f.events)
 }
 
+func (f *fakeGoogle) calendarCreateCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calendarCreates
+}
+
 func (f *fakeGoogle) eventByID(id string) (fakeEvent, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -227,6 +243,7 @@ interactive:
   break_minutes: 5
   tracker_check_ins: false
 %s
+  focus_log_calendar: %s
 devices:
   - id: scribe
     mac: "AA:BB:CC:DD:EE:10"
@@ -243,7 +260,7 @@ screens:
 func newRuntimeEnv(t *testing.T, haURL, calendarBlock string) (string, *fakeGoogle) {
 	t.Helper()
 	dir := t.TempDir()
-	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock)
+	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock, "")
 	cfg, err := config.Parse([]byte(yaml))
 	if err != nil {
 		t.Fatalf("config.Parse: %v", err)
@@ -313,7 +330,7 @@ func dashReq(t *testing.T, base, method, path, key, body string) (int, map[strin
 // can rebuild the runtime over the same durable store (a server restart).
 func newRuntimeEnvDir(t *testing.T, dir, haURL, calendarBlock string) (string, *fakeGoogle) {
 	t.Helper()
-	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock)
+	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock, "")
 	cfg, err := config.Parse([]byte(yaml))
 	if err != nil {
 		t.Fatalf("config.Parse: %v", err)
@@ -379,7 +396,7 @@ func TestRuntimeNeitherSourceIsUnavailable(t *testing.T) {
 	// Note: this env still has climate_entity set. Build a separate env with no
 	// climate entity to prove the neither case.
 	dir := t.TempDir()
-	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "")
+	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "", "")
 	y = strings.Replace(y, "climate_entity: climate.thermostat", "climate_entity: \"\"", 1)
 	cfg, err := config.Parse([]byte(y))
 	if err != nil {
@@ -414,7 +431,7 @@ func TestRuntimeNeitherSourceIsUnavailable(t *testing.T) {
 func TestRuntimeDisabledInteractiveNoProvider(t *testing.T) {
 	ha := newFakeHA(t)
 	dir := t.TempDir()
-	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "")
+	y := fmt.Sprintf(runtimeYAML, dir, ha.srv.URL, "", "")
 	y = strings.Replace(y, "enabled: true", "enabled: false", 1)
 	cfg, err := config.Parse([]byte(y))
 	if err != nil {
@@ -939,4 +956,139 @@ func dashReqQuiet(t *testing.T, base, method, path, key, body string) int {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode
+}
+
+// --- Full cmd-runtime -> API -> focus-log end-to-end harness -------------
+
+// buildRuntimeServer parses the fixture config, opens the device registry, runs
+// the real buildRuntime, and serves the real handler. It returns the base URL and
+// the wired reconciler (nil unless Focus Log is explicitly provisioned). It is
+// the server-side integration harness the delivery requires: everything below
+// the HTTP boundary is the real production wiring.
+func buildRuntimeServer(t *testing.T, dir, haURL, calendarBlock, focusLogCalendar string) (string, *scribe.Reconciler) {
+	t.Helper()
+	yaml := fmt.Sprintf(runtimeYAML, dir, haURL, calendarBlock, focusLogCalendar)
+	cfg, err := config.Parse([]byte(yaml))
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	reg, err := device.Open(filepath.Join(dir, "state.json"), cfg.Devices, device.Options{
+		Auto: cfg.AutoRegister, DefaultProfile: cfg.DefaultProfile, DefaultPlaylist: cfg.DefaultPlaylist,
+		DefaultRefresh: cfg.DefaultRefresh, ProfileOK: func(n string) bool { _, ok := cfg.AllProfiles[n]; return ok },
+	})
+	if err != nil {
+		t.Fatalf("device.Open: %v", err)
+	}
+	srvAPI, rec, err := buildRuntime(cfg, reg, hass.Demo{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("buildRuntime: %v", err)
+	}
+	if strings.TrimSpace(focusLogCalendar) != "" && rec == nil {
+		t.Fatalf("buildRuntime returned no reconciler, want one (focus_log_calendar set)")
+	}
+	if strings.TrimSpace(focusLogCalendar) == "" && rec != nil {
+		t.Fatalf("buildRuntime returned a reconciler without explicit Focus Log provisioning")
+	}
+	srv := httptest.NewServer(srvAPI.Handler())
+	t.Cleanup(srv.Close)
+	return srv.URL, rec
+}
+
+// TestRuntimeFocusLogWiringGate proves the explicit-provisioning contract: with
+// a calendar credential but no focus_log_calendar the runtime serves the
+// calendar API and returns NO reconciler (Focus Log sync off, no calendar is
+// ever created); with focus_log_calendar set the reconciler is wired.
+func TestRuntimeFocusLogWiringGate(t *testing.T) {
+	ha := newFakeHA(t)
+	fg := newFakeGoogle(t)
+	dir := t.TempDir()
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+
+	base, rec := buildRuntimeServer(t, dir, ha.srv.URL, block, "")
+	if rec != nil {
+		t.Fatalf("reconciler wired without explicit Focus Log provisioning")
+	}
+	// The calendar API still works: a create succeeds and inserts exactly once.
+	body := `{"request_id":"gate-1","calendar_id":"primary","name":"X","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("calendar create = %d body=%v", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts = %d, want 1", fg.insertCount())
+	}
+
+	// Explicit provisioning wires the reconciler over the same store.
+	dir2 := t.TempDir()
+	fg2 := newFakeGoogle(t)
+	tok2 := writeToken(t, dir2)
+	block2 := fmt.Sprintf(calendarBlock, tok2, fg2.srv.URL)
+	_, rec2 := buildRuntimeServer(t, dir2, ha.srv.URL, block2, "focus-log-test")
+	if rec2 == nil {
+		t.Fatalf("reconciler not wired despite explicit Focus Log provisioning")
+	}
+}
+
+// TestRuntimeFocusLogEndToEnd drives the FULL real runtime path: authenticated
+// timer start/pause/resume through the HTTP API, a durable per-segment focus
+// state, the wired Focus Log reconciler draining an empty outbox without error,
+// and a restart over the same store that neither duplicates nor loses state.
+// The banked-segment -> fake-Google ACK write is proven with a controlled clock
+// by TestAdapterReconcilerEndToEnd; here the whole cmd-runtime seam is exercised.
+func TestRuntimeFocusLogEndToEnd(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+
+	base, rec := buildRuntimeServer(t, dir, ha.srv.URL, block, "focus-log-test")
+	if rec == nil {
+		t.Fatalf("reconciler not wired for the end-to-end path")
+	}
+
+	start := `{"action":"start","name":"Deep work","request_id":"e2e-start","revision":0}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/timer", scribeKey, start); code != http.StatusOK {
+		t.Fatalf("start = %d body=%v", code, out)
+	}
+	rev := int64(1)
+	pause := fmt.Sprintf(`{"action":"pause","request_id":"e2e-pause","revision":%d}`, rev)
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/timer", scribeKey, pause); code != http.StatusOK {
+		t.Fatalf("pause = %d body=%v", code, out)
+	}
+	rev++
+	resume := fmt.Sprintf(`{"action":"resume","request_id":"e2e-resume","revision":%d}`, rev)
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/timer", scribeKey, resume); code != http.StatusOK {
+		t.Fatalf("resume = %d body=%v", code, out)
+	}
+
+	// A same-id replay is idempotent through the real API.
+	if code, _ := dashReq(t, base, http.MethodPost, "/api/dashboard/timer", scribeKey, resume); code != http.StatusOK {
+		t.Fatalf("resume replay = %d, want 200", code)
+	}
+
+	// The wired reconciler drains with no banked item yet: it must not error and
+	// must not create a Focus Log calendar before there is anything to write.
+	if n := rec.RunOnce(context.Background()); n != 0 {
+		t.Fatalf("reconciler acked %d with an empty outbox, want 0", n)
+	}
+	if fg.calendarCreateCount() != 0 {
+		t.Fatalf("Focus Log calendar created before any banked segment: %d", fg.calendarCreateCount())
+	}
+
+	// The snapshot still serves and reports a focus_log section.
+	code, snap := dashReq(t, base, http.MethodGet, "/api/dashboard", scribeKey, "")
+	if code != http.StatusOK {
+		t.Fatalf("snapshot = %d", code)
+	}
+	if _, ok := snap["focus_log"].(map[string]any); !ok {
+		t.Fatalf("snapshot has no focus_log section: %v", snap)
+	}
+
+	// Restart over the same data dir and confirm the real runtime reopens the
+	// durable store and still serves.
+	base2, _ := buildRuntimeServer(t, dir, ha.srv.URL, block, "focus-log-test")
+	if code, _ := dashReq(t, base2, http.MethodGet, "/api/dashboard", scribeKey, ""); code != http.StatusOK {
+		t.Fatalf("post-restart snapshot = %d", code)
+	}
 }

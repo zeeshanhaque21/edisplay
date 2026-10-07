@@ -272,10 +272,20 @@ func wireScribe(log *slog.Logger, cfg *config.Config, srvAPI *api.Server) *scrib
 	if calProvider != nil || thProvider != nil {
 		srvAPI.SetProviders(calProvider, thProvider)
 	}
+	// Focus Log sync is OFF until the operator explicitly provisions a Focus Log
+	// calendar id. Without an explicit id, no Focus Log calendar is created and
+	// nothing is written, so the device beta cannot write user-visible Calendar
+	// state before the operator opts in. Persistent local Pomodoro recording
+	// continues regardless; only the remote Focus Log write is gated.
+	if in.FocusLogCalendar == "" {
+		log.Info("focus log sync off; set interactive.focus_log_calendar to provision it")
+		return nil
+	}
 	if focus == nil {
 		// No focus writer means nothing to drain; the reconciler is not started.
 		return nil
 	}
+	focus.SetCalendarID(in.FocusLogCalendar)
 	rec, err := scribe.NewReconciler(srvAPI, focus, scribe.ReconcilerOptions{Log: log})
 	if err != nil {
 		log.Error("focus reconciler could not be built; Focus Log sync stays off", "err", err)
