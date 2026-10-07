@@ -7,6 +7,7 @@ data/
 
 # build output
 server/bin/
+server/build-beta/
 firmware/.pio/
 firmware/include/secrets.h
 *.bin

@@ -75,6 +75,16 @@ func NewFocusLog(c *Client) *FocusLog { return &FocusLog{c: c} }
 // CalendarID returns the resolved Focus Log calendar ID, empty before Ensure.
 func (f *FocusLog) CalendarID() string { return f.calendarID }
 
+// SetCalendarID pins the Focus Log to an operator-provisioned calendar id. It is
+// the explicit-provisioning gate: when the operator names the calendar, the
+// Focus Log writes only there and never creates a new one. An empty id is a
+// no-op, so the discovery path in Ensure is preserved when nothing is pinned.
+func (f *FocusLog) SetCalendarID(id string) {
+	if strings.TrimSpace(id) != "" {
+		f.calendarID = id
+	}
+}
+
 // Ensure finds or creates the single dedicated Focus Log calendar without
 // duplicating it on repeated setup.
 //
