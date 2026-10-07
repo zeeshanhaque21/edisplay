@@ -103,7 +103,7 @@ func TestProviderRoutesRejectDisallowedCalendar(t *testing.T) {
 	e := setupPrompt(t, fp)
 	// A calendar off the allowlist: 403 before any provider call.
 	if code, _ := e.req(t, "POST", "/api/dashboard/calendar/events", "scribe-key-123456",
-		`{"calendar_id":"not-allowed","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z"}`); code != 403 {
+		`{"calendar_id":"not-allowed","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","request_id":"dis-1"}`); code != 403 {
 		t.Fatalf("disallowed calendar = %d, want 403", code)
 	}
 	if fp.createCalls != 0 {
@@ -111,7 +111,7 @@ func TestProviderRoutesRejectDisallowedCalendar(t *testing.T) {
 	}
 	// Allowed on the list but provider-level forbidden (role=reader): 403.
 	if code, _ := e.req(t, "POST", "/api/dashboard/calendar/events", "scribe-key-123456",
-		`{"calendar_id":"layla","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z"}`); code != 403 {
+		`{"calendar_id":"layla","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","request_id":"dis-2"}`); code != 403 {
 		t.Fatalf("provider-forbidden calendar = %d, want 403", code)
 	}
 }
@@ -127,17 +127,17 @@ func TestProviderRoutesETagDiscipline(t *testing.T) {
 	}
 	// Update without an ETag is a 400 before any provider call.
 	if code, _ := e.req(t, "PATCH", "/api/dashboard/calendar/events/evt-1", "scribe-key-123456",
-		`{"calendar_id":"primary","name":"M2","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z"}`); code != 400 {
+		`{"calendar_id":"primary","name":"M2","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","request_id":"e1"}`); code != 400 {
 		t.Fatalf("etag-less update = %d, want 400", code)
 	}
 	// Delete without If-Match is a 400.
-	if code, _ := e.req(t, "DELETE", "/api/dashboard/calendar/events/evt-1?calendar_id=primary", "scribe-key-123456", ""); code != 400 {
+	if code, _ := e.req(t, "DELETE", "/api/dashboard/calendar/events/evt-1?calendar_id=primary&request_id=d1", "scribe-key-123456", ""); code != 400 {
 		t.Fatalf("etag-less delete = %d, want 400", code)
 	}
 	// A provider conflict surfaces as 409.
 	fp.conflict = true
 	if code, _ := e.req(t, "PATCH", "/api/dashboard/calendar/events/evt-1", "scribe-key-123456",
-		`{"calendar_id":"primary","name":"M2","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","etag":"stale"}`); code != 409 {
+		`{"calendar_id":"primary","name":"M2","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","etag":"stale","request_id":"c1"}`); code != 409 {
 		t.Fatalf("conflict update = %d, want 409", code)
 	}
 }

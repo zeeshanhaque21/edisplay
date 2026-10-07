@@ -17,13 +17,16 @@ import (
 
 // RequiredCalendarScopes is the exact scope set the runtime calendar credential
 // must carry. It mirrors the operator helper (calendar-auth): manage events on
-// owned calendars, read the calendar list and roles, and create/use the app's
-// own Focus Log calendar. A token that is missing any of these is refused at
-// load time rather than failing on a later request.
+// owned calendars, read the calendar list and roles, create/use the app's own
+// Focus Log calendar, and read events on shared calendars the account can see
+// (calendar.events.readonly). A token that is missing any of these is refused at
+// load time rather than failing on a later request. The set stays Calendar-only:
+// no gmail, drive, userinfo or openid scope is ever required.
 var RequiredCalendarScopes = []string{
 	"https://www.googleapis.com/auth/calendar.events.owned",
 	"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 	"https://www.googleapis.com/auth/calendar.app.created",
+	"https://www.googleapis.com/auth/calendar.events.readonly",
 }
 
 // tokenFile is the operator-written Calendar-only credential the runtime loads.

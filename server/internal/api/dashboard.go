@@ -675,6 +675,9 @@ func (s *Server) calendarCreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "forbidden", "That calendar is not allowed.")
 		return
 	}
+	if !requireRequestID(w, req.RequestID) {
+		return
+	}
 	cw, err := writeRequestToCalendar(req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
@@ -731,6 +734,9 @@ func (s *Server) calendarUpdate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid", "An etag is required to update an event.")
 		return
 	}
+	if !requireRequestID(w, req.RequestID) {
+		return
+	}
 	cw, err := writeRequestToCalendar(req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
@@ -785,6 +791,9 @@ func (s *Server) calendarDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	eventID := r.PathValue("id")
 	reqID := r.URL.Query().Get("request_id")
+	if !requireRequestID(w, reqID) {
+		return
+	}
 	res, err := s.reserveOp(d.ID, "calendar.delete", calID+"/"+eventID, reqID,
 		hashOpPayload(calID, eventID, etag))
 	if err != nil {
@@ -831,6 +840,9 @@ func (s *Server) thermostatApply(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Mode == "" {
 		writeErr(w, http.StatusBadRequest, "invalid", "A mode is required.")
+		return
+	}
+	if !requireRequestID(w, req.RequestID) {
 		return
 	}
 	// Durable reservation before the physical HA write, so a retry after a lost
@@ -906,6 +918,25 @@ func parseEventBounds(start, end string, allDay bool) (time.Time, time.Time, err
 
 // --- durable provider-operation guard ---
 
+// requireRequestID enforces a bounded, non-empty request id for every external
+// mutation BEFORE any provider I/O. An absent, empty or whitespace-only id is
+// refused with 400 so the durable idempotency guard always has something to key
+// on; the server never synthesizes an id, because a server-made id would defeat
+// client-side retry identity and could turn a lost acknowledgment into a blind
+// repeat. Returns true when the id is present and the caller may continue.
+func requireRequestID(w http.ResponseWriter, requestID string) bool {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "invalid", "A non-empty request_id is required to change remote state.")
+		return false
+	}
+	if len(id) > 200 {
+		writeErr(w, http.StatusBadRequest, "invalid", "request_id is too long.")
+		return false
+	}
+	return true
+}
+
 // opResult is the outcome of reserving a provider operation before any remote
 // call. It is the durable idempotency guard for calendar writes and thermostat
 // applies, closing the false-success and blind-repeat gaps the review found.
@@ -917,20 +948,25 @@ type opResult struct {
 }
 
 // reserveOp reserves one provider operation for this device. The key binds the
-// device, the operation name, the target and the caller's request id so the same
-// request id cannot collide across devices or operation names. The fingerprint
-// binds the normalized payload so a reused key with a changed body is a
-// conflict. A caller that sends no request id has no durable guard (nothing to
-// key on), which preserves the plain create/update behavior.
+// device, the operation name and the caller's request id, so a request id is a
+// stable per-device, per-operation namespace: reusing it for ANY different
+// intent (a changed body OR a changed target) is a conflict, never a fresh
+// operation. The fingerprint binds the operation name, the target and the
+// normalized payload, so a reused id with a changed target or body is rejected
+// as a mismatch rather than silently reissued against a new key.
 //
 // It returns proceed=true only when the caller may make the remote call now. A
 // replay or in-flight decision is returned with proceed=false, and a conflict is
 // returned as an error the caller maps to 409.
+//
+// requestID MUST already be validated non-empty by the caller (requireRequestID);
+// an empty id here is a programming error, not a "no guard" path, and is refused
+// so a future caller cannot reintroduce the blind-repeat gap.
 func (s *Server) reserveOp(deviceID, op, target, requestID, payload string) (*opResult, error) {
 	if strings.TrimSpace(requestID) == "" {
-		return &opResult{proceed: true}, nil // no id to guard on
+		return nil, dashboard.ErrInvalid
 	}
-	key := deviceID + "\x00" + op + "\x00" + target + "\x00" + requestID
+	key := deviceID + "\x00" + op + "\x00" + requestID
 	sum := sha256.Sum256([]byte(op + "\x00" + target + "\x00" + requestID + "\x00" + payload))
 	fp := hex.EncodeToString(sum[:])
 

@@ -51,8 +51,10 @@ var googleEndpoint = oauth2.Endpoint{
 }
 
 // requiredScopes is the minimum scope set for the approved calendar features:
-// manage events on owned calendars, read the calendar list and its roles, and
-// create/use the app's own Focus Log calendar.
+// manage events on owned calendars, read the calendar list and its roles,
+// create/use the app's own Focus Log calendar, and read events on shared
+// calendars the account can see (calendar.events.readonly, so reader-only shared
+// calendars are readable). It mirrors the runtime's RequiredCalendarScopes.
 //
 // These are the ONLY scopes the helper ever requests. Account verification uses
 // the calendarList primary entry (see calendar.Client.AccountIdentity) rather
@@ -62,6 +64,7 @@ var requiredScopes = []string{
 	"https://www.googleapis.com/auth/calendar.events.owned",
 	"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
 	"https://www.googleapis.com/auth/calendar.app.created",
+	"https://www.googleapis.com/auth/calendar.events.readonly",
 }
 
 // tokenFile is the credential the helper persists for the server runtime.

@@ -222,7 +222,7 @@ interactive:
   devices: [scribe]
   timezone: UTC
   climate_entity: climate.thermostat
-  calendars: [primary]
+  calendars: [primary, work]
   focus_minutes: 25
   break_minutes: 5
   tracker_check_ins: false
@@ -272,7 +272,7 @@ func newRuntimeEnv(t *testing.T, haURL, calendarBlock string) (string, *fakeGoog
 func writeToken(t *testing.T, dir string) string {
 	t.Helper()
 	p := filepath.Join(dir, "calendar-token.json")
-	body := `{"access_token":"fake-access","refresh_token":"fake-refresh","token_type":"Bearer","expiry":"2999-01-01T00:00:00Z","scopes":["https://www.googleapis.com/auth/calendar.events.owned","https://www.googleapis.com/auth/calendar.calendarlist.readonly","https://www.googleapis.com/auth/calendar.app.created"]}`
+	body := `{"access_token":"fake-access","refresh_token":"fake-refresh","token_type":"Bearer","expiry":"2999-01-01T00:00:00Z","scopes":["https://www.googleapis.com/auth/calendar.events.owned","https://www.googleapis.com/auth/calendar.calendarlist.readonly","https://www.googleapis.com/auth/calendar.app.created","https://www.googleapis.com/auth/calendar.events.readonly"]}`
 	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
 		t.Fatalf("write token: %v", err)
 	}
@@ -662,4 +662,281 @@ func TestRuntimeThermostatInvalidModeNoWrite(t *testing.T) {
 	if ha.callsCount() != 0 {
 		t.Fatalf("HA calls for unsupported mode = %d, want 0", ha.callsCount())
 	}
+}
+
+// --- F2 rewrite: a changed calendar target with the SAME request_id is a
+// conflict, not a fresh operation. Before the fix the ledger key included the
+// calendar id, so a second calendar became a new key and returned 200 carrying
+// the FIRST calendar's event id after a second insert.
+
+// TestRuntimeCalendarCreateChangedTargetConflicts drives the real create route
+// twice with the same request_id but different calendar_id (both allowlisted).
+// The second call must be a 409 and must not insert a second event.
+func TestRuntimeCalendarCreateChangedTargetConflicts(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	body := `{"request_id":"xt-1","calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("first create = %d body=%v", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after first create = %d, want 1", fg.insertCount())
+	}
+	firstID, _ := out["id"].(string)
+
+	// Same request_id, DIFFERENT allowlisted calendar: the intent changes, so it
+	// must be a conflict, never a fresh key that inserts into the second calendar
+	// while echoing the first calendar's event id.
+	changedTarget := `{"request_id":"xt-1","calendar_id":"work","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	code, out = dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, changedTarget)
+	if code != http.StatusConflict {
+		t.Fatalf("changed-target replay = %d body=%v, want 409", code, out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after changed-target replay = %d, want 1 (no second insert)", fg.insertCount())
+	}
+	if gotID, _ := out["id"].(string); gotID != "" && gotID == firstID {
+		t.Fatalf("changed-target replay returned the first event as success: %v", out)
+	}
+}
+
+// TestRuntimeCalendarCreateSameTargetSameBodyReplays proves the ordinary
+// same-target replay stays a safe cached 200 with exactly one insert, so the F2
+// key change does not break idempotent retries.
+func TestRuntimeCalendarCreateSameTargetSameBodyReplays(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	body := `{"request_id":"st-1","calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("first create = %d body=%v", code, out)
+	}
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body)
+	if code != http.StatusOK {
+		t.Fatalf("same-target replay = %d body=%v, want 200 cached", code, out)
+	}
+	if _, ok := out["id"].(string); !ok {
+		t.Fatalf("same-target replay returned no cached event id: %v", out)
+	}
+	if fg.insertCount() != 1 {
+		t.Fatalf("inserts after same-target replay = %d, want 1", fg.insertCount())
+	}
+}
+
+// TestRuntimeCalendarCreateStaleIdAfterChangedTarget409 proves the per-child
+// ordering constraint: after a request_id is bound to one target, a same-id
+// create against a different calendar can never become a "fresh" operation even
+// across a restart, because the ledger is durable.
+func TestRuntimeCalendarCreateChangedTargetConflictsAfterRestart(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+
+	base, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, block)
+	body := `{"request_id":"rt-1","calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body); code != http.StatusOK {
+		t.Fatalf("first create = %d body=%v", code, out)
+	}
+
+	// Restart over the same data dir, then retry the same id against a different
+	// allowlisted calendar.
+	base2, _ := newRuntimeEnvDir(t, dir, ha.srv.URL, block)
+	changed := `{"request_id":"rt-1","calendar_id":"work","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	if code, out := dashReq(t, base2, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, changed); code != http.StatusConflict {
+		t.Fatalf("changed-target after restart = %d body=%v, want 409", code, out)
+	}
+}
+
+// --- F3 rewrite: external mutations fail closed without a valid request id.
+// Before the fix an empty request_id skipped the ledger entirely, so two
+// identical thermostat applies became two physical HA calls.
+
+// TestRuntimeThermostatMissingRequestIDFailsClosed proves a thermostat apply
+// with no request id is a 400 and issues zero HA calls.
+func TestRuntimeThermostatMissingRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"mode":"heat","target":22}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("missing request_id = %d body=%v, want 400", code, out)
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA calls without request_id = %d, want 0", ha.callsCount())
+	}
+}
+
+// TestRuntimeThermostatEmptyRequestIDFailsClosed proves an empty request id is a
+// 400 and issues zero HA calls.
+func TestRuntimeThermostatEmptyRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"","mode":"heat","target":22}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("empty request_id = %d body=%v, want 400", code, out)
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA calls with empty request_id = %d, want 0", ha.callsCount())
+	}
+}
+
+// TestRuntimeThermostatWhitespaceRequestIDFailsClosed proves a whitespace-only
+// request id is treated as absent and fails closed with zero HA calls.
+func TestRuntimeThermostatWhitespaceRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, `{"request_id":"   ","mode":"heat","target":22}`)
+	if code != http.StatusBadRequest {
+		t.Fatalf("whitespace request_id = %d body=%v, want 400", code, out)
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA calls with whitespace request_id = %d, want 0", ha.callsCount())
+	}
+}
+
+// TestRuntimeCalendarCreateMissingRequestIDFailsClosed proves calendar create
+// without a request id is a 400 and inserts nothing.
+func TestRuntimeCalendarCreateMissingRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	body := `{"calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("create without request_id = %d body=%v, want 400", code, out)
+	}
+	if fg.insertCount() != 0 {
+		t.Fatalf("inserts without request_id = %d, want 0", fg.insertCount())
+	}
+}
+
+// TestRuntimeCalendarUpdateMissingRequestIDFailsClosed proves calendar update
+// without a request id is a 400 and never reaches the provider.
+func TestRuntimeCalendarUpdateMissingRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	// Seed one event so an update target exists.
+	seed := `{"request_id":"seed-1","calendar_id":"primary","name":"Alpha","start":"2026-02-01T10:00:00Z","end":"2026-02-01T11:00:00Z"}`
+	if code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/calendar/events", scribeKey, seed); code != http.StatusOK {
+		t.Fatalf("seed create = %d body=%v", code, out)
+	}
+	ev, _ := fg.eventByID("primary")
+	_ = ev
+
+	body := `{"calendar_id":"primary","name":"Beta","start":"2026-02-01T12:00:00Z","end":"2026-02-01T13:00:00Z"}`
+	req, _ := http.NewRequest(http.MethodPatch, base+"/api/dashboard/calendar/events/primary", strings.NewReader(body))
+	req.Header.Set("Access-Token", scribeKey)
+	req.Header.Set("If-Match", `"etag-1"`)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("update request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("update without request_id = %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestRuntimeCalendarDeleteMissingRequestIDFailsClosed proves calendar delete
+// without a request_id query param is a 400 and never reaches the provider.
+func TestRuntimeCalendarDeleteMissingRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	dir := t.TempDir()
+	fg := newFakeGoogle(t)
+	tok := writeToken(t, dir)
+	block := fmt.Sprintf(calendarBlock, tok, fg.srv.URL)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, block)
+
+	req, _ := http.NewRequest(http.MethodDelete, base+"/api/dashboard/calendar/events/abc?calendar_id=primary", nil)
+	req.Header.Set("Access-Token", scribeKey)
+	req.Header.Set("If-Match", `"etag-1"`)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("delete request: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("delete without request_id = %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestRuntimeThermostatOverlongRequestIDFailsClosed proves a request id beyond
+// the bounded length is refused with 400 and issues no HA call, so an
+// unbounded id cannot be used to bloat the durable ledger.
+func TestRuntimeThermostatOverlongRequestIDFailsClosed(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	long := strings.Repeat("x", 201)
+	body := fmt.Sprintf(`{"request_id":%q,"mode":"heat","target":22}`, long)
+	code, out := dashReq(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body)
+	if code != http.StatusBadRequest {
+		t.Fatalf("overlong request_id = %d body=%v, want 400", code, out)
+	}
+	if ha.callsCount() != 0 {
+		t.Fatalf("HA calls with overlong request_id = %d, want 0", ha.callsCount())
+	}
+}
+
+// TestRuntimeThermostatConcurrentSameRequestIDOneWrite proves that N concurrent
+// thermostat applies sharing one request id and one target produce exactly one
+// HA service call: the ledger admits one writer and the rest replay.
+func TestRuntimeThermostatConcurrentSameRequestIDOneWrite(t *testing.T) {
+	ha := newFakeHA(t)
+	base, _ := newRuntimeEnv(t, ha.srv.URL, "")
+
+	body := `{"request_id":"cc-1","mode":"heat","target":22}`
+	const workers = 8
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			_ = dashReqQuiet(t, base, http.MethodPost, "/api/dashboard/thermostat", scribeKey, body)
+		}()
+	}
+	wg.Wait()
+	if ha.callsCount() != 1 {
+		t.Fatalf("HA service calls under %d concurrent same-id applies = %d, want exactly 1", workers, ha.callsCount())
+	}
+}
+
+// dashReqQuiet is dashReq without t.Fatalf, safe for concurrent goroutines where
+// only the aggregate count is asserted.
+func dashReqQuiet(t *testing.T, base, method, path, key, body string) int {
+	t.Helper()
+	req, _ := http.NewRequest(method, base+path, strings.NewReader(body))
+	if key != "" {
+		req.Header.Set("Access-Token", key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode
 }

@@ -57,7 +57,8 @@ func tokWithScopes(scope string) *oauth2.Token {
 
 const allScopes = "https://www.googleapis.com/auth/calendar.events.owned " +
 	"https://www.googleapis.com/auth/calendar.calendarlist.readonly " +
-	"https://www.googleapis.com/auth/calendar.app.created"
+	"https://www.googleapis.com/auth/calendar.app.created " +
+	"https://www.googleapis.com/auth/calendar.events.readonly"
 
 func TestProvisionWritesVerifiedCalendarOnlyCredential(t *testing.T) {
 	dir := t.TempDir()
@@ -74,7 +75,7 @@ func TestProvisionWritesVerifiedCalendarOnlyCredential(t *testing.T) {
 	if tf.Account != "zhaque.mail@gmail.com" {
 		t.Fatalf("account = %q", tf.Account)
 	}
-	if len(tf.Scopes) != 3 {
+	if len(tf.Scopes) != 4 {
 		t.Fatalf("scopes = %v", tf.Scopes)
 	}
 	// The caller persists only after verification; assert the file shape and mode
@@ -151,7 +152,7 @@ func TestProvisionRejectsMissingGrantedScopes(t *testing.T) {
 func TestProvisionRejectsInsufficientScopes(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "token.json")
-	// Only one of the three required scopes granted.
+	// Only one of the four required scopes granted.
 	seam := &fakeSeam{tok: tokWithScopes("https://www.googleapis.com/auth/calendar.events.owned"), identity: "zhaque.mail@gmail.com"}
 
 	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
@@ -159,6 +160,45 @@ func TestProvisionRejectsInsufficientScopes(t *testing.T) {
 	}
 	if _, statErr := os.Stat(out); statErr == nil {
 		t.Fatal("no token file may exist on insufficient scopes")
+	}
+}
+
+// TestProvisionRejectsLegacyThreeGrant proves the pre-repair three-scope grant
+// (the set the operator helper requested before calendar.events.readonly was
+// added) is now refused fail-closed, so an old credential cannot silently serve
+// shared calendars it cannot read.
+func TestProvisionRejectsLegacyThreeGrant(t *testing.T) {
+	legacy := "https://www.googleapis.com/auth/calendar.events.owned " +
+		"https://www.googleapis.com/auth/calendar.calendarlist.readonly " +
+		"https://www.googleapis.com/auth/calendar.app.created"
+	seam := &fakeSeam{tok: tokWithScopes(legacy), identity: "zhaque.mail@gmail.com"}
+	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+		t.Fatal("expected rejection of the legacy three-scope grant")
+	}
+}
+
+// TestRequiredScopesExactSet locks the requested scope set to the four
+// Calendar-only grants: events on owned calendars, calendar list read, app
+// created calendar, and read events on shared calendars. A drift in either
+// direction (added or dropped scope) fails this test.
+func TestRequiredScopesExactSet(t *testing.T) {
+	want := []string{
+		"https://www.googleapis.com/auth/calendar.events.owned",
+		"https://www.googleapis.com/auth/calendar.calendarlist.readonly",
+		"https://www.googleapis.com/auth/calendar.app.created",
+		"https://www.googleapis.com/auth/calendar.events.readonly",
+	}
+	if len(requiredScopes) != len(want) {
+		t.Fatalf("requiredScopes = %v, want exactly %v", requiredScopes, want)
+	}
+	got := map[string]bool{}
+	for _, s := range requiredScopes {
+		got[s] = true
+	}
+	for _, s := range want {
+		if !got[s] {
+			t.Fatalf("requiredScopes missing %q; have %v", s, requiredScopes)
+		}
 	}
 }
 

@@ -546,6 +546,46 @@ func TestCredentialLoadingFailsClosed(t *testing.T) {
 	}
 }
 
+// TestRuntimeRequiredScopesIncludeSharedRead locks the runtime required scope set
+// to include calendar.events.readonly (shared-calendar event reads) alongside the
+// three owned/list/app scopes, and to stay Calendar-only.
+func TestRuntimeRequiredScopesIncludeSharedRead(t *testing.T) {
+	const sharedRead = "https://www.googleapis.com/auth/calendar.events.readonly"
+	found := false
+	for _, s := range RequiredCalendarScopes {
+		if s == sharedRead {
+			found = true
+		}
+		if !strings.HasPrefix(s, "https://www.googleapis.com/auth/calendar") {
+			t.Fatalf("runtime required scope %q is not Calendar-only", s)
+		}
+	}
+	if !found {
+		t.Fatalf("RequiredCalendarScopes missing %q; have %v", sharedRead, RequiredCalendarScopes)
+	}
+	if len(RequiredCalendarScopes) != 4 {
+		t.Fatalf("RequiredCalendarScopes = %v, want exactly four scopes", RequiredCalendarScopes)
+	}
+}
+
+// TestRuntimeRejectsLegacyThreeGrantFile proves a credential file carrying the
+// pre-repair three-scope grant is refused at runtime load, so an operator cannot
+// serve shared calendars with a credential that cannot read them.
+func TestRuntimeRejectsLegacyThreeGrantFile(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "legacy.json")
+	body := `{"access_token":"x","refresh_token":"","scopes":[` +
+		`"https://www.googleapis.com/auth/calendar.events.owned",` +
+		`"https://www.googleapis.com/auth/calendar.calendarlist.readonly",` +
+		`"https://www.googleapis.com/auth/calendar.app.created"],"account":"someone@example.com"}`
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCalendarCredentials(context.Background(), CredentialOptions{Path: p}); err == nil {
+		t.Fatal("legacy three-scope credential was accepted")
+	}
+}
+
 // writeTokenFile writes a Calendar-only token file with owner-only permissions.
 // Each call uses a distinct file name so mode/permission variations in one test
 // cannot interfere with another's file.
