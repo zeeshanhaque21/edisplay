@@ -316,6 +316,60 @@ async function viewImage(root) {
   mount();
 }
 
+// ------------------------------------------------------------------ pictures
+
+// The photos shown in the Scribe dashboard's picture box. One shows per day, rotating
+// through the collection; each is converted on upload to exactly what the panel draws.
+async function viewPictures(root) {
+  const grid = h("div.pgrid"), info = h("p.sub");
+  const urls = []; S.cleanup.push(() => urls.forEach((u) => URL.revokeObjectURL(u)));
+  const fit = h("select", {}, [["cover", "Fill the box (crops the edges)"], ["contain", "Show the whole picture"]].map(([v, l]) => h("option", { value: v }, l)));
+  const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true, onchange: () => upload([...input.files]) });
+  const drop = h("div.drop", { onclick: () => input.click() }, "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP or TIFF.");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload([...e.dataTransfer.files]); });
+
+  async function upload(files) {
+    let ok = 0;
+    for (const f of files.filter((x) => x.type.startsWith("image/"))) {
+      drop.textContent = `Uploading ${f.name}...`;
+      const r = await api(`/api/pictures?${new URLSearchParams({ fit: fit.value, name: f.name })}`, { method: "POST", body: f, headers: { "Content-Type": f.type } });
+      if (r.ok) ok++; else toast(`${f.name}: ${await errorOf(r)}`, true);
+    }
+    drop.textContent = "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP or TIFF.";
+    input.value = "";
+    if (ok) toast(ok === 1 ? "Picture added" : `${ok} pictures added`);
+    load();
+  }
+
+  async function load() {
+    const d = await apiJSON("/api/pictures");
+    info.textContent = d.items.length
+      ? `${d.items.length} ${d.items.length === 1 ? "picture" : "pictures"}. The dashboard shows one per day, rotating at midnight. Pictures are stored at ${d.width}x${d.height} in 16 grays, exactly as the Scribe draws them.`
+      : "No pictures yet. The dashboard shows \"No picture set\" until you add one.";
+    const cards = await Promise.all(d.items.map(async (it) => {
+      const img = h("img.thumb", { alt: it.name });
+      api(`/api/pictures/${it.id}/image`).then((r) => r.blob()).then((b) => { const u = URL.createObjectURL(b); urls.push(u); img.src = u; });
+      return h("div.pic", {}, img,
+        h("div.name", { title: it.name }, it.name),
+        h("div.row", {}, h("span.when", {}, "added " + ago(it.added)), it.id === d.current ? h("span.badge.good", {}, "showing today") : null,
+          h("div.spacer"),
+          h("button.danger", { onclick: async () => {
+            if (!confirm(`Remove ${it.name}?`)) return;
+            const r = await api(`/api/pictures/${it.id}`, { method: "DELETE" });
+            if (!r.ok) return toast(await errorOf(r), true);
+            toast("Picture removed"); load();
+          } }, "Remove")));
+    }));
+    grid.replaceChildren(...cards);
+  }
+
+  root.append(h("h2", {}, "Pictures"), info,
+    h("div.card", {}, h("div.field", {}, h("span", {}, "When the picture is not the same shape as the box"), fit), drop, input), grid);
+  await load();
+}
+
 // ------------------------------------------------------------------ firmware
 
 async function viewFirmware(root) {
@@ -346,7 +400,7 @@ async function viewFirmware(root) {
 
 // ------------------------------------------------------------------ router
 
-const views = { devices: viewDevices, studio: viewStudio, image: viewImage, firmware: viewFirmware };
+const views = { devices: viewDevices, studio: viewStudio, image: viewImage, pictures: viewPictures, firmware: viewFirmware };
 async function route() {
   const name = location.hash.slice(1) in views ? location.hash.slice(1) : "devices";
   for (const f of S.cleanup.splice(0)) f();

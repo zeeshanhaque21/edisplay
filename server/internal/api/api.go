@@ -17,6 +17,7 @@ import (
 
 	"edisplay/internal/config"
 	"edisplay/internal/device"
+	"edisplay/internal/pictures"
 	"edisplay/internal/render"
 	"edisplay/internal/ui"
 )
@@ -36,6 +37,10 @@ type Server struct {
 	push *pushStore
 	fw   *firmwareStore
 	last *lastStore
+
+	picsOnce sync.Once
+	pics     *pictures.Store
+	picsErr  error
 
 	dash *dashStores
 	prov *dashProvider
@@ -94,8 +99,10 @@ func (s *Server) Handler() http.Handler {
 
 	// Interactive Scribe dashboard (opt-in; device-key + allowlist required).
 	mux.HandleFunc("GET /api/dashboard", s.dashboardState)
+	mux.HandleFunc("GET /api/dashboard/picture/{id}", s.devicePicture)
 	mux.HandleFunc("POST /api/dashboard/timer", s.timer)
 	mux.HandleFunc("POST /api/dashboard/trackers/check-in", s.trackersCheckIn)
+	mux.HandleFunc("POST /api/dashboard/trackers/reset", s.trackersReset)
 	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.calendarEvent)
 	mux.HandleFunc("POST /api/dashboard/calendar/events", s.calendarCreate)
 	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.calendarUpdate)
@@ -119,6 +126,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/devices/{id}/image", s.admin(s.pushImage))
 	mux.HandleFunc("DELETE /api/devices/{id}/image", s.admin(s.clearImage))
 	mux.HandleFunc("GET /api/devices/{id}/frame", s.admin(s.deviceFrame))
+	mux.HandleFunc("GET /api/pictures", s.admin(s.listPictures))
+	mux.HandleFunc("POST /api/pictures", s.admin(s.uploadPicture))
+	mux.HandleFunc("DELETE /api/pictures/{id}", s.admin(s.deletePicture))
+	mux.HandleFunc("GET /api/pictures/{id}/image", s.admin(s.adminPicture))
 	mux.HandleFunc("GET /api/firmware", s.admin(s.listFirmware))
 	mux.HandleFunc("POST /api/firmware/{board}/{version}", s.admin(s.uploadFirmware))
 	mux.HandleFunc("DELETE /api/firmware/{board}/{version}", s.admin(s.deleteFirmware))

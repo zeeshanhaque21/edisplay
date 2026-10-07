@@ -138,6 +138,10 @@ type trackerState struct {
 	Answers []checkIn `json:"answers"`
 	// PendingDates are local dates that passed without an explicit answer.
 	PendingDates []string `json:"pending_dates"`
+	// StartDate is the local date that was day 1 of the current run. The day
+	// count is derived from it, so it rolls over at local midnight with no
+	// background job. Empty until the starting count is confirmed in config.
+	StartDate string `json:"start_date,omitempty"`
 }
 
 // outboxItem is a focus interval queued for Google Calendar sync before any
@@ -213,6 +217,10 @@ type Store struct {
 	loc    *time.Location
 	tzName string
 	state  State
+	// checkIns and promptMin drive the daily check-in prompt; promptMin is
+	// minutes after local midnight, or -1 when no prompt time is set.
+	checkIns  bool
+	promptMin int
 	// onPersist is called after a successful save; tests use it to inject
 	// disk failures.
 	save func(string, []byte) error
@@ -228,16 +236,22 @@ type Options struct {
 	Location *time.Location
 	// Trackers seeds tracker identities. Answers are never seeded.
 	Trackers []TrackerSpec
+	// CheckIns enables the daily check-in prompt; PromptTime ("15:04", local) is
+	// when it first becomes due.
+	CheckIns   bool
+	PromptTime string
 	// FocusMinutes and BreakMinutes are the default session durations when
 	// configuration explicitly enables them.
 	FocusMinutes int
 	BreakMinutes int
 }
 
-// TrackerSpec names a tracker; no initial counts are configured by default.
+// TrackerSpec names a tracker. InitialDays is today's day number when the
+// tracker is first seen (2 means yesterday was day 1); nil leaves it unset.
 type TrackerSpec struct {
-	ID   string
-	Name string
+	ID          string
+	Name        string
+	InitialDays *int
 }
 
 // Open loads or creates the durable state for one device.
@@ -256,6 +270,16 @@ func Open(opt Options) (*Store, error) {
 		loc:    loc,
 		tzName: loc.String(),
 		save:   atomicWrite,
+
+		checkIns:  opt.CheckIns,
+		promptMin: -1,
+	}
+	if opt.PromptTime != "" {
+		pt, err := time.Parse("15:04", opt.PromptTime)
+		if err != nil {
+			return nil, fmt.Errorf("prompt time %q must be HH:MM", opt.PromptTime)
+		}
+		s.promptMin = pt.Hour()*60 + pt.Minute()
 	}
 	s.state = State{
 		Timer: timerState{Status: StatusIdle, Phase: PhaseFocus,
@@ -278,7 +302,34 @@ func Open(opt Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	// Seed starting counts once and persist them straight away: a seed that is
+	// recomputed on every start would drift by a day each restart.
+	if s.seedTrackers(opt.Trackers) {
+		if err := s.persist(); err != nil {
+			return nil, err
+		}
+	}
 	return s, nil
+}
+
+// seedTrackers sets StartDate for trackers that have a confirmed InitialDays
+// and no start yet. It reports whether anything changed.
+func (s *Store) seedTrackers(specs []TrackerSpec) bool {
+	today := localMidnight(s.clock().In(s.loc))
+	changed := false
+	for _, spec := range specs {
+		if spec.InitialDays == nil || *spec.InitialDays < 1 {
+			continue
+		}
+		for i := range s.state.Trackers {
+			t := &s.state.Trackers[i]
+			if t.ID == spec.ID && t.StartDate == "" {
+				t.StartDate = today.AddDate(0, 0, -(*spec.InitialDays - 1)).Format("2006-01-02")
+				changed = true
+			}
+		}
+	}
+	return changed
 }
 
 // load reads the persisted state into memory. A missing file is not an error.
@@ -631,21 +682,26 @@ type FocusLogView struct {
 	Entries      []LedgerView `json:"entries"`
 }
 
-// TrackersView reports the tracker matrix.
+// TrackersView reports the tracker matrix. Today is the local date a client
+// sends back when it answers a check-in.
 type TrackersView struct {
 	Status     string        `json:"status"`
 	Configured bool          `json:"configured"`
+	Today      string        `json:"today"`
+	PromptTime string        `json:"prompt_time,omitempty"`
 	Items      []TrackerView `json:"items"`
 }
 
-// TrackerView is one tracker as shown to the client. Days is the confirmed
-// count; nil while configuration is unconfirmed.
+// TrackerView is one tracker as shown to the client. Days is today's day
+// number; nil while the starting count is unconfirmed.
 type TrackerView struct {
 	ID       string       `json:"id"`
 	Name     string       `json:"name"`
 	Days     *int         `json:"days"`
 	DueDates []string     `json:"due_dates"`
 	Answers  []AnswerView `json:"answers"`
+	// CheckInDue is true from the prompt time until today is answered.
+	CheckInDue bool `json:"check_in_due"`
 }
 
 // AnswerView is one explicit answer.
@@ -655,16 +711,53 @@ type AnswerView struct {
 	At      time.Time `json:"at"`
 }
 
+// trackerDays is today's day number for a run that began on start (day 1).
+func trackerDays(start string, today time.Time) *int {
+	if start == "" {
+		return nil
+	}
+	d, err := time.Parse("2006-01-02", start)
+	if err != nil {
+		return nil
+	}
+	t := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.UTC)
+	n := int(t.Sub(d).Hours()/24) + 1
+	if n < 0 {
+		n = 0
+	}
+	return &n
+}
+
+func answeredOn(t trackerState, date string) bool {
+	for _, a := range t.Answers {
+		if a.Date == date {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) trackersViewLocked(st *State, now time.Time) TrackersView {
-	view := TrackersView{Status: StatusOK, Configured: false, Items: []TrackerView{}}
+	today := now.In(s.loc).Format("2006-01-02")
+	view := TrackersView{Status: StatusOK, Today: today, Items: []TrackerView{}}
+	if s.checkIns && s.promptMin >= 0 {
+		view.PromptTime = fmt.Sprintf("%02d:%02d", s.promptMin/60, s.promptMin%60)
+	}
+	local := now.In(s.loc)
+	pastPrompt := s.checkIns && s.promptMin >= 0 && local.Hour()*60+local.Minute() >= s.promptMin
+	view.Configured = len(st.Trackers) > 0
 	for _, t := range st.Trackers {
+		if t.StartDate == "" {
+			view.Configured = false
+		}
 		answers := make([]AnswerView, 0, len(t.Answers))
 		for _, a := range t.Answers {
 			answers = append(answers, AnswerView{Date: a.Date, OnTrack: a.OnTrack, At: a.At})
 		}
 		view.Items = append(view.Items, TrackerView{
-			ID: t.ID, Name: t.Name, Days: nil,
+			ID: t.ID, Name: t.Name, Days: trackerDays(t.StartDate, local),
 			DueDates: append([]string(nil), t.PendingDates...), Answers: answers,
+			CheckInDue: pastPrompt && t.StartDate != "" && !answeredOn(t, today),
 		})
 	}
 	return view
@@ -927,6 +1020,56 @@ func (s *Store) CheckIn(trackerID, date string, onTrack bool, requestID string, 
 			}
 			st.Trackers[i].Answers = append(st.Trackers[i].Answers, checkIn{Date: date, OnTrack: onTrack, At: now})
 			st.Trackers[i].PendingDates = remove(st.Trackers[i].PendingDates, date)
+			// A slip restarts the run on the day it happened.
+			if !onTrack && st.Trackers[i].StartDate != "" && date > st.Trackers[i].StartDate {
+				st.Trackers[i].StartDate = date
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: unknown tracker %q", ErrInvalid, trackerID)
+		}
+		st.Revision++
+		s.recordRequestID(st, requestID, fp)
+		out, _ = s.snapshotLocked(st, now)
+		return nil
+	})
+	return out, err
+}
+
+// ResetTracker restarts a tracker's count so that today is day 1. It also counts
+// as today's answer (a slip) unless today was already answered, so the evening
+// prompt does not ask again about a day that was already reset.
+func (s *Store) ResetTracker(trackerID, requestID string, revision int64) (Snapshot, error) {
+	var out Snapshot
+	err := s.mutate(func(st *State) error {
+		now := s.clock().In(s.loc)
+		s.reconcileLocked(st, now)
+		fp := "reset-tracker|" + trackerID
+		if replay, cerr := s.requestReplay(st, requestID, fp); cerr != nil {
+			return cerr
+		} else if replay {
+			out, _ = s.snapshotLocked(st, now)
+			return nil
+		}
+		if revision != st.Revision {
+			return ErrStaleRevision
+		}
+		if !trackerIDRe.MatchString(trackerID) {
+			return fmt.Errorf("%w: bad tracker_id", ErrInvalid)
+		}
+		today := now.Format("2006-01-02")
+		found := false
+		for i := range st.Trackers {
+			t := &st.Trackers[i]
+			if t.ID != trackerID {
+				continue
+			}
+			found = true
+			t.StartDate = today
+			if !answeredOn(*t, today) {
+				t.Answers = append(t.Answers, checkIn{Date: today, OnTrack: false, At: now})
+			}
+			t.PendingDates = remove(t.PendingDates, today)
 		}
 		if !found {
 			return fmt.Errorf("%w: unknown tracker %q", ErrInvalid, trackerID)

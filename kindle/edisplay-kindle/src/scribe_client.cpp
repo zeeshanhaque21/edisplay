@@ -1335,6 +1335,13 @@ class TouchKeyboard {
     return button;
   }
 
+  // Raise the keyboard for `entry`. A tap on a field that already holds focus
+  // fires no focus-in event, so tapping must not depend on one.
+  void raiseFor(GtkWidget* entry) {
+    gtk_widget_grab_focus(entry);
+    focusEntry(entry);
+  }
+
   bool visible() const { return visible_; }
   bool hasTarget() const { return target_ != NULL; }
   GtkWidget* panelWidget() const { return panel_; }
@@ -1457,13 +1464,25 @@ class TouchKeyboard {
   void insert(const std::string& text) {
     if (!target_) return;
     GtkEntry* entry = GTK_ENTRY(target_);
+    deleteSelection();  // typing over selected text replaces it, as on any keyboard
     gint position = gtk_editable_get_position(GTK_EDITABLE(entry));
     gtk_editable_insert_text(GTK_EDITABLE(entry), text.c_str(), static_cast<gint>(text.size()), &position);
     gtk_editable_set_position(GTK_EDITABLE(entry), position);
   }
 
+  // Removes the selected text, if any, and leaves the caret where it was.
+  bool deleteSelection() {
+    if (!target_) return false;
+    gint from = 0, to = 0;
+    if (!gtk_editable_get_selection_bounds(GTK_EDITABLE(target_), &from, &to) || from == to) return false;
+    gtk_editable_delete_text(GTK_EDITABLE(target_), from, to);
+    gtk_editable_set_position(GTK_EDITABLE(target_), from);
+    return true;
+  }
+
   void backspace() {
     if (!target_) return;
+    if (deleteSelection()) return;
     GtkEditable* editable = GTK_EDITABLE(target_);
     const gint position = gtk_editable_get_position(editable);
     if (position <= 0) return;
@@ -1666,7 +1685,7 @@ class ScribeApp {
     // when no action fires, and re-fetch so server-owned state stays fresh.
     // The source id is retained so teardown can remove the timeout before the
     // app is destroyed (no late callback against freed state).
-    tickSource_ = g_timeout_add(60000, onTick, this);
+    tickSource_ = g_timeout_add(30000, onTick, this);
   }
 
   // Stop the minute tick, cancel queued network completions and join workers.
@@ -1758,13 +1777,22 @@ class ScribeApp {
   }
 
   void tick() {
-    // Rebuild the dashboard each minute so the countdown, clock and now-marker
-    // move; a full refresh is only requested when no action is in flight.
-    if (haveState_ && !userPageActive_ && !modal_ && pendingAction_.empty()) renderDashboard();
-    if (!backendBusy_) refreshAsync();
-    // Re-present the logical page after the in-place label updates; paint only
-    // on the minute tick, not on a continuous full-redraw loop.
-    repaint();
+    // While a session runs the countdown is redrawn every 30 seconds; otherwise
+    // only when the clock minute changes, so an idle e-ink panel is left alone.
+    // A server refresh follows each new minute, and as soon as a countdown
+    // reaches zero so "complete" appears promptly.
+    const int minute = static_cast<int>(now() / 60);
+    const bool minuteChanged = minute != lastTickMinute_;
+    lastTickMinute_ = minute;
+    const bool running = haveState_ && state_.timer.status == "running";
+    const bool expired = running && timerDisplaySeconds() == 0;
+    bool drew = false;
+    if (haveState_ && !userPageActive_ && !modal_ && pendingAction_.empty() && (running || minuteChanged)) {
+      renderDashboard();
+      drew = true;
+    }
+    if (!backendBusy_ && (minuteChanged || expired)) refreshAsync();
+    if (drew) repaint();
   }
 
  private:
@@ -1804,9 +1832,8 @@ class ScribeApp {
       // state machine. This is the documented public API, not a test backdoor.
       gtk_button_clicked(GTK_BUTTON(target));
     } else if (GTK_IS_ENTRY(target)) {
-      // Focus the field; the existing focus-in handler raises the keyboard and
-      // binds the target.
-      gtk_widget_grab_focus(target);
+      // Every tap on a text field raises the keyboard for it.
+      keyboard_.raiseFor(target);
     } else if (GTK_IS_COMBO_BOX(target) || GTK_IS_SPIN_BUTTON(target)) {
       gtk_widget_grab_focus(target);
     }
@@ -2402,6 +2429,7 @@ class ScribeApp {
     const bool running = timer.status == "running";
     const bool paused = timer.status == "paused";
     const bool completed = timer.status == "completed";
+    const bool focusDone = completed && timer.phase != "break";
 
     // Header row.
     placeText(page_, "FOCUS & FAMILY", 70, 28, 800, 72, 36, true);
@@ -2423,25 +2451,26 @@ class ScribeApp {
       head = "Paused";
       sub = timer.name;
     } else if (completed) {
-      head = "Session complete";
-      sub = "Start the next phase when you are ready";
+      head = focusDone ? "Focus complete" : "Break over";
+      sub = focusDone ? "Take a break or start another focus" : "Ready for the next focus";
     } else {
       head = "Ready to focus";
       sub = sessionName_.empty() ? "Choose an event or name your task" : "Next: " + sessionName_;
     }
-    const int textWidth = (running || paused || retry_.valid) ? 540 : 820;
+    const int textWidth = (running || paused || focusDone || retry_.valid) ? 540 : 820;
     placeText(page_, head, 565, 106, textWidth, 96, 48, true);
     placeText(page_, sub, 565, 169, textWidth, 64, 32);
 
-    const char* startLabel = running ? "Pause" : paused ? "Resume" : completed ? "Next phase" : "Start focus";
+    const char* startLabel = running ? "Pause" : paused ? "Resume" : focusDone ? "Start break" : "Start focus";
     void (ScribeApp::*startMethod)() = running ? &ScribeApp::timerPause : paused ? &ScribeApp::timerResume
-        : completed ? &ScribeApp::timerNextPhase : &ScribeApp::timerStart;
+        : focusDone ? &ScribeApp::timerStartBreak : &ScribeApp::timerStart;
     designButton(decor, &hits, 1430, 119, 320, 86, startLabel, startMethod);
     designButton(decor, &hits, 1780, 119, 340, 86, "Name / recent", &ScribeApp::openSessionDialog);
     char minutes[32];
     std::snprintf(minutes, sizeof(minutes), "%ld / %ld min", timer.focusMinutes, timer.breakMinutes);
     designButton(decor, &hits, 2150, 119, 270, 86, minutes, &ScribeApp::openSessionDialog);
     if (running || paused) designButton(decor, &hits, 1130, 119, 270, 86, "Stop", &ScribeApp::timerStop);
+    else if (focusDone) designButton(decor, &hits, 1130, 119, 270, 86, "Start focus", &ScribeApp::timerStart);
     else if (retry_.valid) designButton(decor, &hits, 1130, 119, 270, 86, "Retry", &ScribeApp::retryPending);
     statusLabel_ = placeText(page_, "", 1430, 222, 990, 44, 22, false, kMuted, 1.0);
     decor->rect(70, 275, 2340, 3, 0, -1);
@@ -2692,7 +2721,8 @@ class ScribeApp {
   void timerStart() {
     // Start carries the session name and phase so the server records the task
     // the user actually chose (BLOCKING-C1), not a hardcoded default.
-    const std::string name = sessionName_.empty() ? "Focus" : sessionName_;
+    const std::string name = !sessionName_.empty() ? sessionName_
+        : state_.timer.name.empty() ? std::string("Focus") : state_.timer.name;
     std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
         "\"revision\":" + (state_.revision.empty() ? "0" : state_.revision) + "," + jsonPair("action", "start") + "," +
         jsonPair("name", name) + "}";
@@ -2711,10 +2741,14 @@ class ScribeApp {
   void timerReset() {
     sendAction("POST", "/dashboard/timer", mutationEnvelope("reset"), "reset timer");
   }
-  void timerNextPhase() {
-    // Explicit manual next phase; the client never auto-starts the following
-    // phase on its own.
-    sendAction("POST", "/dashboard/timer", mutationEnvelope("next"), "advance phase");
+  // After a focus session ends the user chooses: a break, or straight back to
+  // focus. The client never starts the next phase on its own.
+  void timerStartBreak() {
+    const std::string name = state_.timer.name.empty() ? "Break" : state_.timer.name;
+    const std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        "\"revision\":" + (state_.revision.empty() ? "0" : state_.revision) + "," + jsonPair("action", "start") + "," +
+        jsonPair("name", name) + "," + jsonPair("phase", "break") + "}";
+    sendAction("POST", "/dashboard/timer", body, "start break");
   }
 
   // Emit a `settings` timer mutation carrying the chosen name, phase and the
@@ -2823,58 +2857,66 @@ class ScribeApp {
   }
   static void recentDestroy(gpointer data, GClosure*) { delete static_cast<RecentCallback*>(data); }
 
+  // Big - / + steppers instead of tiny spin boxes. The value label is updated in
+  // place so nothing typed in the name field is lost.
+  void adjustSessionMinutes(bool focus, int delta) {
+    int* value = focus ? &sessionFocusMinutes_ : &sessionBreakMinutes_;
+    const int low = focus ? 5 : 1, high = focus ? 180 : 90;
+    *value = std::max(low, std::min(high, *value + delta));
+    GtkWidget* label = focus ? sessionFocusLabel_ : sessionBreakLabel_;
+    if (label) gtk_label_set_text(GTK_LABEL(label), std::to_string(*value).c_str());
+    repaint();
+  }
+  void focusLess() { adjustSessionMinutes(true, -5); }
+  void focusMore() { adjustSessionMinutes(true, 5); }
+  void breakLess() { adjustSessionMinutes(false, -1); }
+  void breakMore() { adjustSessionMinutes(false, 1); }
+
   void openSessionDialog() {
-    SubPage sp = beginSubpage("Focus session", "Name the task and set the next session lengths", true);
+    SubPage sp = beginSubpage("Focus session", "Name the task, then pick the lengths", true);
     GtkWidget* entry = placeField(&sp, "Session name", sessionName_.empty() ? "Focus" : sessionName_);
     gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
-    sp.y += 0;
-    placeText(sp.page, "Focus minutes", 70, sp.y, 440, 76, 30);
-    GtkWidget* focusSpin = gtk_spin_button_new_with_range(1, 180, 5);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(focusSpin), static_cast<double>(state_.timer.focusMinutes));
-    PangoFontDescription* font = pango_font_description_new();
-    pango_font_description_set_absolute_size(font, 32 * PANGO_SCALE);
-    gtk_widget_modify_font(focusSpin, font);
-    gtk_widget_set_size_request(focusSpin, 260, 76);
-    gtk_fixed_put(GTK_FIXED(sp.page), focusSpin, 520, sp.y);
-    sp.y += 110;
-    placeText(sp.page, "Break minutes", 70, sp.y, 440, 76, 30);
-    GtkWidget* breakSpin = gtk_spin_button_new_with_range(1, 90, 1);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(breakSpin), static_cast<double>(state_.timer.breakMinutes));
-    gtk_widget_modify_font(breakSpin, font);
-    pango_font_description_free(font);
-    gtk_widget_set_size_request(breakSpin, 260, 76);
-    gtk_fixed_put(GTK_FIXED(sp.page), breakSpin, 520, sp.y);
-    sp.y += 130;
-
     sessionEntry_ = entry;
-    sessionFocusSpin_ = focusSpin;
-    sessionBreakSpin_ = breakSpin;
 
-    subpageButton(&sp, 70, sp.y, 270, "OK", &ScribeApp::commitSessionDialog);
-    subpageButton(&sp, 380, sp.y, 270, "Cancel", &ScribeApp::closeModalAndRepaint);
-    sp.y += 150;
-
+    // Recent names sit right under the field so reusing one is a single tap.
     if (!state_.recentNames.empty()) {
-      placeText(sp.page, "RECENT", 70, sp.y, 600, 44, 28, true);
-      sp.y += 60;
-      for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
-        const int column = static_cast<int>(i % 2);
-        const int row = static_cast<int>(i / 2);
-        sp.decor->rect(70 + column * 1000, sp.y + row * 86, 960, 70, 255, 170, 1);
+      placeText(sp.page, "RECENT", 70, 340, 600, 44, 28, true);
+      for (size_t i = 0; i < state_.recentNames.size() && i < 6; ++i) {
+        const int column = static_cast<int>(i % 3);
+        const int row = static_cast<int>(i / 3);
+        const int x = 70 + column * 780, y = 392 + row * 86;
+        sp.decor->rect(x, y, 750, 70, 255, 170, 1);
         GtkWidget* button = gtk_button_new_with_label(state_.recentNames[i].c_str());
         gtk_button_set_relief(GTK_BUTTON(button), GTK_RELIEF_NONE);
         gtk_widget_set_can_focus(button, FALSE);
-        gtk_widget_set_size_request(button, 960, 70);
+        gtk_widget_set_size_request(button, 750, 70);
         GtkWidget* label = gtk_bin_get_child(GTK_BIN(button));
-        styleLabelPx(label, 30, false, kInk, NULL);
+        styleLabelPx(label, 32, false, kInk, NULL);
         gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
         gtk_misc_set_padding(GTK_MISC(label), 22, 0);
         g_signal_connect_data(button, "clicked", G_CALLBACK(recentShim), new RecentCallback{this, state_.recentNames[i]},
                               recentDestroy, static_cast<GConnectFlags>(0));
-        gtk_fixed_put(GTK_FIXED(sp.page), button, 70 + column * 1000, sp.y + row * 86);
+        gtk_fixed_put(GTK_FIXED(sp.page), button, x, y);
       }
     }
+
+    sessionFocusMinutes_ = static_cast<int>(state_.timer.focusMinutes);
+    sessionBreakMinutes_ = static_cast<int>(state_.timer.breakMinutes);
+    placeText(sp.page, "Focus minutes", 70, 600, 440, 86, 32);
+    sessionFocusLabel_ = placeText(sp.page, std::to_string(sessionFocusMinutes_), 520, 600, 140, 86, 48, true);
+    subpageButton(&sp, 700, 600, 200, "- 5", &ScribeApp::focusLess);
+    subpageButton(&sp, 940, 600, 200, "+ 5", &ScribeApp::focusMore);
+    placeText(sp.page, "Break minutes", 70, 730, 440, 86, 32);
+    sessionBreakLabel_ = placeText(sp.page, std::to_string(sessionBreakMinutes_), 520, 730, 140, 86, 48, true);
+    subpageButton(&sp, 700, 730, 200, "- 1", &ScribeApp::breakLess);
+    subpageButton(&sp, 940, 730, 200, "+ 1", &ScribeApp::breakMore);
+
+    subpageButton(&sp, 70, 880, 300, "OK", &ScribeApp::commitSessionDialog);
+    subpageButton(&sp, 410, 880, 300, "Cancel", &ScribeApp::closeModalAndRepaint);
     showSubpageModal(&sp);
+    keyboard_.raiseFor(entry);  // ready to type; Done tucks it away
+    // The current name is selected, so the first key typed replaces it.
+    gtk_editable_select_region(GTK_EDITABLE(entry), 0, -1);
   }
 
   // OK handler for the in-page session modal: read the fields, validate, and
@@ -2882,11 +2924,11 @@ class ScribeApp {
   void commitSessionDialog() {
     if (!sessionEntry_) return;
     const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(sessionEntry_)));
-    const long focusMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionFocusSpin_)));
-    const long breakMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionBreakSpin_)));
+    const long focusMinutes = sessionFocusMinutes_;
+    const long breakMinutes = sessionBreakMinutes_;
     sessionEntry_ = NULL;
-    sessionFocusSpin_ = NULL;
-    sessionBreakSpin_ = NULL;
+    sessionFocusLabel_ = NULL;
+    sessionBreakLabel_ = NULL;
     closeModal();
     if (name.empty()) { setStatus("Enter a session name."); return; }
     sessionName_ = name;
@@ -2895,8 +2937,8 @@ class ScribeApp {
 
   void closeModalAndRepaint() {
     sessionEntry_ = NULL;
-    sessionFocusSpin_ = NULL;
-    sessionBreakSpin_ = NULL;
+    sessionFocusLabel_ = NULL;
+    sessionBreakLabel_ = NULL;
     closeModal();
   }
 
@@ -2956,6 +2998,7 @@ class ScribeApp {
     subpageButton(&sp, 380, sp.y + 20, 270, "Cancel", &ScribeApp::cancelEvent);
     subpageStatus(&sp, "Leave start and end empty for an all-day event.");
     showSubpage(&sp);
+    if (!editing) keyboard_.raiseFor(titleEntry_);
   }
 
   void saveEvent() {
@@ -3303,8 +3346,11 @@ class ScribeApp {
   // via replacePage, so an async refresh/action completion does not replace it.
   bool userPageActive_ = false;
   GtkWidget* sessionEntry_ = NULL;
-  GtkWidget* sessionFocusSpin_ = NULL;
-  GtkWidget* sessionBreakSpin_ = NULL;
+  GtkWidget* sessionFocusLabel_ = NULL;
+  GtkWidget* sessionBreakLabel_ = NULL;
+  int sessionFocusMinutes_ = 25;
+  int sessionBreakMinutes_ = 5;
+  int lastTickMinute_ = -1;
   GtkWidget* timerLabel_;
   GtkWidget* clockLabel_;
   GtkWidget* statusLabel_;

@@ -190,26 +190,9 @@ int main(int argc, char** argv) {
       if (!tapButton(app, key)) { g_printerr("FAIL: key '%s' not found\n", key); return 1; }
     }
     g_print("typed-field='%s'\n", gtk_entry_get_text(GTK_ENTRY(field)));
-    // Set the durations directly on the in-page spin buttons (tap-routing for
-    // spin arrows is theme-dependent; the value path is what the action reads).
-    // Locate the two spin buttons in the modal in visual order (breadth-first,
-    // so the focus row precedes the break row; a depth-first walk reverses them).
-    std::vector<GtkWidget*> queue; queue.push_back(app.debugOverlay());
-    for (size_t qi = 0; qi < queue.size(); ++qi) {
-      GtkWidget* w = queue[qi];
-      if (GTK_IS_CONTAINER(w)) {
-        GList* ch = gtk_container_get_children(GTK_CONTAINER(w));
-        for (GList* it = ch; it; it = it->next) queue.push_back(GTK_WIDGET(it->data));
-        g_list_free(ch);
-      }
-    }
-    std::vector<GtkWidget*> spins;
-    for (size_t qi = 0; qi < queue.size(); ++qi) {
-      if (GTK_IS_SPIN_BUTTON(queue[qi])) spins.push_back(queue[qi]);
-    }
-    if (spins.size() >= 2) {
-      gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[0]), 30);
-      gtk_spin_button_set_value(GTK_SPIN_BUTTON(spins[1]), 7);
+    // Durations through the big steppers: 25 -> 30 focus, 5 -> 7 break.
+    if (!tapButton(app, "+ 5") || !tapButton(app, "+ 1") || !tapButton(app, "+ 1")) {
+      g_printerr("FAIL: duration steppers not found\n"); return 1;
     }
     // Done hides the keyboard (keeps draft), then OK commits.
     if (app.debugKeyboardVisible()) tapIn(app, app.debugKeyboardPanel(), "Done");

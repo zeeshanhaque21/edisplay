@@ -62,6 +62,15 @@ static void checkNoDragDest(ScribeApp& app, const char* where) {
   CHECK(!hasDragDest(app.debugOverlay()), msg.c_str());
 }
 
+static void tapWidget(ScribeApp& app, GtkWidget* w) {
+  int x = 0, y = 0;
+  gtk_widget_translate_coordinates(w, app.debugOverlay(), 0, 0, &x, &y);
+  GtkAllocation a;
+  gtk_widget_get_allocation(w, &a);
+  app.debugTap(x + a.width / 2, y + a.height / 2);
+  pump(60);
+}
+
 static bool tapLabel(ScribeApp& app, const std::string& label) {
   GtkWidget* b = findButton(app.debugOverlay(), label);
   if (!b) { g_printerr("MISSING button '%s'\n", label.c_str()); return false; }
@@ -114,6 +123,21 @@ int main(int argc, char** argv) {
 
   // 1. Pick a recent name, commit, see it sent.
   CHECK(tapLabel(app, "Name / recent"), "name dialog opens");
+  CHECK(app.debugKeyboardVisible(), "the keyboard is up as soon as the name dialog opens");
+  CHECK(tapLabel(app, "w"), "type a key over the selected default name");
+  {
+    std::vector<GtkWidget*> f = entries(app);
+    CHECK(!f.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(f[0]))) == "w", "typing replaced the selected name");
+  }
+  CHECK(tapLabel(app, "Backspace"), "backspace");
+  CHECK(tapLabel(app, "Done"), "Done tucks the keyboard away");
+  CHECK(!app.debugKeyboardVisible(), "keyboard hidden after Done");
+  {
+    std::vector<GtkWidget*> f = entries(app);
+    if (!f.empty()) tapWidget(app, f[0]);  // the name field already has focus: no focus-in event
+    CHECK(app.debugKeyboardVisible(), "tapping the name field brings the keyboard back");
+  }
+  CHECK(tapLabel(app, "+ 5"), "focus + 5 minutes");
   checkNoDragDest(app, "the name dialog");
   CHECK(findButton(app.debugOverlay(), "Writing") != NULL, "recent names are listed");
   CHECK(tapLabel(app, "Writing"), "tap a recent name");
@@ -123,8 +147,25 @@ int main(int argc, char** argv) {
   CHECK(tapLabel(app, "OK"), "commit the session dialog");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "dialog closed back to the dashboard");
 
+  // 1b. A finished session offers clear next steps instead of a dead end.
+  CHECK(tapLabel(app, "Name / recent"), "name dialog opens again");
+  {
+    std::vector<GtkWidget*> f = entries(app);
+    if (!f.empty()) gtk_entry_set_text(GTK_ENTRY(f[0]), "Quick");
+  }
+  CHECK(tapLabel(app, "OK"), "commit the Quick name");
+  CHECK(tapLabel(app, "Start focus"), "start the session");
+  CHECK(findButton(app.debugOverlay(), "Start break") != NULL, "a finished focus offers Start break");
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "a finished focus offers Start focus");
+  CHECK(tapLabel(app, "Start break"), "start the break");
+  CHECK(findButton(app.debugOverlay(), "Pause") != NULL && findButton(app.debugOverlay(), "Stop") != NULL,
+        "a running break can be paused or stopped");
+  CHECK(tapLabel(app, "Stop"), "stop the break");
+  CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "stopping returns to a ready timer");
+
   // 2. Create an event.
   CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor");
+  CHECK(app.debugKeyboardVisible(), "the keyboard is up for a new event's title");
   fields = entries(app);
   checkNoDragDest(app, "the event editor");
   CHECK(fields.size() == 5, "editor has five fields");

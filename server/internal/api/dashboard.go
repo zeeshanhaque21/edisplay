@@ -91,8 +91,11 @@ type dashStores struct {
 	track  []dashboard.TrackerSpec
 	focusM int
 	breakM int
-	m      map[string]*dashboard.Store
-	opened map[string]error
+	// checkIns and promptTime configure the daily tracker check-in prompt.
+	checkIns   bool
+	promptTime string
+	m          map[string]*dashboard.Store
+	opened     map[string]error
 }
 
 func newDashStores(cfgDir string, clock dashboard.Clock, loc *time.Location, track []dashboard.TrackerSpec, focusM, breakM int) *dashStores {
@@ -115,6 +118,7 @@ func (d *dashStores) get(deviceID string) (*dashboard.Store, error) {
 	s, err := dashboard.Open(dashboard.Options{
 		Path: path, Clock: d.clock, Location: d.loc, Trackers: d.track,
 		FocusMinutes: d.focusM, BreakMinutes: d.breakM,
+		CheckIns: d.checkIns, PromptTime: d.promptTime,
 	})
 	if err != nil {
 		d.opened[deviceID] = err
@@ -129,7 +133,7 @@ func (s *Server) initDashboard() {
 	in := s.cfg.Interactive
 	track := make([]dashboard.TrackerSpec, 0, len(in.Trackers))
 	for _, t := range in.Trackers {
-		track = append(track, dashboard.TrackerSpec{ID: t.ID, Name: t.Name})
+		track = append(track, dashboard.TrackerSpec{ID: t.ID, Name: t.Name, InitialDays: t.InitialDays})
 	}
 	loc := in.Loc
 	if loc == nil {
@@ -139,6 +143,7 @@ func (s *Server) initDashboard() {
 	}
 	s.dash = newDashStores(s.cfg.DataDir, s.now, loc, track,
 		in.FocusMinutes, in.BreakMinutes)
+	s.dash.checkIns, s.dash.promptTime = in.CheckIns, in.PromptTime
 	s.prov = &dashProvider{}
 }
 
@@ -404,7 +409,7 @@ func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 	}
 	pic := any(snap.Picture)
 	if pic == nil {
-		pic = unavailableState("picture")
+		pic = s.pictureSection()
 	}
 	return map[string]any{
 		"revision":     snap.Revision,
@@ -546,6 +551,40 @@ func (s *Server) trackersCheckIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap, err := store.CheckIn(req.TrackerID, req.Date, req.OnTrack, req.RequestID, req.Revision, s.cfg.Interactive.CheckIns)
+	if err != nil {
+		dashErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.dashboardResponse(snap))
+}
+
+// resetRequest is the POST /dashboard/trackers/reset payload.
+type resetRequest struct {
+	RequestID string `json:"request_id"`
+	Revision  int64  `json:"revision"`
+	TrackerID string `json:"tracker_id"`
+}
+
+// trackersReset handles POST /dashboard/trackers/reset: today becomes day 1.
+func (s *Server) trackersReset(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.interactiveDevice(w, r)
+	if !ok {
+		return
+	}
+	if !s.timerLimiter.allow(d.ID) {
+		writeErr(w, http.StatusTooManyRequests, "rate_limited", "Too many requests.")
+		return
+	}
+	var req resetRequest
+	if !dashboardState(w, r, &req, maxDashboardBody) {
+		return
+	}
+	store, err := s.dash.get(d.ID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "Could not load dashboard state.")
+		return
+	}
+	snap, err := store.ResetTracker(req.TrackerID, req.RequestID, req.Revision)
 	if err != nil {
 		dashErr(w, err)
 		return

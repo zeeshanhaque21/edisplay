@@ -26,8 +26,19 @@ def _run(args, timeout=70):
     return subprocess.run(["python3", WRAP] + args, capture_output=True, text=True, timeout=timeout)
 
 
-def ssh(command, timeout=70):
-    return _run(["ssh", command], timeout).stdout
+def ssh(command, timeout=70, attempts=3):
+    """Run a command on the Kindle; the Wi-Fi link drops sessions now and then, so retry."""
+    last = ""
+    for _ in range(attempts):
+        try:
+            p = _run(["ssh", command], timeout)
+        except subprocess.TimeoutExpired:
+            continue
+        last = p.stdout
+        if p.returncode == 0:
+            return last
+        time.sleep(3)
+    return last
 
 
 def pull(remote, local):

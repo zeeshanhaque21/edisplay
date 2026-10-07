@@ -77,9 +77,15 @@ def dashboard_state():
     # Replay the recorded actions into a small state machine so the dashboard
     # shows Pause/Resume/Stop exactly when the real server would.
     status = "idle"
+    phase = "focus"
     for record in timer_actions:
         action = record["body"].get("action")
-        if action in ("start", "resume"):
+        if action == "start":
+            phase = record["body"].get("phase", "focus")
+            # A focus session named "Quick..." finishes at once, so tests can see
+            # what the user is offered when a session ends.
+            status = "completed" if (phase == "focus" and str(record["body"].get("name", "")).startswith("Quick")) else "running"
+        elif action == "resume":
             status = "running"
         elif action == "pause":
             status = "paused"
@@ -106,10 +112,10 @@ def dashboard_state():
         "timezone": "America/Los_Angeles",
         "timer": {
             "status": status,
-            "phase": "focus",
+            "phase": phase,
             "name": started_name or (RECENT_NAMES[0] if RECENT_NAMES else ""),
             "deadline": "2026-10-06T22:07:38Z" if started_focus else None,
-            "remaining_seconds": 1500 if status != "idle" else 0,
+            "remaining_seconds": 1500 if status in ("running", "paused") else 0,
             "focused_seconds": 300,
             "focus_minutes": focus_minutes,
             "break_minutes": break_minutes,
