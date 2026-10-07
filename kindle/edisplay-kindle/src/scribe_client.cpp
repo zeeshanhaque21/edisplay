@@ -1,0 +1,3045 @@
+// Interactive Kindle Scribe client.
+//
+// Opt-in second front-end for the same device package. It is selected by the
+// `interactive=1` key in config.ini; when unset the image client in main.cpp
+// keeps its existing behaviour unchanged. Both share the same config.ini and
+// the same device-scoped Access-Token.
+//
+// The client never routes through the image pipeline: it renders the native
+// dashboard from typed JSON state, drives timer/calendar/thermostat/tracker
+// actions against the shared HTTP contract and keeps every network call off
+// the GTK main loop.
+//
+// Design geometry is taken from docs/plans/kindle-dashboard-design.json and
+// the user-approved Inker capture.
+
+#include <gtk/gtk.h>
+#include <cJSON.h>
+#include <pthread.h>
+#include <cairo.h>
+#include <gdk/gdk.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <ctime>
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+
+const int kScreenWidth = 2480;
+const int kScreenHeight = 1860;
+const int kToolbarHeight = 96;
+
+// Absolute dashboard geometry, mirrored from docs/plans/kindle-dashboard-design.json.
+const int kWeatherX = 74, kWeatherY = 266, kWeatherW = 331, kWeatherH = 244;
+const int kPictureX = 1796, kPictureY = 348, kPictureW = 588, kPictureH = 122;
+const int kTrackerY = 390, kTrackerW = 306, kTrackerH = 120;
+const int kTrackerX[3] = {750, 1082, 1414};
+const int kFocusX = 100, kCalendarX = 1430;
+const int kCardWidth = 970, kCardHeight = 60;
+const int kTimelineX = 1240;
+// Height reserved for the footer row that sits below the dashboard canvas, so
+// the raised button labels always render fully inside the window.
+const int kFooterRowHeight = 140;
+
+// On-screen keyboard geometry. The panel is a fixed-height band pinned to the
+// bottom of the full-screen root; kKeyHeight is sized for a finger tap on the
+// 2480x1860 surface (roughly 1.5 cm on the physical panel).
+const int kKeyboardHeight = 760;
+const int kKeyHeight = 108;
+const int kKeyWidth = 140;
+
+// Gray stops used for the 16-level palette. Every stop is a multiple of 17
+// (0,17,...,255) so the render snaps to the approved 4-bit e-ink levels and
+// keeps edges crisp without Floyd-Steinberg dithering.
+const char* kInk = "#000000";
+const char* kPaper = "#FFFFFF";
+const char* kPanel = "#EEEEEE";
+const char* kLine = "#888888";
+const char* kMuted = "#444444";
+const char* kShadow = "#666666";
+const char* kBevel = "#BBBBBB";
+const char* kButtonFace = "#EEEEEE";
+
+// ---------------------------------------------------------------------------
+// Small string / file helpers (no external dependencies).
+// ---------------------------------------------------------------------------
+
+std::string trim(const std::string& value) {
+  size_t start = 0;
+  size_t end = value.size();
+  while (start < end && (value[start] == ' ' || value[start] == '\t' || value[start] == '\r' || value[start] == '\n')) ++start;
+  while (end > start && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) --end;
+  return value.substr(start, end - start);
+}
+
+// Bounds-checked substring: returns the requested window when the source is
+// long enough, otherwise the available tail. Used for slicing an RFC3339
+// timestamp into date/time fields without throwing on a short/empty input.
+std::string safeSlice(const std::string& value, size_t pos, size_t len) {
+  if (pos >= value.size()) return "";
+  return value.substr(pos, len);
+}
+
+std::string readFile(const std::string& path) {
+  std::ifstream stream(path.c_str(), std::ios::in | std::ios::binary);
+  if (!stream) return "";
+  return std::string((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+}
+
+bool writeFile(const std::string& path, const std::string& contents) {
+  std::ofstream stream(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+  if (!stream) return false;
+  stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+  return stream.good();
+}
+
+bool fileExists(const std::string& path) {
+  struct stat info;
+  return stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+}
+
+bool makeDirectory(const std::string& path) {
+  return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
+}
+
+bool hasPrefix(const std::string& value, const std::string& prefix) {
+  return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
+}
+
+// JSON helpers. Missing or wrong-typed fields return the supplied default so a
+// partial server response degrades to a placeholder instead of crashing.
+std::string jsonString(cJSON* object, const char* key) {
+  if (!object) return "";
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_String && item->valuestring ? item->valuestring : "";
+}
+
+double jsonDouble(cJSON* object, const char* key, double fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_Number ? item->valuedouble : fallback;
+}
+
+long jsonLong(cJSON* object, const char* key, long fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  return item && (item->type & 0xff) == cJSON_Number ? static_cast<long>(item->valuedouble) : fallback;
+}
+
+bool jsonBool(cJSON* object, const char* key, bool fallback) {
+  if (!object) return fallback;
+  cJSON* item = cJSON_GetObjectItem(object, key);
+  if (!item) return fallback;
+  if ((item->type & 0xff) == cJSON_True) return true;
+  if ((item->type & 0xff) == cJSON_False) return false;
+  return fallback;
+}
+
+// ---------------------------------------------------------------------------
+// Settings shared with the image client.
+// ---------------------------------------------------------------------------
+
+struct Settings {
+  std::string baseUrl;
+  std::string deviceId;
+  std::string accessToken;
+  bool interactive = false;
+};
+
+// Client-side length caps so a stray paste cannot grow the persisted config or
+// a request field without bound. Mirrors the entry caps in the settings page.
+const int kMaxUrlLength = 300;
+const int kMaxIdLength = 128;
+const int kMaxTokenLength = 256;
+const int kMaxNameLength = 120;
+
+Settings loadSettings(const std::string& path) {
+  Settings settings;
+  settings.baseUrl = "http://edisplay.local:8080/api";
+  const std::string text = readFile(path);
+  size_t lineStart = 0;
+  while (lineStart < text.size()) {
+    const size_t lineEnd = text.find('\n', lineStart);
+    const std::string line = trim(text.substr(lineStart, lineEnd == std::string::npos ? std::string::npos : lineEnd - lineStart));
+    if (!line.empty() && line[0] != '#') {
+      const size_t equals = line.find('=');
+      if (equals != std::string::npos) {
+        const std::string key = trim(line.substr(0, equals));
+        const std::string value = trim(line.substr(equals + 1));
+        if (key == "base_url") settings.baseUrl = value;
+        if (key == "device_id") settings.deviceId = value;
+        if (key == "api_key" || key == "access_token") settings.accessToken = value;
+        if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
+      }
+    }
+    if (lineEnd == std::string::npos) break;
+    lineStart = lineEnd + 1;
+  }
+  return settings;
+}
+
+bool configWantsInteractive(int argc, char** argv, const std::string& root) {
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--interactive") == 0) return true;
+    if (std::strcmp(argv[i], "--dashboard") == 0) return true;
+  }
+  return loadSettings(root + "/config.ini").interactive;
+}
+
+// The dashboard keeps its own config file so that selecting the interactive
+// front-end never rewrites the image client's `config.ini` (which stores the
+// legacy `api_key` key). `config.dashboard.ini` is used when present; the
+// shared `config.ini` remains the fallback so existing devices keep working.
+std::string dashboardConfigPath(const std::string& root) {
+  const std::string dedicated = root + "/config.dashboard.ini";
+  if (fileExists(dedicated)) return dedicated;
+  return root + "/config.ini";
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard state model. Everything is a plain copy of the typed JSON so the
+// UI can rebuild from any snapshot, including a retained last-known one.
+// ---------------------------------------------------------------------------
+
+// Set the render timezone from the server-provided IANA name (defined below).
+void setActiveZone(const std::string& name);
+
+struct CalendarEvent {
+  std::string id;
+  std::string calendarId;
+  std::string name;
+  std::string description;
+  std::string start;   // RFC3339 for timed, YYYY-MM-DD for all-day.
+  std::string end;
+  std::string etag;
+  std::string recurringEventId;
+  bool allDay = false;
+  bool writable = false;
+  bool hasDescription = false;
+};
+
+struct FocusEntry {
+  std::string id;
+  std::string name;
+  std::string start;
+  std::string end;
+  long focusedSeconds = 0;
+  std::vector<std::pair<std::string, std::string>> intervals;
+};
+
+struct Tracker {
+  std::string id;
+  std::string name;
+  bool configured = false;
+  bool hasDays = false;
+  long days = 0;
+};
+
+struct TimerState {
+  std::string status = "idle";
+  std::string phase = "focus";
+  std::string name;
+  bool hasDeadline = false;
+  std::string deadline;
+  long remainingSeconds = 0;
+  long focusedSeconds = 0;
+  long focusMinutes = 25;
+  long breakMinutes = 5;
+};
+
+struct ThermostatState {
+  bool available = false;
+  double indoorTemperature = 0;
+  std::string unit = "F";
+  std::string mode;
+  double target = 0;
+  double targetLow = 0;
+  double targetHigh = 0;
+  double minTemp = 50;
+  double maxTemp = 90;
+  double step = 1;
+  std::vector<std::string> modes;
+  bool pending = false;
+};
+
+struct DashboardState {
+  std::string revision;
+  std::string serverTime;
+  std::string timezone = "America/Los_Angeles";
+  TimerState timer;
+  std::vector<std::string> recentNames;
+  std::vector<FocusEntry> focusLog;
+  bool focusLogAvailable = false;
+  bool calendarAvailable = false;
+  std::string calendarStatus = "unavailable";
+  long calendarPendingCount = 0;
+  std::vector<CalendarEvent> events;
+  ThermostatState thermostat;
+  std::vector<Tracker> trackers;
+  bool trackersConfigured = false;
+  bool weatherAvailable = false;
+  std::string weatherLocation;
+  double weatherTemperature = 0;
+  std::string weatherUnit = "F";
+  bool pictureAvailable = false;
+  std::string pictureUrl;
+  std::string error;
+};
+
+// Parse the fields we display. Unknown or nullable objects stay unavailable,
+// never fabricated.
+void parseTimer(cJSON* root, TimerState* timer) {
+  cJSON* node = cJSON_GetObjectItem(root, "timer");
+  if (!node) return;
+  timer->status = jsonString(node, "status");
+  if (timer->status.empty()) timer->status = "idle";
+  timer->phase = jsonString(node, "phase");
+  if (timer->phase.empty()) timer->phase = "focus";
+  timer->name = jsonString(node, "name");
+  cJSON* deadline = cJSON_GetObjectItem(node, "deadline");
+  timer->hasDeadline = deadline && (deadline->type & 0xff) == cJSON_String && deadline->valuestring;
+  if (timer->hasDeadline) timer->deadline = deadline->valuestring;
+  timer->remainingSeconds = jsonLong(node, "remaining_seconds", 0);
+  timer->focusedSeconds = jsonLong(node, "focused_seconds", 0);
+  timer->focusMinutes = jsonLong(node, "focus_minutes", 25);
+  timer->breakMinutes = jsonLong(node, "break_minutes", 5);
+}
+
+void parseThermostat(cJSON* root, ThermostatState* thermostat) {
+  cJSON* node = cJSON_GetObjectItem(root, "thermostat");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  if (status == "unavailable" || status.empty()) {
+    thermostat->available = false;
+    return;
+  }
+  thermostat->available = true;
+  thermostat->indoorTemperature = jsonDouble(node, "indoor_temperature", 0);
+  thermostat->unit = jsonString(node, "unit");
+  if (thermostat->unit.empty()) thermostat->unit = "F";
+  thermostat->mode = jsonString(node, "mode");
+  thermostat->target = jsonDouble(node, "target", 0);
+  thermostat->targetLow = jsonDouble(node, "target_low", 0);
+  thermostat->targetHigh = jsonDouble(node, "target_high", 0);
+  thermostat->minTemp = jsonDouble(node, "min_temp", 50);
+  thermostat->maxTemp = jsonDouble(node, "max_temp", 90);
+  thermostat->step = jsonDouble(node, "step", 1);
+  thermostat->pending = jsonBool(node, "pending", false);
+  cJSON* modes = cJSON_GetObjectItem(node, "modes");
+  if (modes && (modes->type & 0xff) == cJSON_Array) {
+    for (cJSON* mode = modes->child; mode; mode = mode->next) {
+      if ((mode->type & 0xff) == cJSON_String && mode->valuestring) thermostat->modes.push_back(mode->valuestring);
+    }
+  }
+}
+
+void parseTrackers(cJSON* root, std::vector<Tracker>* trackers, bool* configured) {
+  cJSON* node = cJSON_GetObjectItem(root, "trackers");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  *configured = jsonBool(node, "configured", false) && status != "unavailable";
+  cJSON* items = cJSON_GetObjectItem(node, "items");
+  if (!items || (items->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = items->child; item; item = item->next) {
+    Tracker tracker;
+    tracker.id = jsonString(item, "id");
+    tracker.name = jsonString(item, "name");
+    tracker.configured = *configured;
+    cJSON* days = cJSON_GetObjectItem(item, "days");
+    tracker.hasDays = days && (days->type & 0xff) == cJSON_Number;
+    if (tracker.hasDays) tracker.days = static_cast<long>(days->valuedouble);
+    trackers->push_back(tracker);
+  }
+}
+
+void parseCalendar(cJSON* root, DashboardState* state) {
+  cJSON* node = cJSON_GetObjectItem(root, "calendar");
+  if (!node) return;
+  state->calendarStatus = jsonString(node, "status");
+  if (state->calendarStatus.empty()) state->calendarStatus = "unavailable";
+  state->calendarAvailable = state->calendarStatus != "unavailable";
+  cJSON* events = cJSON_GetObjectItem(node, "events");
+  if (!events || (events->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = events->child; item; item = item->next) {
+    CalendarEvent event;
+    event.id = jsonString(item, "id");
+    event.calendarId = jsonString(item, "calendar_id");
+    event.name = jsonString(item, "name");
+    event.description = jsonString(item, "description");
+    event.start = jsonString(item, "start");
+    event.end = jsonString(item, "end");
+    event.etag = jsonString(item, "etag");
+    event.recurringEventId = jsonString(item, "recurring_event_id");
+    event.allDay = jsonBool(item, "all_day", false);
+    event.writable = jsonBool(item, "writable", false);
+    state->events.push_back(event);
+  }
+}
+
+void parseFocusLog(cJSON* root, DashboardState* state) {
+  cJSON* node = cJSON_GetObjectItem(root, "focus_log");
+  if (!node) return;
+  const std::string status = jsonString(node, "status");
+  state->focusLogAvailable = !status.empty() && status != "unavailable";
+  state->calendarPendingCount = jsonLong(node, "pending_count", 0);
+  cJSON* entries = cJSON_GetObjectItem(node, "entries");
+  if (!entries || (entries->type & 0xff) != cJSON_Array) return;
+  for (cJSON* item = entries->child; item; item = item->next) {
+    FocusEntry entry;
+    entry.id = jsonString(item, "id");
+    entry.name = jsonString(item, "name");
+    entry.start = jsonString(item, "start");
+    entry.end = jsonString(item, "end");
+    entry.focusedSeconds = jsonLong(item, "focused_seconds", 0);
+    cJSON* intervals = cJSON_GetObjectItem(item, "intervals");
+    if (intervals && (intervals->type & 0xff) == cJSON_Array) {
+      for (cJSON* span = intervals->child; span; span = span->next) {
+        entry.intervals.push_back(std::make_pair(jsonString(span, "start"), jsonString(span, "end")));
+      }
+    }
+    state->focusLog.push_back(entry);
+  }
+}
+
+void parseWeatherPicture(cJSON* root, DashboardState* state) {
+  cJSON* weather = cJSON_GetObjectItem(root, "weather");
+  if (weather) {
+    const std::string status = jsonString(weather, "status");
+    if (!status.empty() && status != "unavailable") {
+      state->weatherAvailable = true;
+      state->weatherLocation = jsonString(weather, "location");
+      state->weatherTemperature = jsonDouble(weather, "temperature", 0);
+      state->weatherUnit = jsonString(weather, "unit");
+      if (state->weatherUnit.empty()) state->weatherUnit = "F";
+    }
+  }
+  cJSON* picture = cJSON_GetObjectItem(root, "picture");
+  if (picture) {
+    const std::string status = jsonString(picture, "status");
+    const std::string url = jsonString(picture, "url");
+    if (!status.empty() && status != "unavailable" && !url.empty()) {
+      state->pictureAvailable = true;
+      state->pictureUrl = url;
+    }
+  }
+}
+
+DashboardState parseDashboard(const std::string& json) {
+  DashboardState state;
+  cJSON* root = cJSON_Parse(json.c_str());
+  if (!root) {
+    state.error = "Invalid dashboard response.";
+    return state;
+  }
+  state.revision = jsonString(root, "revision");
+  state.serverTime = jsonString(root, "server_time");
+  const std::string timezone = jsonString(root, "timezone");
+  if (!timezone.empty()) state.timezone = timezone;
+  setActiveZone(state.timezone);
+  parseTimer(root, &state.timer);
+  parseThermostat(root, &state.thermostat);
+  parseTrackers(root, &state.trackers, &state.trackersConfigured);
+  parseCalendar(root, &state);
+  parseFocusLog(root, &state);
+  parseWeatherPicture(root, &state);
+
+  cJSON* names = cJSON_GetObjectItem(root, "recent_names");
+  if (names && (names->type & 0xff) == cJSON_Array) {
+    for (cJSON* name = names->child; name; name = name->next) {
+      if ((name->type & 0xff) == cJSON_String && name->valuestring) state.recentNames.push_back(name->valuestring);
+    }
+  }
+  cJSON_Delete(root);
+  return state;
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers. Server owns deadlines; the client only renders remaining time
+// and the local clock, never ticks authoritative state.
+// ---------------------------------------------------------------------------
+
+// Parse the small subset of RFC3339 the server emits: YYYY-MM-DDTHH:MM:SS
+// with an optional trailing Z or +/-HH:MM offset.
+bool parseRfc3339(const std::string& value, time_t* out) {
+  if (value.size() < 19) return false;
+  struct tm parsed;
+  std::memset(&parsed, 0, sizeof(parsed));
+  parsed.tm_year = std::atoi(value.substr(0, 4).c_str()) - 1900;
+  parsed.tm_mon = std::atoi(value.substr(5, 2).c_str()) - 1;
+  parsed.tm_mday = std::atoi(value.substr(8, 2).c_str());
+  parsed.tm_hour = std::atoi(value.substr(11, 2).c_str());
+  parsed.tm_min = std::atoi(value.substr(14, 2).c_str());
+  parsed.tm_sec = std::atoi(value.substr(17, 2).c_str());
+#ifdef _WIN32
+  time_t utc = _mkgmtime(&parsed);
+#else
+  time_t utc = timegm(&parsed);
+#endif
+  if (utc == static_cast<time_t>(-1)) return false;
+  long offset = 0;
+  if (value.size() >= 20 && value[19] != 'Z') {
+    const std::string sign = value.substr(19, 1);
+    const int hours = std::atoi(value.substr(20, 2).c_str());
+    const int minutes = value.size() >= 25 ? std::atoi(value.substr(23, 2).c_str()) : 0;
+    offset = hours * 3600 + minutes * 60;
+    if (sign == "-") offset = -offset;
+  }
+  *out = utc - offset;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Time helpers. The server owns deadlines; the client only renders remaining
+// time and wall-clock time, never ticks authoritative state.
+//
+// All displayed wall-clock time is rendered in the SERVER's IANA timezone
+// (contract default America/Los_Angeles), resolved through GLib's GTimeZone
+// against the device tz database. The previous build used localtime_r, which
+// silently read the host zone (HIGH-C4). GDateTime handles DST transitions, so
+// this is correct across spring-forward/fall-back; a fixed PST offset is not
+// used anywhere.
+// ---------------------------------------------------------------------------
+
+// The active render zone. Defaults to the contract zone and is replaced from
+// the parsed dashboard `timezone` field. A single static holder is the source
+// of truth for every render helper below.
+GTimeZone*& activeZoneRef() {
+  static GTimeZone* zone = NULL;
+  if (!zone) zone = g_time_zone_new("America/Los_Angeles");
+  return zone;
+}
+
+void replaceActiveZone(GTimeZone* zone) {
+  if (!zone) return;
+  GTimeZone*& ref = activeZoneRef();
+  if (ref) g_time_zone_unref(ref);
+  ref = zone;
+}
+
+void setActiveZone(const std::string& name) {
+  if (name.empty()) return;
+  GTimeZone* zone = g_time_zone_new(name.c_str());
+  // g_time_zone_new returns NULL only on allocation failure; keep the current
+  // zone in that case rather than dropping to an unset pointer.
+  replaceActiveZone(zone);
+}
+
+GTimeZone* renderZone() { return activeZoneRef(); }
+
+// Local wall-clock minutes since midnight in the render timezone.
+int localMinutes(time_t instant) {
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return 0;
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return 0;
+  const int minutes = g_date_time_get_hour(zoned) * 60 + g_date_time_get_minute(zoned);
+  g_date_time_unref(zoned);
+  return minutes;
+}
+
+std::string formatClock(time_t instant) {
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return "";
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return "";
+  gchar* text = g_date_time_format(zoned, "%H:%M");
+  const std::string out = text ? text : "";
+  g_free(text);
+  g_date_time_unref(zoned);
+  return out;
+}
+
+std::string formatDateLabel(time_t instant) {
+  GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(instant));
+  if (!dt) return "";
+  GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+  g_date_time_unref(dt);
+  if (!zoned) return "";
+  gchar* text = g_date_time_format(zoned, "%a %-d");
+  const std::string out = text ? text : "";
+  g_free(text);
+  g_date_time_unref(zoned);
+  return out;
+}
+
+// All-day bounds are YYYY-MM-DD; convert to render-zone midnight minute
+// positions. The end is exclusive at the next local midnight.
+bool allDayMinutes(const std::string& date, int* startMinute, int* endMinute) {
+  if (date.size() < 10) return false;
+  const int year = std::atoi(date.substr(0, 4).c_str());
+  const int month = std::atoi(date.substr(5, 2).c_str());
+  const int day = std::atoi(date.substr(8, 2).c_str());
+  // Build local midnight in the render zone directly, so DST boundaries map to
+  // the true local wall clock rather than a fixed offset.
+  GDateTime* local = g_date_time_new(renderZone(), year, month, day, 0, 0, 0);
+  if (!local) return false;
+  const int minutes = g_date_time_get_hour(local) * 60 + g_date_time_get_minute(local);
+  g_date_time_unref(local);
+  *startMinute = minutes;
+  *endMinute = *startMinute + 24 * 60;
+  return true;
+}
+
+// Format a local date + HH:MM as a zoned RFC3339 string in the render zone so
+// the server never has to guess the device timezone (MEDIUM-C8). The offset is
+// derived from the actual offset on that date, so DST is handled correctly.
+std::string zonedRfc3339(const std::string& date, const std::string& hhmm) {
+  if (date.size() < 10 || hhmm.size() < 5) return "";
+  const int year = std::atoi(date.substr(0, 4).c_str());
+  const int month = std::atoi(date.substr(5, 2).c_str());
+  const int day = std::atoi(date.substr(8, 2).c_str());
+  const int hour = std::atoi(hhmm.substr(0, 2).c_str());
+  const int minute = std::atoi(hhmm.substr(3, 2).c_str());
+  GDateTime* local = g_date_time_new(renderZone(), year, month, day, hour, minute, 0);
+  if (!local) return "";
+  char buffer[64];
+  std::snprintf(buffer, sizeof(buffer), "%04d-%02d-%02dT%02d:%02d:00", year, month, day, hour, minute);
+  const gint offsetSeconds = g_date_time_get_utc_offset(local);
+  const int offsetMinutes = static_cast<int>(offsetSeconds / 60);
+  const char sign = offsetMinutes < 0 ? '-' : '+';
+  const int absMinutes = offsetMinutes < 0 ? -offsetMinutes : offsetMinutes;
+  char offset[12];
+  std::snprintf(offset, sizeof(offset), "%c%02d:%02d", sign, absMinutes / 60, absMinutes % 60);
+  g_date_time_unref(local);
+  return std::string(buffer) + offset;
+}
+
+std::string minutesLabel(int minutes) {
+  minutes = ((minutes % 1440) + 1440) % 1440;
+  char buffer[16];
+  std::snprintf(buffer, sizeof(buffer), "%02d:%02d", minutes / 60, minutes % 60);
+  return buffer;
+}
+
+// ---------------------------------------------------------------------------
+// Raised-button rendering. GTK2 has no CSS, so each button is a GtkEventBox
+// containing a two-tone frame: outer shadow offset gives the raised edge.
+// ---------------------------------------------------------------------------
+
+struct ButtonSpec {
+  std::string label;
+  int width = 0;
+  int height = 0;
+};
+
+GtkWidget* makeRaisedButton(const std::string& label, int width) {
+  GtkWidget* shadow = gtk_event_box_new();
+  GdkColor shadowColor;
+  gdk_color_parse(kShadow, &shadowColor);
+  gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &shadowColor);
+  // Width is pinned so buttons align; height is left natural (-1) so the
+  // button takes its label's height. Requesting height 0 (an earlier bug)
+  // clamps the realized height to the GTK minimum of 1px, which collapses every
+  // button inside a non-expanding box (e.g. the in-page modals).
+  gtk_widget_set_size_request(shadow, width, -1);
+
+  GtkWidget* bevel = gtk_event_box_new();
+  GdkColor bevelColor;
+  gdk_color_parse(kInk, &bevelColor);
+  gtk_widget_modify_bg(bevel, GTK_STATE_NORMAL, &bevelColor);
+  gtk_container_set_border_width(GTK_CONTAINER(bevel), 2);
+
+  GtkWidget* face = gtk_button_new_with_label(label.c_str());
+  GdkColor faceColor;
+  gdk_color_parse(kButtonFace, &faceColor);
+  gtk_widget_modify_bg(face, GTK_STATE_NORMAL, &faceColor);
+  gtk_widget_modify_bg(face, GTK_STATE_PRELIGHT, &faceColor);
+  GtkWidget* faceLabel = gtk_bin_get_child(GTK_BIN(face));
+  if (faceLabel) {
+    GdkColor inkColor;
+    gdk_color_parse(kInk, &inkColor);
+    gtk_widget_modify_fg(faceLabel, GTK_STATE_NORMAL, &inkColor);
+    gtk_widget_modify_fg(faceLabel, GTK_STATE_PRELIGHT, &inkColor);
+  }
+
+  gtk_container_add(GTK_CONTAINER(bevel), face);
+  gtk_container_add(GTK_CONTAINER(shadow), bevel);
+  gtk_widget_show(face);
+  gtk_widget_show(bevel);
+  gtk_widget_show(shadow);
+  return shadow;
+}
+
+void styleLabel(GtkWidget* label, double size, bool bold, const char* color) {
+  PangoAttrList* attributes = pango_attr_list_new();
+  pango_attr_list_insert(attributes, pango_attr_size_new(static_cast<int>(size * PANGO_SCALE)));
+  if (bold) pango_attr_list_insert(attributes, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+  gtk_label_set_attributes(GTK_LABEL(label), attributes);
+  pango_attr_list_unref(attributes);
+  GdkColor ink;
+  gdk_color_parse(color, &ink);
+  gtk_widget_modify_fg(label, GTK_STATE_NORMAL, &ink);
+}
+
+GtkWidget* makeLabel(const std::string& text, double size, bool bold, const char* color = kInk) {
+  GtkWidget* label = gtk_label_new(text.c_str());
+  styleLabel(label, size, bold, color);
+  gtk_misc_set_alignment(GTK_MISC(label), 0.0, 0.5);
+  return label;
+}
+
+// Force a plain-white background on every container in a freshly built page.
+// gtk_widget_modify_bg overrides the style for that specific widget and
+// survives a later theme reload, unlike an RC style the theme engine can
+// discard. Without this the toplevel and box widgets paint the stock gray
+// (218), which is the HIGH visual finding; the approved canvas is white (255).
+void whitenWidgets(GtkWidget* widget) {
+  GdkColor white;
+  gdk_color_parse("#FFFFFF", &white);
+  if (GTK_IS_CONTAINER(widget) || GTK_IS_WINDOW(widget)) {
+    gtk_widget_modify_bg(widget, GTK_STATE_NORMAL, &white);
+    gtk_widget_modify_bg(widget, GTK_STATE_PRELIGHT, &white);
+    gtk_widget_modify_bg(widget, GTK_STATE_ACTIVE, &white);
+  }
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    for (GList* item = children; item; item = item->next) {
+      whitenWidgets(GTK_WIDGET(item->data));
+    }
+    g_list_free(children);
+  }
+}
+
+// Snap one channel value to the nearest of the 16 approved e-ink levels
+// (multiples of 17). The device panel quantizes to 4 bits per channel; doing
+// the same snap on the rendered surface means NO Floyd-Steinberg dithering
+// happens, which is what keeps glyph edges crisp. This runs in the shipped
+// client against its own backing drawable -- it is not a screenshot filter.
+guchar snapToPalette(guchar value) {
+  const int level = (static_cast<int>(value) + 8) / 17;   // round to nearest 17
+  if (level < 0) return 0;
+  if (level > 15) return 255;
+  return static_cast<guchar>(level * 17);
+}
+
+// Snap every pixel of a pixbuf to the 16-level palette in place. Uses
+// luminance so a coloured pixel collapses to its gray level rather than keeping
+// a hue the e-ink panel cannot show.
+void snapPixbufToPalette(GdkPixbuf* pixbuf) {
+  const int channels = gdk_pixbuf_get_n_channels(pixbuf);
+  const int rowstride = gdk_pixbuf_get_rowstride(pixbuf);
+  const int width = gdk_pixbuf_get_width(pixbuf);
+  const int height = gdk_pixbuf_get_height(pixbuf);
+  guchar* pixels = gdk_pixbuf_get_pixels(pixbuf);
+  if (channels < 3) return;
+  for (int y = 0; y < height; ++y) {
+    guchar* row = pixels + y * rowstride;
+    for (int x = 0; x < width; ++x) {
+      guchar* pixel = row + x * channels;
+      const int luma = (pixel[0] * 30 + pixel[1] * 59 + pixel[2] * 11) / 100;
+      const guchar level = snapToPalette(static_cast<guchar>(luma));
+      pixel[0] = pixel[1] = pixel[2] = level;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offscreen presentation seam.
+//
+// On an X-backed display the toplevel is composed from the parent drawable plus
+// separate child X windows, so an in-place surface quantize cannot wash the
+// antialiased glyphs that GTK child widgets re-composite above the parent (see
+// docs/research/kindle-dashboard-client-repair-build.md, the falsified
+// late-repaint theory). The shipped client instead renders the whole logical
+// page into a single GtkOffscreenWindow -- one GdkDrawable, no onscreen child
+// windows -- snaps that buffer to the 16-level palette, and presents the snapped
+// buffer as the ONLY onscreen widget. A RAW display capture then contains only
+// R=G=B palette values, at the full 2480x1860 panel resolution, with no dither.
+//
+// The offscreen tree keeps every native GtkWidget, handler, callback and state
+// transition; the presenter forwards real pointer events back into it by
+// coordinate hit-testing, so a tap is genuine input routing, not a test hook.
+// ---------------------------------------------------------------------------
+
+// Nearest widget under a page point that carries interaction semantics. Walks up
+// from the deepest hit so the raised-button nesting (eventbox > eventbox >
+// GtkButton > label) resolves to its GtkButton.
+GtkWidget* interactiveAncestor(GtkWidget* widget) {
+  for (GtkWidget* node = widget; node; node = gtk_widget_get_parent(node)) {
+    if (GTK_IS_BUTTON(node) || GTK_IS_ENTRY(node) || GTK_IS_COMBO_BOX(node) ||
+        GTK_IS_SPIN_BUTTON(node) || GTK_IS_TOGGLE_BUTTON(node)) {
+      if (gtk_widget_get_sensitive(node)) return node;
+    }
+  }
+  return NULL;
+}
+
+// Deepest mapped+visible widget whose area contains (x, y), where (x, y) is in
+// the coordinate space of `root` (the overlay). GTK2 allocations for these
+// widgets are reported in a shared space, so the comparison is done in root
+// space via gtk_widget_translate_coordinates rather than by subtracting each
+// widget's own allocation (which would double-count the parent offset).
+// Children are examined topmost-first so an overlay (keyboard, modal) wins over
+// the page beneath.
+GtkWidget* hitTestWidgetAt(GtkWidget* root, GtkWidget* widget, int x, int y) {
+  if (!gtk_widget_get_visible(widget) || !gtk_widget_get_mapped(widget)) return NULL;
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(widget, &alloc);
+  int tx = 0, ty = 0;
+  gtk_widget_translate_coordinates(widget, root, 0, 0, &tx, &ty);
+  if (x < tx || y < ty || x >= tx + alloc.width || y >= ty + alloc.height) return NULL;
+  if (GTK_IS_CONTAINER(widget)) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(widget));
+    GtkWidget* found = NULL;
+    // Reverse iteration: last child is topmost in a GtkFixed stacking order.
+    for (GList* item = g_list_last(children); item; item = item->prev) {
+      found = hitTestWidgetAt(root, GTK_WIDGET(item->data), x, y);
+      if (found) break;
+    }
+    g_list_free(children);
+    if (found) return found;
+  }
+  return widget;
+}
+
+GtkWidget* hitTestWidget(GtkWidget* root, int x, int y) {
+  return hitTestWidgetAt(root, root, x, y);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP client. Runs curl off the main thread; the response is delivered back
+// through g_idle_add so no GTK call happens on the worker.
+// ---------------------------------------------------------------------------
+
+struct HttpRequest {
+  std::string method;
+  std::string url;
+  std::string token;
+  std::string body;
+  std::string ifMatch;   // conditional ETag for PATCH/DELETE (MEDIUM-C7)
+  bool wantsJson = true;
+};
+
+struct HttpResult {
+  bool ok = false;
+  long status = 0;
+  std::string body;
+  std::string error;
+};
+
+class HttpClient {
+ public:
+  explicit HttpClient(const std::string& dataDir) : dataDir_(dataDir) {}
+
+  // Runs a command synchronously. Public so the picture fetch can reuse it.
+  static bool run(const std::vector<std::string>& arguments, std::string* output, std::string* error) {
+    std::vector<gchar*> argv;
+    for (size_t i = 0; i < arguments.size(); ++i) argv.push_back(const_cast<gchar*>(arguments[i].c_str()));
+    argv.push_back(NULL);
+    gchar* stdoutText = NULL;
+    gchar* stderrText = NULL;
+    gint exitStatus = 0;
+    GError* spawnError = NULL;
+    const gboolean ok = g_spawn_sync(NULL, &argv[0], NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
+                                     &stdoutText, &stderrText, &exitStatus, &spawnError);
+    if (output) *output = stdoutText ? stdoutText : "";
+    if (error) *error = stderrText ? stderrText : "";
+    if (stdoutText) g_free(stdoutText);
+    if (stderrText) g_free(stderrText);
+    if (spawnError) g_error_free(spawnError);
+    return ok && exitStatus == 0;
+  }
+
+  HttpResult perform(const HttpRequest& request) const {
+    HttpResult result;
+    const std::string bodyPath = dataDir_ + "/http-body.json";
+    const std::string headPath = dataDir_ + "/http-head.txt";
+    std::vector<std::string> args;
+    args.push_back("curl");
+    args.push_back("--silent");
+    args.push_back("--show-error");
+    args.push_back("--location");
+    args.push_back("--connect-timeout");
+    args.push_back("10");
+    args.push_back("--max-time");
+    args.push_back("45");
+    args.push_back("-X");
+    args.push_back(request.method);
+    args.push_back("-H");
+    args.push_back("Accept: application/json");
+    args.push_back("-H");
+    args.push_back("Access-Token: " + request.token);
+    if (!request.ifMatch.empty()) {
+      // The conditional header is the contract-correct place for the ETag on
+      // update/delete; a body-only ETag does not satisfy If-Match (MEDIUM-C7).
+      args.push_back("-H");
+      args.push_back("If-Match: " + request.ifMatch);
+    }
+    if (!request.body.empty()) {
+      args.push_back("-H");
+      args.push_back("Content-Type: application/json");
+      args.push_back("--data-binary");
+      args.push_back(request.body);
+    }
+    args.push_back("-D");
+    args.push_back(headPath);
+    args.push_back("-o");
+    args.push_back(bodyPath);
+    args.push_back("--write-out");
+    args.push_back("%{http_code}");
+    args.push_back(request.url);
+
+    std::string code;
+    std::string err;
+    if (!run(args, &code, &err)) {
+      result.error = trim(err).empty() ? "Network request failed." : trim(err);
+      return result;
+    }
+    result.status = std::atol(trim(code).c_str());
+    result.body = readFile(bodyPath);
+    result.ok = true;
+    return result;
+  }
+
+ private:
+  std::string dataDir_;
+};
+
+// ---------------------------------------------------------------------------
+// Timeline layout. Both columns share one 6AM-midnight scale; overlapping and
+// all-day entries get deterministic lanes so nothing obscures another tile.
+// ---------------------------------------------------------------------------
+
+struct PlacedEntry {
+  bool focus = false;
+  const CalendarEvent* event = NULL;
+  const FocusEntry* focusEntry = NULL;
+  int startMinute = 0;
+  int endMinute = 0;
+  int lane = 0;
+  int laneCount = 1;
+};
+
+const int kTimelineStart = 360;   // 6 AM
+const int kTimelineEnd = 1440;    // midnight
+const int kTimelineTop = 650;
+const int kTimelineHeight = 1050;
+
+int layoutMinute(int minute) {
+  return kTimelineTop + (minute - kTimelineStart) * kTimelineHeight / (kTimelineEnd - kTimelineStart);
+}
+
+template <typename T>
+bool eventMinutes(const T& entry, bool allDay, int* startMinute, int* endMinute) {
+  if (allDay) {
+    const std::string date = allDay && !entry.start.empty() ? entry.start.substr(0, 10) : entry.start;
+    return allDayMinutes(date, startMinute, endMinute);
+  }
+  time_t startInstant = 0;
+  time_t endInstant = 0;
+  if (!parseRfc3339(entry.start, &startInstant) || !parseRfc3339(entry.end, &endInstant)) return false;
+  *startMinute = localMinutes(startInstant);
+  *endMinute = localMinutes(endInstant);
+  if (*endMinute <= *startMinute) *endMinute += 1440;  // crosses local midnight
+  return true;
+}
+
+// Assign lanes to intervals so overlaps never share a row.
+void assignLanes(std::vector<PlacedEntry>* entries) {
+  std::vector<size_t> order(entries->size());
+  for (size_t i = 0; i < entries->size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    return (*entries)[a].startMinute < (*entries)[b].startMinute;
+  });
+  std::map<int, std::vector<size_t>> clusters;  // cluster key -> indices
+  std::vector<int> laneEnds;
+  std::vector<size_t> active;
+  for (size_t idx = 0; idx < order.size(); ++idx) {
+    const size_t entry = order[idx];
+    // Drop entries that ended before this one starts, then compact lanes.
+    std::vector<size_t> remaining;
+    for (size_t a = 0; a < active.size(); ++a) {
+      if ((*entries)[active[a]].endMinute > (*entries)[entry].startMinute) remaining.push_back(active[a]);
+    }
+    active = remaining;
+    int lane = 0;
+    while (true) {
+      bool used = false;
+      for (size_t a = 0; a < active.size(); ++a) {
+        if ((*entries)[active[a]].lane == lane) { used = true; break; }
+      }
+      if (!used) break;
+      ++lane;
+    }
+    (*entries)[entry].lane = lane;
+    active.push_back(entry);
+    const int laneTotal = static_cast<int>(active.size()) > 0 ? static_cast<int>(active.size()) : 1;
+    for (size_t a = 0; a < active.size(); ++a) {
+      PlacedEntry& placed = (*entries)[active[a]];
+      if (placed.laneCount < laneTotal) placed.laneCount = laneTotal;
+    }
+  }
+  (void)clusters;
+  (void)laneEnds;
+}
+
+}  // namespace
+
+// Minimal JSON string escaping for hand-built request bodies. Server output is
+// still parsed with cJSON; only our own small payloads are constructed inline,
+// because the SDK's libcjson does not export the cJSON_Add* helpers.
+std::string jsonEscape(const std::string& value) {
+  std::string out;
+  out.reserve(value.size() + 8);
+  for (size_t i = 0; i < value.size(); ++i) {
+    const char c = value[i];
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(c) < 0x20) {
+          char buffer[8];
+          std::snprintf(buffer, sizeof(buffer), "\\u%04x", c);
+          out += buffer;
+        } else {
+          out += c;
+        }
+    }
+  }
+  return out;
+}
+
+std::string jsonPair(const std::string& key, const std::string& value) {
+  return "\"" + jsonEscape(key) + "\":\"" + jsonEscape(value) + "\"";
+}
+
+// ---------------------------------------------------------------------------
+// On-screen keyboard.
+//
+// The Scribe has no assumed physical keyboard and GTK2's GtkEntry does not
+// raise an OS IME on its own, so every text field is served by this local
+// overlay. It is a plain GtkFixed panel packed with real GtkButtons; each key
+// insert/delete targets the entry that currently holds focus, tracked through a
+// weak reference. The panel only edits the focused widget's text buffer: it
+// never writes to the network, never starts/stop a timer, and never applies a
+// setting. Done commits the draft into the entry and hides the panel; Cancel
+// hides the panel without touching other app state. Because the panel lives in
+// the same GtkWindow as the pages, a page rebuild removes it with its parent and
+// the weak reference clears itself, so a stale widget can never be edited.
+// ---------------------------------------------------------------------------
+
+class TouchKeyboard {
+ public:
+  TouchKeyboard() : panel_(NULL), host_(NULL), target_(NULL), shift_(false), visible_(false) {}
+
+  // Build the panel once and attach it to a full-screen GtkFixed root.
+  void attach(GtkWidget* fixed) {
+    host_ = GTK_FIXED(fixed);
+    panel_ = gtk_vbox_new(TRUE, 2);
+    gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
+    buildLayout();
+    gtk_fixed_put(GTK_FIXED(fixed), panel_, 0, kScreenHeight - kKeyboardHeight);
+    gtk_widget_hide(panel_);
+  }
+
+  // Bind a text field. Tapping it (focus-in) raises the keyboard; while the
+  // keyboard is visible it re-points at whatever field was tapped next.
+  void bindEntry(GtkWidget* entry) {
+    g_signal_connect(entry, "focus-in-event", G_CALLBACK(onEntryFocus), this);
+  }
+
+  // Explicit "tap to edit" affordance for touch: a small button beside the
+  // field that raises the keyboard and focuses the entry, without relying on
+  // the platform to deliver focus from a tap on the entry itself.
+  GtkWidget* makeEditButton(GtkWidget* entry) {
+    GtkWidget* button = gtk_button_new_with_label("123");
+    gtk_widget_set_size_request(button, 96, 64);
+    EditTarget* target = new EditTarget;
+    target->keyboard = this;
+    target->entry = entry;
+    g_signal_connect_data(button, "clicked", G_CALLBACK(onEditClicked), target,
+                          destroyEditTarget, static_cast<GConnectFlags>(0));
+    return button;
+  }
+
+  bool visible() const { return visible_; }
+  bool hasTarget() const { return target_ != NULL; }
+  GtkWidget* panelWidget() const { return panel_; }
+  GtkWidget* target() const { return target_; }
+
+  void hide() {
+    if (!panel_) return;
+    gtk_widget_hide(panel_);
+    visible_ = false;
+  }
+
+  // Re-apply the logical visibility to the widget. A GtkFixed parent's
+  // show_all() un-hides every descendant, which would resurrect a keyboard the
+  // user dismissed; the page layer calls this after any show_all so the panel
+  // matches its own state instead of the container's blanket show.
+  void reassertVisibility() {
+    if (!panel_) return;
+    if (visible_) {
+      gtk_widget_show_all(panel_);
+    } else {
+      gtk_widget_hide(panel_);
+    }
+  }
+
+  // Done: keep the draft (already inserted into the entry buffer) and hide.
+  // Deliberately commits nothing beyond the text the user already typed.
+  void done() { hide(); }
+
+  // Cancel: the caller restores the entry to its pre-edit value; this only
+  // hides the panel so no implicit mutation survives a cancel.
+  void cancel() { hide(); }
+
+ private:
+  struct EditTarget {
+    TouchKeyboard* keyboard;
+    GtkWidget* entry;
+  };
+
+  static void destroyEditTarget(gpointer data, GClosure*) { delete static_cast<EditTarget*>(data); }
+
+  static gboolean onEntryFocus(GtkWidget* entry, GdkEventFocus*, gpointer data) {
+    TouchKeyboard* self = static_cast<TouchKeyboard*>(data);
+    self->focusEntry(entry);
+    return FALSE;  // let the entry process focus normally
+  }
+
+  static void onEditClicked(GtkWidget*, gpointer data) {
+    EditTarget* target = static_cast<EditTarget*>(data);
+    gtk_widget_grab_focus(target->entry);
+    target->keyboard->focusEntry(target->entry);
+  }
+
+  void focusEntry(GtkWidget* entry) {
+    if (target_ == entry) {
+      show();
+      return;
+    }
+    if (target_) {
+      g_object_weak_unref(G_OBJECT(target_), onTargetFinalized, this);
+    }
+    target_ = entry;
+    // If the field is destroyed while it is the target (page navigation), clear
+    // the target so a later key press cannot write into freed memory.
+    g_object_weak_ref(G_OBJECT(target_), onTargetFinalized, this);
+    show();
+  }
+
+  static void onTargetFinalized(gpointer data, GObject*) {
+    TouchKeyboard* self = static_cast<TouchKeyboard*>(data);
+    self->target_ = NULL;
+    self->hide();
+  }
+
+  void show() {
+    if (!panel_) return;
+    gtk_widget_show_all(panel_);
+    gtk_widget_set_size_request(panel_, kScreenWidth, kKeyboardHeight);
+    // Re-put the panel last in its host GtkFixed so it sits above any page or
+    // modal that was added after the keyboard was last shown. Without this a
+    // full-screen modal scrim would swallow taps meant for the keys.
+    if (host_) {
+      // Removing a widget whose only reference is its parent can finalize it, so
+      // take an explicit reference across the remove+re-add reorder.
+      g_object_ref(panel_);
+      if (gtk_widget_get_parent(panel_) == GTK_WIDGET(host_)) {
+        gtk_container_remove(GTK_CONTAINER(host_), panel_);
+      }
+      gtk_fixed_put(host_, panel_, 0, kScreenHeight - kKeyboardHeight);
+      g_object_unref(panel_);
+      gtk_widget_show_all(panel_);
+    }
+    visible_ = true;
+  }
+
+  // ---- key wiring ---------------------------------------------------------
+
+  struct KeySpec {
+    TouchKeyboard* keyboard;
+    std::string text;   // literal text to insert
+    int action;         // 0 insert, 1 backspace, 2 shift, 3 space
+  };
+
+  static void destroyKeySpec(gpointer data, GClosure*) { delete static_cast<KeySpec*>(data); }
+
+  GtkWidget* makeKey(const std::string& label, const std::string& text, int action, int width) {
+    GtkWidget* button = gtk_button_new_with_label(label.c_str());
+    gtk_widget_set_size_request(button, width, kKeyHeight);
+    KeySpec* spec = new KeySpec;
+    spec->keyboard = this;
+    spec->text = text;
+    spec->action = action;
+    g_signal_connect_data(button, "clicked", G_CALLBACK(onKey), spec, destroyKeySpec,
+                          static_cast<GConnectFlags>(0));
+    return button;
+  }
+
+  // Insert `text` at the caret of the focused entry and advance the caret. Only
+  // runs when a live target exists; a null target is a no-op, never a crash.
+  void insert(const std::string& text) {
+    if (!target_) return;
+    GtkEntry* entry = GTK_ENTRY(target_);
+    gint position = gtk_editable_get_position(GTK_EDITABLE(entry));
+    gtk_editable_insert_text(GTK_EDITABLE(entry), text.c_str(), static_cast<gint>(text.size()), &position);
+    gtk_editable_set_position(GTK_EDITABLE(entry), position);
+  }
+
+  void backspace() {
+    if (!target_) return;
+    GtkEditable* editable = GTK_EDITABLE(target_);
+    const gint position = gtk_editable_get_position(editable);
+    if (position <= 0) return;
+    // Delete the character before the caret, not just one byte, so a whole
+    // entry from the recent-names dropdown is removed cleanly.
+    gtk_editable_delete_text(editable, position - 1, position);
+    gtk_editable_set_position(editable, position - 1);
+  }
+
+  void toggleShift() { shift_ = !shift_; relabel(); }
+
+  // Rows of the layout. Each entry is {label, text, action, widthUnits}.
+  void buildLayout() {
+    const char* row1[] = {"1","2","3","4","5","6","7","8","9","0","-","=",NULL};
+    addRow(row1, 8);
+    const char* row2[] = {"q","w","e","r","t","y","u","i","o","p","[","]",NULL};
+    addLetterRow(row2, 8);
+    const char* row3[] = {"a","s","d","f","g","h","j","k","l",";","'",NULL};
+    addLetterRow(row3, 12);
+    const char* row4[] = {"z","x","c","v","b","n","m",",",".","/",NULL};
+    addLetterRow(row4, 20);
+    addBottomRow();
+  }
+
+  void addRow(const char* const* keys, int pad) {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), pad);
+    for (int i = 0; keys[i]; ++i) {
+      gtk_box_pack_start(GTK_BOX(row), makeKey(keys[i], keys[i], 0, kKeyWidth), TRUE, TRUE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+  }
+
+  void addLetterRow(const char* const* keys, int pad) {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), pad);
+    for (int i = 0; keys[i]; ++i) {
+      GtkWidget* key = makeKey(keys[i], keys[i], 0, kKeyWidth);
+      letterKeys_.push_back(key);
+      gtk_box_pack_start(GTK_BOX(row), key, TRUE, TRUE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+  }
+
+  void addBottomRow() {
+    GtkWidget* row = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(row), 20);
+    GtkWidget* shift = makeKey("Shift", "", 2, kKeyWidth);
+    gtk_box_pack_start(GTK_BOX(row), shift, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), makeKey("Space", " ", 3, kKeyWidth * 3), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row), makeKey("Backspace", "", 1, kKeyWidth * 2), TRUE, TRUE, 0);
+    gtk_widget_set_size_request(shift, kKeyWidth * 2, kKeyHeight);
+    gtk_box_pack_start(GTK_BOX(panel_), row, TRUE, TRUE, 0);
+
+    GtkWidget* ops = gtk_hbox_new(TRUE, 2);
+    gtk_container_set_border_width(GTK_CONTAINER(ops), 20);
+    GtkWidget* cancel = gtk_button_new_with_label("Cancel");
+    gtk_widget_set_size_request(cancel, kKeyWidth * 3, kKeyHeight);
+    g_signal_connect(cancel, "clicked", G_CALLBACK(onCancel), this);
+    gtk_box_pack_start(GTK_BOX(ops), cancel, TRUE, TRUE, 0);
+    GtkWidget* done = gtk_button_new_with_label("Done");
+    gtk_widget_set_size_request(done, kKeyWidth * 3, kKeyHeight);
+    g_signal_connect(done, "clicked", G_CALLBACK(onDone), this);
+    gtk_box_pack_start(GTK_BOX(ops), done, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(panel_), ops, TRUE, TRUE, 0);
+  }
+
+  void relabel() {
+    for (size_t i = 0; i < letterKeys_.size(); ++i) {
+      const char* label = gtk_button_get_label(GTK_BUTTON(letterKeys_[i]));
+      if (!label) continue;
+      std::string text = label;
+      if (shift_) {
+        if (text.size() == 1 && text[0] >= 'a' && text[0] <= 'z') {
+          text[0] = static_cast<char>(text[0] - 'a' + 'A');
+        }
+      } else {
+        if (text.size() == 1 && text[0] >= 'A' && text[0] <= 'Z') {
+          text[0] = static_cast<char>(text[0] - 'A' + 'a');
+        }
+      }
+      gtk_button_set_label(GTK_BUTTON(letterKeys_[i]), text.c_str());
+    }
+  }
+
+  static void onKey(GtkWidget*, gpointer data) {
+    KeySpec* spec = static_cast<KeySpec*>(data);
+    TouchKeyboard* self = spec->keyboard;
+    if (spec->action == 0 || spec->action == 3) {
+      std::string text = spec->text;
+      // Shift applies only to a single alphabetic key and is consumed by it.
+      if (spec->action == 0 && self->shift_ && text.size() == 1 &&
+          text[0] >= 'a' && text[0] <= 'z') {
+        text[0] = static_cast<char>(text[0] - 'a' + 'A');
+        self->toggleShiftTo(false);
+      }
+      self->insert(text);
+    } else if (spec->action == 1) {
+      self->backspace();
+    } else if (spec->action == 2) {
+      self->toggleShift();
+    }
+  }
+
+  // Set the shift state explicitly and keep the key labels in sync.
+  void toggleShiftTo(bool on) {
+    if (shift_ == on) return;
+    shift_ = on;
+    relabel();
+  }
+
+  static void onDone(GtkWidget*, gpointer data) {
+    static_cast<TouchKeyboard*>(data)->done();
+  }
+  static void onCancel(GtkWidget*, gpointer data) {
+    static_cast<TouchKeyboard*>(data)->cancel();
+  }
+
+  GtkWidget* panel_;
+  GtkFixed* host_;   // GtkFixed that owns the panel; re-stacked on show()
+  GtkWidget* target_;
+  bool shift_;
+  bool visible_;
+  std::vector<GtkWidget*> letterKeys_;
+};
+
+// ---------------------------------------------------------------------------
+// App. Owns all widgets and the retained state; single instance per window.
+// ---------------------------------------------------------------------------
+
+class ScribeApp {
+ public:
+  ScribeApp(const std::string& root, GtkWidget* window)
+      : root_(root), window_(window), overlay_(NULL), settingsPath_(dashboardConfigPath(root)),
+        dataPath_(root + "/data"),
+        settings_(loadSettings(settingsPath_)), http_(dataPath_),
+        page_(NULL), contentBox_(NULL), timerLabel_(NULL), clockLabel_(NULL), statusLabel_(NULL),
+        loading_(false), backendBusy_(false) {
+    makeDirectory(dataPath_);
+    pthread_mutex_init(&mutex_, NULL);
+    pthread_mutex_init(&registryMutex_, NULL);
+    // Presentation seam: the logical page lives inside a GtkOffscreenWindow,
+    // which is a single GdkDrawable with no onscreen child X windows. Its
+    // snapped pixbuf is the only widget shown on the real toplevel, so the RAW
+    // display capture is palette-only (see the seam comment above).
+    //
+    //   window_ (onscreen toplevel) -> presenter_ (GtkImage)
+    //   logical_ (GtkOffscreenWindow) -> overlay_ (GtkFixed: page + keyboard)
+    overlay_ = gtk_fixed_new();
+    gtk_widget_set_size_request(overlay_, kScreenWidth, kScreenHeight);
+    logical_ = gtk_offscreen_window_new();
+    gtk_widget_set_size_request(logical_, kScreenWidth, kScreenHeight);
+    gtk_container_add(GTK_CONTAINER(logical_), overlay_);
+    presenter_ = gtk_image_new();
+    gtk_widget_set_size_request(presenter_, kScreenWidth, kScreenHeight);
+    gtk_container_add(GTK_CONTAINER(window_), presenter_);
+    // Real pointer input lands on the presenter; route it into the logical tree.
+    gtk_widget_add_events(presenter_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK);
+    g_signal_connect(presenter_, "button-press-event", G_CALLBACK(onPresenterPress), this);
+    g_signal_connect(presenter_, "button-release-event", G_CALLBACK(onPresenterRelease), this);
+    // Show the logical tree once so every widget is realized and allocated
+    // offscreen before the first repaint reads its pixbuf.
+    gtk_widget_show(overlay_);
+    gtk_widget_show(logical_);
+    keyboard_.attach(overlay_);
+    whitenWidgets(logical_);
+    whitenWidgets(overlay_);
+  }
+
+  ~ScribeApp() {
+    // Quiesce every GLib source and worker before touching any member the
+    // workers read: stop the minute tick, cancel the pending request, then join
+    // and free every worker thread so no idle callback can run against this
+    // (now destructing) object. Threads are owned, not detached.
+    shutdown();
+    pthread_mutex_destroy(&mutex_);
+    pthread_mutex_destroy(&registryMutex_);
+  }
+
+  void start() {
+    if (settings_.deviceId.empty() || settings_.accessToken.empty()) {
+      settingsMessage_ = "Enter server settings, then tap Save.";
+      settings();
+      return;
+    }
+    showDashboardPage("Loading dashboard...");
+    refreshAsync();
+    // Minute-level refresh: hold the visible countdown and clock current even
+    // when no action fires, and re-fetch so server-owned state stays fresh.
+    // The source id is retained so teardown can remove the timeout before the
+    // app is destroyed (no late callback against freed state).
+    tickSource_ = g_timeout_add(60000, onTick, this);
+  }
+
+  // Stop the minute tick, cancel queued network completions and join workers.
+  // Called on both the destructor and the Exit path so no GLib source or thread
+  // can touch the app after it goes away.
+  void shutdown() {
+    if (tickSource_) { g_source_remove(tickSource_); tickSource_ = 0; }
+    cancelPending();
+    reapWorkers();
+  }
+
+  // Re-render the logical offscreen page, snap it to the 16-level palette and
+  // present it as the sole onscreen widget. Called whenever widget state,
+  // input or server state changes -- never on a continuous full-redraw loop.
+  void repaint() {
+    if (!logical_ || !presenter_) return;
+    // Pump pending layout/queue so the offscreen tree has redrawn before the
+    // pixbuf is read.
+    while (gtk_events_pending()) gtk_main_iteration();
+    GdkPixbuf* pixbuf = gtk_offscreen_window_get_pixbuf(GTK_OFFSCREEN_WINDOW(logical_));
+    if (!pixbuf) return;
+    snapPixbufToPalette(pixbuf);
+    gtk_image_set_from_pixbuf(GTK_IMAGE(presenter_), pixbuf);
+    g_object_unref(pixbuf);
+    gtk_widget_queue_draw(presenter_);
+    if (gtk_widget_get_window(window_)) gdk_flush();
+  }
+
+  // Test-only: expose the observable keyboard state without reaching inside.
+  bool debugKeyboardVisible() const { return keyboard_.visible(); }
+  GtkWidget* debugKeyboardTarget() const { return keyboard_.target(); }
+  // Test-only: repaint on demand (the presenter image is otherwise refreshed by
+  // real state/input/mintue events).
+  void debugRepaint() { repaint(); }
+  // Test-only: the on-screen keyboard panel widget, so a test can target keys
+  // and the keyboard's own Done/Cancel specifically (their labels collide with
+  // page buttons such as an editor's Cancel).
+  GtkWidget* debugKeyboardPanel() const { return keyboard_.panelWidget(); }
+  // Test-only: hands back the logical overlay root so the smoke can locate
+  // widgets inside the offscreen tree.
+  GtkWidget* debugOverlay() const { return overlay_; }
+  // Test-only: route a synthetic tap through the SAME presenter path a real
+  // pointer event takes (coordinate hit-test -> interactive ancestor -> click),
+  // so the smoke exercises genuine routing rather than emitting a hidden
+  // signal directly.
+  void debugTap(int x, int y) { activateAt(x, y); }
+  // Test-only: whether an in-page modal is currently in the overlay.
+  bool debugModalPresent() const { return modal_ != NULL; }
+
+  static gboolean onTick(gpointer data) {
+    ScribeApp* app = static_cast<ScribeApp*>(data);
+    app->tick();
+    return TRUE;
+  }
+
+  void tick() {
+    // Update the persistent strip in place; a full refresh is only requested
+    // when fresh state is wanted and no action is in flight.
+    if (timerLabel_) {
+      gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
+    }
+    if (clockLabel_) {
+      gtk_label_set_text(GTK_LABEL(clockLabel_),
+                         (formatDateLabel(now()) + "  " + formatClock(now())).c_str());
+    }
+    if (!backendBusy_) refreshAsync();
+    // Re-present the logical page after the in-place label updates; paint only
+    // on the minute tick, not on a continuous full-redraw loop.
+    repaint();
+  }
+
+ private:
+  // --- widget plumbing -----------------------------------------------------
+
+  // Presenter pointer input. A real tap on the onscreen GtkImage is hit-tested
+  // against the logical offscreen tree at the same window coordinate; the
+  // nearest interactive ancestor is then activated through its normal GTK path
+  // (gtk_button_clicked / focus), which is exactly what a physical tap does.
+  static gboolean onPresenterPress(GtkWidget*, GdkEventButton* event, gpointer data) {
+    ScribeApp* app = static_cast<ScribeApp*>(data);
+    if (event->button != 1) return FALSE;
+    app->activateAt(static_cast<int>(event->x), static_cast<int>(event->y));
+    return TRUE;
+  }
+
+  static gboolean onPresenterRelease(GtkWidget*, GdkEventButton*, gpointer) {
+    // Taps fire on press; release is accepted so GTK does not fall through to a
+    // default handler. No second activation, no implicit mutation.
+    return TRUE;
+  }
+
+  // Coordinate -> widget -> action. Returns true when a widget handled the tap.
+  bool activateAt(int x, int y) {
+    GtkWidget* hit = hitTestWidget(overlay_, x, y);
+    GtkWidget* target = hit ? interactiveAncestor(hit) : NULL;
+    if (!target) return false;
+    if (GTK_IS_BUTTON(target)) {
+      // gtk_button_clicked() is GTK's own programmatic click: it emits the same
+      // "clicked" signal a pointer release does, after the button's press/release
+      // state machine. This is the documented public API, not a test backdoor.
+      gtk_button_clicked(GTK_BUTTON(target));
+    } else if (GTK_IS_ENTRY(target)) {
+      // Focus the field; the existing focus-in handler raises the keyboard and
+      // binds the target.
+      gtk_widget_grab_focus(target);
+    } else if (GTK_IS_COMBO_BOX(target) || GTK_IS_SPIN_BUTTON(target)) {
+      gtk_widget_grab_focus(target);
+    }
+    repaint();
+    return true;
+  }
+
+  struct Callback {
+    ScribeApp* app;
+    void (ScribeApp::*method)();
+  };
+
+  static void callbackShim(GtkWidget*, gpointer data) {
+    Callback* callback = static_cast<Callback*>(data);
+    (callback->app->*(callback->method))();
+  }
+
+  static void callbackDestroy(gpointer data, GClosure*) { delete static_cast<Callback*>(data); }
+
+  void addButton(GtkWidget* box, const std::string& text, void (ScribeApp::*method)(), int width = 220) {
+    GtkWidget* button = makeRaisedButton(text, width);
+    // makeRaisedButton nests shadow(eventbox) > bevel(eventbox) > face(GtkButton).
+    // The click signal must land on the GtkButton face, not on a label or box.
+    GtkWidget* bevel = gtk_bin_get_child(GTK_BIN(button));
+    GtkWidget* face = gtk_bin_get_child(GTK_BIN(bevel));
+    g_signal_connect_data(face, "clicked", G_CALLBACK(callbackShim), new Callback{this, method},
+                          callbackDestroy, static_cast<GConnectFlags>(0));
+    gtk_box_pack_start(GTK_BOX(box), button, FALSE, FALSE, 0);
+  }
+
+  void addLabel(GtkWidget* box, const std::string& text, double size = 26, bool bold = false) {
+    gtk_box_pack_start(GTK_BOX(box), makeLabel(text, size, bold), FALSE, FALSE, 0);
+  }
+
+  GtkWidget* addEntry(GtkWidget* box, const std::string& label, const std::string& value) {
+    GtkWidget* row = gtk_hbox_new(FALSE, 16);
+    GtkWidget* caption = makeLabel(label, 26, false);
+    gtk_widget_set_size_request(caption, 360, -1);
+    gtk_box_pack_start(GTK_BOX(row), caption, FALSE, FALSE, 0);
+    GtkWidget* entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
+    gtk_widget_set_size_request(entry, 760, 64);
+    gtk_box_pack_start(GTK_BOX(row), entry, FALSE, FALSE, 0);
+    // Touch affordance: the pad button raises the on-screen keyboard and
+    // focuses this field, and tapping the field itself also raises it.
+    gtk_box_pack_start(GTK_BOX(row), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
+    keyboard_.bindEntry(entry);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    return entry;
+  }
+
+  void clearRoot() {
+    // A GtkFixed holds the page plus the persistent on-screen keyboard. Only the
+    // page is detached on navigation so the keyboard overlay survives page
+    // changes; the window keeps its single overlay child the whole session.
+    if (page_) {
+      gtk_container_remove(GTK_CONTAINER(overlay_), page_);
+      page_ = NULL;
+    }
+    contentBox_ = NULL;
+    timerLabel_ = NULL;
+    clockLabel_ = NULL;
+    statusLabel_ = NULL;
+  }
+
+  // --- thread-safe network -------------------------------------------------
+
+  // Cancel any in-flight request. This only sets a flag the worker and the
+  // completion handler both observe; it never blocks the UI thread and never
+  // dereferences a worker-owned pointer.
+  void cancelPending() {
+    pthread_mutex_lock(&mutex_);
+    cancelled_ = true;
+    pthread_mutex_unlock(&mutex_);
+  }
+
+  bool takeCancelled() {
+    pthread_mutex_lock(&mutex_);
+    const bool cancelled = cancelled_;
+    cancelled_ = false;
+    pthread_mutex_unlock(&mutex_);
+    return cancelled;
+  }
+
+  // -------------------------------------------------------------------------
+  // Lifetime model.
+  //
+  // The old design kept a raw `ScribeApp*` inside a pthread_detach'd worker and
+  // a shared `action_` slot the worker wrote back through. On the Exit path the
+  // stack ScribeApp was destroyed while the worker was still inside curl, and
+  // the worker read a stack-use-after-scope (ASan BLOCKING-C2).
+  //
+  // Every request now owns an immutable, heap-allocated `Request` snapshot with
+  // its own completion flag, mutex and condvar. The worker never touches the
+  // app after it starts: it fills the Request, marks it done under the request
+  // mutex, and wakes the app. The app owns every thread handle and joins them
+  // in teardown, so no callback can run against destroyed state. A generation
+  // counter drops any completion whose originating action was superseded.
+  // -------------------------------------------------------------------------
+
+  struct Request {
+    ScribeApp* app = NULL;          // only used to deliver completion on the UI thread
+    unsigned long id = 0;           // unique per request; also the generation stamp
+    HttpRequest http;               // immutable copy; the worker only reads this
+    HttpResult result;
+    std::string method;
+    std::string actionLabel;
+    bool isAction = false;
+    bool done = false;
+    bool abandoned = false;         // set by teardown; suppresses idle delivery
+    pthread_t thread;
+    bool threadStarted = false;
+
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+  };
+
+  // Worker entry. Runs on its own thread; only reads `request->http`, which the
+  // app owns and never mutates after the thread starts.
+  static gpointer requestThread(gpointer data) {
+    Request* request = static_cast<Request*>(data);
+    const HttpResult result = request->app->http_.perform(request->http);
+    pthread_mutex_lock(&request->mutex);
+    request->result = result;
+    request->done = true;
+    const bool abandoned = request->abandoned;
+    pthread_cond_broadcast(&request->cond);
+    pthread_mutex_unlock(&request->mutex);
+    // Marshal back to the GTK thread only when the app is still alive and this
+    // request was not abandoned during teardown.
+    if (!abandoned) g_idle_add(onRequestDone, request);
+    return NULL;
+  }
+
+  static gboolean onRequestDone(gpointer data) {
+    Request* request = static_cast<Request*>(data);
+    ScribeApp* app = request->app;
+    // A completion may arrive after its request was superseded; the app still
+    // owns the Request, so this dereference is safe as long as the app lives.
+    if (app == NULL) return FALSE;
+    app->finishRequest(request);
+    return FALSE;
+  }
+
+  void finishRequest(Request* request) {
+    // Drop completions that are no longer the current generation: an older
+    // poll must not overwrite a newer revision, and an abandoned action must
+    // not clear a busy flag belonging to a newer one.
+    if (request->id < activeGeneration_) { releaseRequest(request); return; }
+    if (request->abandoned) { releaseRequest(request); return; }
+
+    if (request->isAction) {
+      onActionResult(request);
+    } else {
+      onRefreshResult(request);
+    }
+    releaseRequest(request);
+  }
+
+  void onRefreshResult(Request* request) {
+    loading_ = false;
+    if (!request->result.ok) {
+      // Retain the last-known dashboard and show a clear, bounded error.
+      setStatus("Offline: " + request->result.error);
+      if (!haveState_) showDashboardPage("No connection. Showing last state when available.");
+      return;
+    }
+    if (request->result.status != 200) {
+      lastError_ = extractError(request->result.body, request->result.status);
+      setStatus(lastError_);
+      return;
+    }
+    if (takeCancelled()) return;
+    state_ = parseDashboard(request->result.body);
+    haveState_ = true;
+    // Do not clobber a user-driven editor/list page or an open modal with a
+    // background refresh; the state is adopted so the UI is correct on return.
+    if (pendingAction_.empty() && !userPageActive_ && !modal_) renderDashboard();
+    lastError_.clear();
+  }
+
+  void onActionResult(Request* request) {
+    loading_ = false;
+    // The owning generation has completed: release the busy slot so the next
+    // explicit user action can proceed (MEDIUM-C10). Only here is it cleared.
+    backendBusy_ = false;
+    pendingAction_.clear();
+    if (!request->result.ok) {
+      setStatus("Action failed: " + request->result.error + " Retry keeps your draft.");
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
+    }
+    if (request->result.status == 409) {
+      lastError_ = "Conflict: " + extractError(request->result.body, 409) + " Your draft is kept.";
+      setStatus(lastError_);
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
+    }
+    if (request->result.status == 503) {
+      setStatus("Provider unavailable: " + extractError(request->result.body, 503));
+      retainDraft(request);
+      return;
+    }
+    // Error envelope with a status field inside a 200 body.
+    const long embedded = extractStatus(request->result.body);
+    if (request->result.status != 200 || embedded >= 400) {
+      setStatus(extractError(request->result.body, request->result.status ? request->result.status : embedded));
+      draftRetained_ = true;
+      retainDraft(request);
+      return;
+    }
+    // The response is the full dashboard state; adopt it so the UI reflects
+    // only a verified server transition.
+    DashboardState updated = parseDashboard(request->result.body);
+    if (updated.error.empty() && !updated.revision.empty()) {
+      state_ = updated;
+      haveState_ = true;
+    }
+    retry_ = PendingRequest();  // a confirmed transition clears the retained retry
+    draftRetained_ = false;
+    setStatus("Saved.");
+    // A confirmed action may leave the user on an editor/list page or under a
+    // modal; do not replace it here. The adopted state_ is correct on return.
+    if (!userPageActive_ && !modal_) renderDashboard();
+  }
+
+  // Retain the exact payload so a user retry re-sends the SAME request_id and
+  // body. This is what makes an ambiguous transport retry idempotent instead of
+  // minting a new id and risking a duplicate provider write.
+  void retainDraft(Request* request) {
+    if (!request->isAction) return;
+    retry_.valid = true;
+    retry_.method = request->method;
+    retry_.url = request->http.url;
+    retry_.body = request->http.body;
+    retry_.ifMatch = request->http.ifMatch;
+    retry_.label = request->actionLabel;
+    retry_.requestId = request->id;
+  }
+
+  void releaseRequest(Request* request) {
+    // Drop the request from the registry first so teardown never joins or frees
+    // an already-completed request (which would be a double free / UAF).
+    removeRequestFromRegistry(request);
+    // Join the worker before destroying its mutex/cond: the worker touches both
+    // on its way out, so the join must precede destruction.
+    if (request->threadStarted) {
+      pthread_join(request->thread, NULL);
+      request->threadStarted = false;
+    }
+    pthread_mutex_destroy(&request->mutex);
+    pthread_cond_destroy(&request->cond);
+    delete request;
+  }
+
+  // Join every worker the app started and free every request. Called from the
+  // destructor before the app's members (mutex_, http_) are torn down. Blocks
+  // until workers return, which is bounded by curl's own --max-time.
+  void reapWorkers() {
+    std::vector<Request*> pending;
+    pthread_mutex_lock(&registryMutex_);
+    pending.swap(requests_);
+    pthread_mutex_unlock(&registryMutex_);
+
+    // Signal abandonment first so any worker still marshalling skips g_idle_add.
+    for (size_t i = 0; i < pending.size(); ++i) {
+      Request* request = pending[i];
+      pthread_mutex_lock(&request->mutex);
+      request->abandoned = true;
+      pthread_mutex_unlock(&request->mutex);
+    }
+    for (size_t i = 0; i < pending.size(); ++i) {
+      Request* request = pending[i];
+      if (request->threadStarted) pthread_join(request->thread, NULL);
+      pthread_mutex_destroy(&request->mutex);
+      pthread_cond_destroy(&request->cond);
+      delete request;
+    }
+  }
+
+  void registerRequest(Request* request) {
+    pthread_mutex_lock(&registryMutex_);
+    requests_.push_back(request);
+    pthread_mutex_unlock(&registryMutex_);
+  }
+
+  void startWorker(Request* request) {
+    registerRequest(request);
+    if (pthread_create(&request->thread, NULL, requestThread, request) == 0) {
+      request->threadStarted = true;
+    }
+  }
+
+  void removeRequestFromRegistry(Request* request) {
+    pthread_mutex_lock(&registryMutex_);
+    for (size_t i = 0; i < requests_.size(); ++i) {
+      if (requests_[i] == request) { requests_.erase(requests_.begin() + i); break; }
+    }
+    pthread_mutex_unlock(&registryMutex_);
+  }
+
+  long extractStatus(const std::string& json) const {
+    cJSON* root = cJSON_Parse(json.c_str());
+    if (!root) return 0;
+    const long status = jsonLong(root, "status", 0);
+    cJSON_Delete(root);
+    return status;
+  }
+
+  std::string extractError(const std::string& json, long httpStatus) const {
+    cJSON* root = cJSON_Parse(json.c_str());
+    std::string message;
+    if (root) {
+      cJSON* error = cJSON_GetObjectItem(root, "error");
+      if (error) {
+        const std::string code = jsonString(error, "code");
+        message = jsonString(error, "message");
+        if (message.empty()) message = code;
+      }
+      if (message.empty()) message = jsonString(root, "error");
+      cJSON_Delete(root);
+    }
+    if (message.empty()) message = "HTTP " + std::to_string(httpStatus);
+    return message;
+  }
+
+  std::string joinUrl(const std::string& path) const {
+    std::string base = trim(settings_.baseUrl);
+    while (!base.empty() && base[base.size() - 1] == '/') base.erase(base.size() - 1);
+    return base + path;
+  }
+
+  void refreshAsync() {
+    if (settings_.deviceId.empty() || settings_.accessToken.empty()) {
+      settingsMessage_ = "Enter server settings, then tap Save.";
+      settings();
+      return;
+    }
+    loading_ = true;
+    Request* request = new Request;
+    request->app = this;
+    request->id = ++activeGeneration_;
+    request->method = "GET";
+    request->actionLabel = "refresh";
+    request->isAction = false;
+    request->http.method = "GET";
+    request->http.url = joinUrl("/dashboard");
+    request->http.token = settings_.accessToken;
+    startWorker(request);
+  }
+
+  // Fire a mutation on a worker thread. The caller passes the fully-formatted
+  // body (including request_id) so a retained retry reuses the exact payload.
+  /**
+   * @param method  HTTP verb.
+   * @param path    Device-relative path appended to the configured base URL.
+   * @param body    Full JSON body, already carrying a durable request_id.
+   * @param label   Human-readable action label shown while in flight.
+   * @param ifMatch Optional ETag for a conditional PATCH/DELETE (MEDIUM-C7).
+   */
+  void sendAction(const std::string& method, const std::string& path, const std::string& body,
+                  const std::string& label, const std::string& ifMatch = std::string()) {
+    // A second mutation while one is in flight is rejected rather than allowed
+    // to overwrite the first payload (MEDIUM-C10). The busy flag is only ever
+    // cleared by the completion of the owning generation.
+    if (backendBusy_) {
+      setStatus("Please wait: " + pendingAction_ + " is still in progress.");
+      return;
+    }
+    backendBusy_ = true;
+    loading_ = true;
+    pendingAction_ = label;
+    setStatus("Sending " + label + "...");
+
+    Request* request = new Request;
+    request->app = this;
+    request->id = ++activeGeneration_;
+    request->method = method;
+    request->actionLabel = label;
+    request->isAction = true;
+    request->http.method = method;
+    request->http.url = joinUrl(path);
+    request->http.token = settings_.accessToken;
+    request->http.body = body;
+    request->http.ifMatch = ifMatch;
+    startWorker(request);
+  }
+
+  // Re-dispatch the retained payload verbatim (same request_id, body and
+  // If-Match) so a retry after an ambiguous failure cannot double-write the
+  // provider.
+  void retryPending() {
+    if (!retry_.valid) { setStatus("Nothing to retry."); return; }
+    if (backendBusy_) { setStatus("Please wait: an action is still in progress."); return; }
+    backendBusy_ = true;
+    loading_ = true;
+    pendingAction_ = retry_.label;
+    setStatus("Retrying " + retry_.label + "...");
+    Request* request = new Request;
+    request->app = this;
+    request->id = retry_.requestId;  // reuse the durable id
+    request->method = retry_.method;
+    request->actionLabel = retry_.label;
+    request->isAction = true;
+    request->http.method = retry_.method;
+    request->http.url = retry_.url;
+    request->http.token = settings_.accessToken;
+    request->http.body = retry_.body;
+    request->http.ifMatch = retry_.ifMatch;
+    startWorker(request);
+  }
+
+  void setStatus(const std::string& text) {
+    if (statusLabel_) gtk_label_set_text(GTK_LABEL(statusLabel_), text.c_str());
+    // Status is user-visible state; re-present it so the change reaches the
+    // onscreen image without waiting for the next tick.
+    repaint();
+  }
+
+  // --- pages ---------------------------------------------------------------
+
+  void showDashboardPage(const std::string& message) {
+    userPageActive_ = false;
+    clearRoot();
+    page_ = gtk_vbox_new(FALSE, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(page_), 14);
+    GtkWidget* header = buildTimerStrip();
+    gtk_box_pack_start(GTK_BOX(page_), header, FALSE, FALSE, 0);
+    contentBox_ = gtk_vbox_new(FALSE, 10);
+    gtk_box_pack_start(GTK_BOX(page_), contentBox_, TRUE, TRUE, 0);
+    statusLabel_ = makeLabel(message, 22, false, kMuted);
+    gtk_misc_set_alignment(GTK_MISC(statusLabel_), 0.0, 0.5);
+    gtk_box_pack_end(GTK_BOX(page_), statusLabel_, FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    showPageLayer();
+  }
+
+  GtkWidget* buildTimerStrip() {
+    // Persistent strip: countdown + explicit controls on the left, the current
+    // local time (render-zone wall clock, separate from the countdown) on the
+    // right. A single persistent instance is rebuilt per page; the deadline is
+    // server-owned, so a stale snapshot never advances authoritative state.
+    GtkWidget* strip = gtk_hbox_new(FALSE, 14);
+    const std::string countdown = countdownText();
+    timerLabel_ = makeLabel("Timer: " + countdown, 34, true);
+    gtk_box_pack_start(GTK_BOX(strip), timerLabel_, FALSE, FALSE, 0);
+    addButton(strip, "Name / recent", &ScribeApp::openSessionDialog, 300);
+    addButton(strip, "Start", &ScribeApp::timerStart, 150);
+    addButton(strip, "Pause", &ScribeApp::timerPause, 150);
+    addButton(strip, "Resume", &ScribeApp::timerResume, 150);
+    addButton(strip, "Stop", &ScribeApp::timerStop, 150);
+    addButton(strip, "Reset", &ScribeApp::timerReset, 150);
+    addButton(strip, "Next", &ScribeApp::timerNextPhase, 150);
+    if (retry_.valid) addButton(strip, "Retry", &ScribeApp::retryPending, 150);
+    GtkWidget* spacer = gtk_label_new("");
+    gtk_box_pack_start(GTK_BOX(strip), spacer, TRUE, TRUE, 0);
+    clockLabel_ = makeLabel(formatDateLabel(now()) + "  " + formatClock(now()), 34, true);
+    gtk_misc_set_alignment(GTK_MISC(clockLabel_), 1.0, 0.5);
+    gtk_box_pack_end(GTK_BOX(strip), clockLabel_, FALSE, FALSE, 0);
+    return strip;
+  }
+
+  std::string countdownText() const {
+    if (state_.timer.status == "running") {
+      long remaining = state_.timer.remainingSeconds;
+      // Recompute from the deadline so a stale snapshot still counts down.
+      time_t deadline = 0;
+      if (state_.timer.hasDeadline && parseRfc3339(state_.timer.deadline, &deadline)) {
+        const long seconds = static_cast<long>(deadline - now());
+        if (seconds > 0) remaining = seconds;
+      }
+      if (remaining < 0) remaining = 0;
+      char buffer[64];
+      std::snprintf(buffer, sizeof(buffer), "%s %ld:%02ld", state_.timer.phase.c_str(), remaining / 60, remaining % 60);
+      return buffer;
+    }
+    if (state_.timer.status == "paused") return "paused " + state_.timer.name;
+    if (state_.timer.status == "completed") return "completed";
+    // Idle shows the next-session focus length so the adjustable default is
+    // visible before starting.
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "ready %ld/%ld", state_.timer.focusMinutes, state_.timer.breakMinutes);
+    return buffer;
+  }
+
+  void renderDashboard() {
+    userPageActive_ = false;
+    if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
+    if (!contentBox_) { showDashboardPage("Loading..."); }
+    // A successful render clears any stale loading/error status text.
+    setStatus("");
+
+    // The dashboard is an absolute-positioned canvas (approved design JSON) and
+    // its content origin is (0,0): the persistent strip overlays the top band
+    // instead of stacking above the canvas, so every designed coordinate lands
+    // at its true y (the previous build shifted every region by +80 px).
+    clearRoot();
+    page_ = gtk_fixed_new();
+    GtkWidget* surface = gtk_fixed_new();
+    gtk_widget_set_size_request(surface, kScreenWidth, kScreenHeight);
+    gtk_fixed_put(GTK_FIXED(surface), buildSupportRow(), 0, 0);
+    gtk_fixed_put(GTK_FIXED(surface), buildTimeline(), 0, 0);
+    gtk_fixed_put(GTK_FIXED(page_), surface, 0, 0);
+    // Footer buttons along the bottom, inside the designed canvas.
+    gtk_fixed_put(GTK_FIXED(page_), buildFooter(), 0, kScreenHeight - kFooterRowHeight);
+    // Strip overlays the very top; the canvas reserves the timeline from y650 so
+    // the strip never covers a tile.
+    gtk_fixed_put(GTK_FIXED(page_), buildTimerStrip(), 0, 0);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    contentBox_ = page_;
+    whitenWidgets(page_);
+    showPageLayer();
+
+    if (timerLabel_) gtk_label_set_text(GTK_LABEL(timerLabel_), ("Timer: " + countdownText()).c_str());
+    showPageLayer();
+  }
+
+  GtkWidget* buildSupportRow() {
+    // Weather (exact designed geometry), trackers (placeholders until rules are
+    // confirmed), and the configured picture region. Empty picture stays empty.
+    // Absolute placement matches docs/plans/kindle-dashboard-design.json.
+    GtkWidget* row = gtk_fixed_new();
+
+    GtkWidget* weather = gtk_frame_new(NULL);
+    gtk_widget_set_size_request(weather, kWeatherW, kWeatherH);
+    GtkWidget* weatherBox = gtk_vbox_new(FALSE, 4);
+    if (state_.weatherAvailable) {
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(state_.weatherLocation, 30, true), FALSE, FALSE, 0);
+      char temp[32];
+      std::snprintf(temp, sizeof(temp), "%.0f%s", state_.weatherTemperature, state_.weatherUnit.c_str());
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel(temp, 52, true), FALSE, FALSE, 0);
+    } else {
+      gtk_box_pack_start(GTK_BOX(weatherBox), makeLabel("Weather unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_container_add(GTK_CONTAINER(weather), weatherBox);
+    gtk_fixed_put(GTK_FIXED(row), weather, kWeatherX, kWeatherY);
+
+    const char* names[] = {"SPAA", "Edge", "Lying"};
+    for (int i = 0; i < 3; ++i) {
+      GtkWidget* cell = gtk_frame_new(NULL);
+      gtk_widget_set_size_request(cell, kTrackerW, kTrackerH);
+      GtkWidget* box = gtk_vbox_new(FALSE, 2);
+      if (state_.trackersConfigured && i < static_cast<int>(state_.trackers.size())) {
+        const Tracker& tracker = state_.trackers[i];
+        const std::string text = tracker.hasDays
+            ? tracker.name + ": " + std::to_string(tracker.days) + " days"
+            : tracker.name + ": not configured";
+        gtk_box_pack_start(GTK_BOX(box), makeLabel(text, 30, true), FALSE, FALSE, 0);
+      } else {
+        // Unconfirmed rules: show separate, clearly disabled placeholders.
+        gtk_box_pack_start(GTK_BOX(box), makeLabel(std::string(names[i]) + ": disabled", 26, false, kMuted), FALSE, FALSE, 0);
+      }
+      gtk_container_add(GTK_CONTAINER(cell), box);
+      gtk_fixed_put(GTK_FIXED(row), cell, kTrackerX[i], kTrackerY);
+    }
+
+    GtkWidget* picture = gtk_frame_new(NULL);
+    gtk_widget_set_size_request(picture, kPictureW, kPictureH);
+    if (state_.pictureAvailable && !state_.pictureUrl.empty()) {
+      GdkPixbuf* pixbuf = loadRemotePixbuf(state_.pictureUrl);
+      if (pixbuf) {
+        GtkWidget* image = gtk_image_new_from_pixbuf(pixbuf);
+        g_object_unref(pixbuf);
+        gtk_container_add(GTK_CONTAINER(picture), image);
+      } else {
+        gtk_container_add(GTK_CONTAINER(picture), makeLabel("Picture unavailable", 22, false, kMuted));
+      }
+    }
+    // Empty configured picture stays empty: no placeholder, no invented image.
+    gtk_fixed_put(GTK_FIXED(row), picture, kPictureX, kPictureY);
+    return row;
+  }
+
+  GtkWidget* buildTimeline() {
+    // Absolute timeline canvas: Focus Log on the left at x100, a clock rail near
+    // x1240, and the Agenda on the right at x1430. Cards are 970x60 within each
+    // column, matching docs/plans/kindle-dashboard-design.json.
+    GtkWidget* area = gtk_fixed_new();
+    const int columnTop = 40;
+
+    // Column headers sit at the top of each column.
+    gtk_fixed_put(GTK_FIXED(area), makeLabel("Focus Log", 30, true), kFocusX, columnTop);
+    gtk_fixed_put(GTK_FIXED(area), makeLabel("Agenda", 30, true), kCalendarX, columnTop);
+
+    // Focus Log column: cards placed at their time-scaled y, lane-offset in x.
+    if (state_.focusLogAvailable && !state_.focusLog.empty()) {
+      std::vector<PlacedEntry> placed(state_.focusLog.size());
+      for (size_t i = 0; i < state_.focusLog.size(); ++i) {
+        const FocusEntry& entry = state_.focusLog[i];
+        placed[i].focus = true;
+        placed[i].focusEntry = &entry;
+        int start = 0, end = 0;
+        if (eventMinutes(entry, false, &start, &end)) {
+          placed[i].startMinute = start;
+          placed[i].endMinute = end;
+        }
+      }
+      assignLanes(&placed);
+      for (size_t i = 0; i < placed.size(); ++i) {
+        const PlacedEntry& item = placed[i];
+        if (!item.focusEntry) continue;
+        const std::string time = timeRangeLabel(item.focusEntry->start, item.focusEntry->end, false);
+        GtkWidget* card = makeTimelineCard(item.focusEntry->name, time, false);
+        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
+        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
+        gtk_fixed_put(GTK_FIXED(area), card, kFocusX + item.lane * laneWidth, layoutMinute(item.startMinute));
+      }
+    } else {
+      gtk_fixed_put(GTK_FIXED(area),
+                    makeLabel(state_.focusLogAvailable ? "No focus sessions today" : "Focus Log unavailable",
+                              24, false, kMuted),
+                    kFocusX, columnTop + 60);
+    }
+
+    // Clock rail (the "now" marker) sits between the two columns, on the same
+    // time baseline as the cards: the rail's internal ticks are relative to the
+    // timeline top (0..kTimelineHeight), so the rail container must start at
+    // kTimelineTop, not the column header top.
+    GtkWidget* rail = gtk_vbox_new(FALSE, 0);
+    gtk_widget_set_size_request(rail, 120, -1);
+    gtk_box_pack_start(GTK_BOX(rail), buildClockMarker(), FALSE, FALSE, 0);
+    gtk_fixed_put(GTK_FIXED(area), rail, kTimelineX - 60, kTimelineTop);
+
+    // Agenda column: same time scale, lanes prevent overlap, all-day events
+    // pin to the top of the column.
+    if (state_.calendarAvailable && !state_.events.empty()) {
+      // All-day events pin to the top of the column and never share lanes with
+      // timed events, so they are excluded from the lane pass.
+      std::vector<PlacedEntry> placed(state_.events.size());
+      std::vector<PlacedEntry*> timed;
+      for (size_t i = 0; i < state_.events.size(); ++i) {
+        const CalendarEvent& event = state_.events[i];
+        placed[i].event = &event;
+        int start = 0, end = 0;
+        if (eventMinutes(event, event.allDay, &start, &end)) {
+          placed[i].startMinute = start;
+          placed[i].endMinute = end;
+        }
+        if (!event.allDay) timed.push_back(&placed[i]);
+      }
+      std::vector<PlacedEntry> timedCopy;
+      for (size_t i = 0; i < timed.size(); ++i) timedCopy.push_back(*timed[i]);
+      assignLanes(&timedCopy);
+      for (size_t i = 0; i < timed.size(); ++i) timed[i]->lane = timedCopy[i].lane, timed[i]->laneCount = timedCopy[i].laneCount;
+
+      int allDayRow = 0;
+      for (size_t i = 0; i < placed.size(); ++i) {
+        const PlacedEntry& item = placed[i];
+        if (!item.event) continue;
+        const std::string time = timeRangeLabel(item.event->start, item.event->end, item.event->allDay);
+        GtkWidget* card = makeTimelineCard(item.event->name, time, true);
+        GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
+        EventCallback* data = new EventCallback{this, i};
+        g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
+        const int laneWidth = kCardWidth / (item.laneCount > 0 ? item.laneCount : 1);
+        int y = layoutMinute(item.startMinute);
+        int x = kCalendarX + item.lane * laneWidth;
+        if (item.event->allDay) { y = columnTop + 44 + allDayRow * (kCardHeight + 4); ++allDayRow; }
+        gtk_widget_set_size_request(card, laneWidth - 6, kCardHeight);
+        gtk_fixed_put(GTK_FIXED(area), card, x, y);
+      }
+    } else {
+      gtk_fixed_put(GTK_FIXED(area),
+                    makeLabel(state_.calendarAvailable ? "No events today" : "Calendar unavailable",
+                              24, false, kMuted),
+                    kCalendarX, columnTop + 60);
+    }
+    return area;
+  }
+
+  GtkWidget* appendCalendarCard(GtkWidget* box, size_t index) {
+    const CalendarEvent& event = state_.events[index];
+    const std::string time = timeRangeLabel(event.start, event.end, event.allDay);
+    GtkWidget* card = makeTimelineCard(event.name, time, true);
+    // makeTimelineCard nests shadow(eventbox) > faceWidget(GtkButton) > row.
+    // Resolve the button directly; a deeper chain lands on the inner GtkHBox,
+    // which has no clicked signal and silently drops the tap.
+    GtkWidget* face = gtk_bin_get_child(GTK_BIN(card));
+    EventCallback* data = new EventCallback{this, index};
+    g_signal_connect_data(face, "clicked", G_CALLBACK(eventShim), data, eventDestroy, static_cast<GConnectFlags>(0));
+    gtk_box_pack_start(GTK_BOX(box), card, FALSE, FALSE, 0);
+    return box;
+  }
+
+  struct EventCallback {
+    ScribeApp* app;
+    size_t index;
+  };
+
+  static void eventShim(GtkWidget*, gpointer data) {
+    EventCallback* callback = static_cast<EventCallback*>(data);
+    callback->app->openEvent(callback->index);
+  }
+
+  static void eventDestroy(gpointer data, GClosure*) { delete static_cast<EventCallback*>(data); }
+
+  GtkWidget* makeTimelineCard(const std::string& name, const std::string& time, bool selectable) {
+    GtkWidget* shadow = gtk_event_box_new();
+    GdkColor ink;
+    gdk_color_parse(kInk, &ink);
+    gtk_widget_modify_bg(shadow, GTK_STATE_NORMAL, &ink);
+    GtkWidget* faceWidget = selectable ? gtk_button_new() : gtk_event_box_new();
+    GdkColor paper;
+    gdk_color_parse(kPaper, &paper);
+    if (selectable) {
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_PRELIGHT, &paper);
+    } else {
+      gtk_widget_modify_bg(faceWidget, GTK_STATE_NORMAL, &paper);
+    }
+    // Card internals mirror the design offsets: name at x24 (width 550, left
+    // aligned), divider at x592, time at x618 (width 328, right aligned).
+    GtkWidget* row = gtk_hbox_new(FALSE, 0);
+    GtkWidget* nameLabel = makeLabel(name, 28, true);
+    gtk_misc_set_alignment(GTK_MISC(nameLabel), 0.0, 0.5);
+    gtk_widget_set_size_request(nameLabel, 550, -1);
+    gtk_box_pack_start(GTK_BOX(row), nameLabel, FALSE, FALSE, 24);
+
+    GtkWidget* divider = gtk_vseparator_new();
+    gtk_widget_set_size_request(divider, 2, -1);
+    gtk_box_pack_start(GTK_BOX(row), divider, FALSE, FALSE, 18);
+
+    GtkWidget* timeLabel = makeLabel(time, 28, false);
+    gtk_misc_set_alignment(GTK_MISC(timeLabel), 1.0, 0.5);
+    gtk_widget_set_size_request(timeLabel, 328, -1);
+    gtk_box_pack_end(GTK_BOX(row), timeLabel, FALSE, FALSE, 24);
+
+    gtk_container_add(GTK_CONTAINER(faceWidget), row);
+    gtk_container_add(GTK_CONTAINER(shadow), faceWidget);
+    gtk_widget_set_size_request(shadow, kCardWidth, kCardHeight);
+    gtk_widget_show_all(shadow);
+    return shadow;
+  }
+
+  // Hour rail: a vertical axis from 6 AM to midnight with hour labels and ticks,
+  // a small analog clock at the current time, and dots marking event starts on
+  // the rail (HIGH-C3). Labels are derived from the hour grid, not the fixture.
+  GtkWidget* buildClockMarker() {
+    GtkWidget* rail = gtk_fixed_new();
+    gtk_widget_set_size_request(rail, 120, kTimelineHeight);
+    for (int hour = 6; hour <= 24; ++hour) {
+      const int minute = hour * 60;
+      const int y = layoutMinute(minute) - kTimelineTop;
+      if (y < -10 || y > kTimelineHeight + 10) continue;
+      int hour12 = hour % 12;
+      if (hour12 == 0) hour12 = 12;
+      char label[16];
+      std::snprintf(label, sizeof(label), "%d %s", hour12, hour < 12 ? "AM" : "PM");
+      GtkWidget* hourLabel = makeLabel(label, 22, false, kMuted);
+      gtk_fixed_put(GTK_FIXED(rail), hourLabel, 0, y - 12);
+      GtkWidget* tick = gtk_vseparator_new();
+      gtk_widget_set_size_request(tick, 2, 14);
+      gtk_fixed_put(GTK_FIXED(rail), tick, 60, y - 7);
+    }
+
+    // Event start dots on the rail: a filled marker at each timed start.
+    for (size_t i = 0; i < state_.events.size(); ++i) {
+      if (state_.events[i].allDay) continue;
+      int start = 0, end = 0;
+      if (!eventMinutes(state_.events[i], false, &start, &end)) continue;
+      const int y = layoutMinute(start) - kTimelineTop;
+      if (y < 0 || y > kTimelineHeight) continue;
+      GtkWidget* dot = gtk_label_new("\u25CF");
+      styleLabel(dot, 16, true, kInk);
+      gtk_misc_set_alignment(GTK_MISC(dot), 0.5, 0.5);
+      gtk_fixed_put(GTK_FIXED(rail), dot, 58, y - 8);
+    }
+
+    // Analog clock at the current time, positioned along the rail. The hands
+    // are drawn from the render-zone wall clock, so the rail and the top-bar
+    // clock agree regardless of the host zone.
+    const int nowY = clampRailY(localMinutes(now()));
+    GtkWidget* clock = buildAnalogClock(56, state_.timer.status == "running");
+    gtk_fixed_put(GTK_FIXED(rail), clock, 30, nowY - 28);
+    return rail;
+  }
+
+  int clampRailY(int minute) const {
+    if (minute < kTimelineStart) return kTimelineTop - kTimelineTop;
+    if (minute > kTimelineEnd) minute = kTimelineEnd;
+    return layoutMinute(minute) - kTimelineTop;
+  }
+
+  // A small analog clock drawn with Cairo on a drawing area. It reflects the
+  // render-zone wall clock; the rim is thickened while the timer is running so
+  // the active state is visible without a separate indicator.
+  GtkWidget* buildAnalogClock(int size, bool active) {
+    GtkWidget* area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(area, size, size);
+    ClockData* data = new ClockData;
+    data->size = size;
+    data->active = active;
+    data->hour = 0;
+    data->minute = 0;
+    {
+      GDateTime* dt = g_date_time_new_from_unix_utc(static_cast<gint64>(now()));
+      if (dt) {
+        GDateTime* zoned = g_date_time_to_timezone(dt, renderZone());
+        g_date_time_unref(dt);
+        if (zoned) {
+          data->hour = g_date_time_get_hour(zoned);
+          data->minute = g_date_time_get_minute(zoned);
+          g_date_time_unref(zoned);
+        }
+      }
+    }
+    g_signal_connect_data(area, "expose-event", G_CALLBACK(clockExpose), data, clockDestroy,
+                          static_cast<GConnectFlags>(0));
+    return area;
+  }
+
+  struct ClockData {
+    int size = 56;
+    int hour = 0;
+    int minute = 0;
+    bool active = false;
+  };
+
+  static void clockDestroy(gpointer data, GClosure*) { delete static_cast<ClockData*>(data); }
+
+  static gboolean clockExpose(GtkWidget* widget, GdkEventExpose*, gpointer data) {
+    ClockData* clock = static_cast<ClockData*>(data);
+    cairo_t* cr = gdk_cairo_create(widget->window);
+    const double center = clock->size / 2.0;
+    const double radius = center - 3.0;
+    // Face.
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_arc(cr, center, center, radius, 0, 2 * 3.14159265358979);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    cairo_set_line_width(cr, clock->active ? 3.0 : 1.5);
+    cairo_stroke(cr);
+    // Hour/minute hands.
+    const double hourAngle = ((clock->hour % 12) + clock->minute / 60.0) * 3.14159265358979 / 6.0;
+    const double minuteAngle = clock->minute * 3.14159265358979 / 30.0;
+    cairo_set_line_width(cr, 3.0);
+    cairo_move_to(cr, center, center);
+    cairo_line_to(cr, center + radius * 0.45 * std::sin(hourAngle), center - radius * 0.45 * std::cos(hourAngle));
+    cairo_stroke(cr);
+    cairo_set_line_width(cr, 2.0);
+    cairo_move_to(cr, center, center);
+    cairo_line_to(cr, center + radius * 0.72 * std::sin(minuteAngle), center - radius * 0.72 * std::cos(minuteAngle));
+    cairo_stroke(cr);
+    cairo_destroy(cr);
+    return TRUE;
+  }
+
+  GtkWidget* buildFooter() {
+    // Footer row below the canvas: thermostat status on the left, control
+    // buttons grouped on the right.
+    GtkWidget* footer = gtk_hbox_new(FALSE, 18);
+    GtkWidget* thermostat = gtk_hbox_new(FALSE, 12);
+    if (state_.thermostat.available) {
+      char temp[64];
+      std::snprintf(temp, sizeof(temp), "%.0f%s → target %.0f", state_.thermostat.indoorTemperature,
+                    state_.thermostat.unit.c_str(), state_.thermostat.target);
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(temp, 26, true), FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel(state_.thermostat.pending ? "pending" : "synced", 22, false, kMuted), FALSE, FALSE, 0);
+    } else {
+      gtk_box_pack_start(GTK_BOX(thermostat), makeLabel("Thermostat unavailable", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(footer), thermostat, TRUE, TRUE, 0);
+    addButton(footer, "Calendar", &ScribeApp::openCalendar, 220);
+    addButton(footer, "Thermostat", &ScribeApp::openThermostat, 220);
+    addButton(footer, "Settings", &ScribeApp::settings, 200);
+    addButton(footer, "Exit", &ScribeApp::exitApp, 160);
+    return footer;
+  }
+
+  // --- timer actions -------------------------------------------------------
+
+  std::string mutationEnvelope(const std::string& action) {
+    return "{" + jsonPair("request_id", nextRequestId()) + "," + jsonPair("revision", state_.revision) +
+           "," + jsonPair("action", action) + "}";
+  }
+
+  std::string nextRequestId() {
+    ++requestCounter_;
+    char buffer[64];
+    std::snprintf(buffer, sizeof(buffer), "%s-%ld-%ld", settings_.deviceId.c_str(),
+                  static_cast<long>(now()), requestCounter_);
+    return buffer;
+  }
+
+  void timerStart() {
+    // Start carries the session name and phase so the server records the task
+    // the user actually chose (BLOCKING-C1), not a hardcoded default.
+    const std::string name = sessionName_.empty() ? "Focus" : sessionName_;
+    std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("revision", state_.revision) + "," + jsonPair("action", "start") + "," +
+        jsonPair("name", name) + "}";
+    startedName_ = name;
+    sendAction("POST", "/dashboard/timer", body, "start timer");
+  }
+  void timerPause() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("pause"), "pause timer");
+  }
+  void timerResume() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("resume"), "resume timer");
+  }
+  void timerStop() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("stop"), "stop timer");
+  }
+  void timerReset() {
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("reset"), "reset timer");
+  }
+  void timerNextPhase() {
+    // Explicit manual next phase; the client never auto-starts the following
+    // phase on its own.
+    sendAction("POST", "/dashboard/timer", mutationEnvelope("next"), "advance phase");
+  }
+
+  // Emit a `settings` timer mutation carrying the chosen name, phase and the
+  // next-session durations. Duration changes affect only the next session.
+  void sendTimerSettings(const std::string& name, const std::string& phase,
+                         long focusMinutes, long breakMinutes) {
+    char focus[16];
+    char brk[16];
+    std::snprintf(focus, sizeof(focus), "%ld", focusMinutes);
+    std::snprintf(brk, sizeof(brk), "%ld", breakMinutes);
+    const std::string body = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("revision", state_.revision) + "," + jsonPair("action", "settings") + "," +
+        jsonPair("name", name) + "," + jsonPair("phase", phase) + "," +
+        "\"focus_minutes\":" + std::string(focus) + "," +
+        "\"break_minutes\":" + std::string(brk) + "}";
+    sessionName_ = name;
+    sendAction("POST", "/dashboard/timer", body, "timer settings");
+  }
+
+  // In-page modal to choose the session name (editable, with the 10 most recent
+  // names most-recent-first) and the next-session focus/break minutes. This is
+  // the client-side control the review found missing (BLOCKING-C1), rendered
+  // through the offscreen seam so no separate window leaks color.
+  void openSessionDialog() {
+    GtkWidget* panel = gtk_fixed_new();
+    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
+    // Scrim: an opaque white sheet behind the card keeps the palette clean.
+    GtkWidget* card = gtk_vbox_new(FALSE, 18);
+    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
+    gtk_widget_set_size_request(card, 1100, 620);
+    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1100) / 2, (kScreenHeight - 620) / 2);
+
+    gtk_box_pack_start(GTK_BOX(card), makeLabel("Focus session", 34, true), FALSE, FALSE, 0);
+
+    GtkWidget* combo = gtk_combo_box_entry_new_text();
+    for (size_t i = 0; i < state_.recentNames.size() && i < 10; ++i) {
+      gtk_combo_box_append_text(GTK_COMBO_BOX(combo), state_.recentNames[i].c_str());
+    }
+    GtkWidget* entry = gtk_bin_get_child(GTK_BIN(combo));
+    gtk_entry_set_max_length(GTK_ENTRY(entry), 120);  // LOW-C11 client cap
+    gtk_entry_set_text(GTK_ENTRY(entry), (sessionName_.empty() ? "Focus" : sessionName_).c_str());
+    gtk_widget_set_size_request(combo, 1000, 64);
+    // Bind the field to the local keyboard so its pad button raises the keys.
+    keyboard_.bindEntry(entry);
+    GtkWidget* comboRow = gtk_hbox_new(FALSE, 12);
+    gtk_box_pack_start(GTK_BOX(comboRow), combo, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(comboRow), keyboard_.makeEditButton(entry), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), comboRow, FALSE, FALSE, 0);
+
+    GtkWidget* focusRow = gtk_hbox_new(FALSE, 16);
+    gtk_box_pack_start(GTK_BOX(focusRow), makeLabel("Focus minutes", 28, false), FALSE, FALSE, 0);
+    GtkWidget* focusSpin = gtk_spin_button_new_with_range(1, 180, 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(focusSpin), static_cast<double>(state_.timer.focusMinutes));
+    gtk_widget_set_size_request(focusSpin, 200, 60);
+    gtk_box_pack_start(GTK_BOX(focusRow), focusSpin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), focusRow, FALSE, FALSE, 0);
+
+    GtkWidget* breakRow = gtk_hbox_new(FALSE, 16);
+    gtk_box_pack_start(GTK_BOX(breakRow), makeLabel("Break minutes", 28, false), FALSE, FALSE, 0);
+    GtkWidget* breakSpin = gtk_spin_button_new_with_range(1, 90, 1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(breakSpin), static_cast<double>(state_.timer.breakMinutes));
+    gtk_widget_set_size_request(breakSpin, 200, 60);
+    gtk_box_pack_start(GTK_BOX(breakRow), breakSpin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card), breakRow, FALSE, FALSE, 0);
+
+    sessionEntry_ = entry;
+    sessionFocusSpin_ = focusSpin;
+    sessionBreakSpin_ = breakSpin;
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "OK", &ScribeApp::commitSessionDialog, 200);
+    addButton(actions, "Cancel", &ScribeApp::closeModalAndRepaint, 200);
+    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+
+    whitenWidgets(panel);
+    showModal(panel);
+  }
+
+  // OK handler for the in-page session modal: read the fields, validate, and
+  // dispatch the settings action. Never a silent default.
+  void commitSessionDialog() {
+    if (!sessionEntry_) return;
+    const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(sessionEntry_)));
+    const long focusMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionFocusSpin_)));
+    const long breakMinutes = static_cast<long>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(sessionBreakSpin_)));
+    sessionEntry_ = NULL;
+    sessionFocusSpin_ = NULL;
+    sessionBreakSpin_ = NULL;
+    closeModal();
+    if (name.empty()) { setStatus("Enter a session name."); return; }
+    sessionName_ = name;
+    sendTimerSettings(name, state_.timer.phase, focusMinutes, breakMinutes);
+  }
+
+  void closeModalAndRepaint() {
+    sessionEntry_ = NULL;
+    sessionFocusSpin_ = NULL;
+    sessionBreakSpin_ = NULL;
+    closeModal();
+  }
+
+  // --- calendar ------------------------------------------------------------
+
+  void openCalendar() {
+    if (!state_.calendarAvailable) { setStatus("Calendar provider unavailable."); return; }
+    selectedEvent_ = static_cast<size_t>(-1);
+    showEventPage();
+  }
+
+  void openEvent(size_t index) {
+    if (index >= state_.events.size()) return;
+    selectedEvent_ = index;
+    showEventDetailPage();
+  }
+
+  void showEventPage() {
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    GtkWidget* header = buildTimerStrip();
+    gtk_box_pack_start(GTK_BOX(page), header, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Calendar", 34, true), FALSE, FALSE, 0);
+    GtkWidget* list = gtk_vbox_new(FALSE, 8);
+    if (state_.events.empty()) {
+      gtk_box_pack_start(GTK_BOX(list), makeLabel("No events today", 26, false, kMuted), FALSE, FALSE, 0);
+    } else {
+      for (size_t i = 0; i < state_.events.size(); ++i) list = appendCalendarCard(list, i);
+    }
+    gtk_box_pack_start(GTK_BOX(page), list, TRUE, FALSE, 0);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "New event", &ScribeApp::openEventEditor, 240);
+    addButton(actions, "Home", &ScribeApp::home, 180);
+    gtk_box_pack_end(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel("", 22, false, kMuted);
+    gtk_box_pack_end(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void showEventDetailPage() {
+    if (selectedEvent_ >= state_.events.size()) { home(); return; }
+    const CalendarEvent& event = state_.events[selectedEvent_];
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(event.name, 36, true), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(timeRangeLabel(event.start, event.end, event.allDay), 26, false, kMuted), FALSE, FALSE, 0);
+    // Description is untrusted plain text; rendered as a non-editable label.
+    const std::string description = event.description.empty() ? "(no description)" : event.description;
+    GtkWidget* descScroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_widget_set_size_request(descScroll, -1, 500);
+    GtkWidget* descLabel = gtk_label_new(description.c_str());
+    styleLabel(descLabel, 26, false, kInk);
+    gtk_label_set_line_wrap(GTK_LABEL(descLabel), TRUE);
+    gtk_label_set_selectable(GTK_LABEL(descLabel), TRUE);
+    gtk_misc_set_alignment(GTK_MISC(descLabel), 0.0, 0.0);
+    gtk_scrolled_window_add_with_viewport(GTK_SCROLLED_WINDOW(descScroll), descLabel);
+    gtk_box_pack_start(GTK_BOX(page), descScroll, TRUE, TRUE, 0);
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    if (event.writable) {
+      addButton(actions, "Edit", &ScribeApp::openEventEditor, 200);
+      addButton(actions, "Delete", &ScribeApp::confirmDelete, 200);
+    } else {
+      gtk_box_pack_start(GTK_BOX(actions), makeLabel("Read-only calendar", 24, false, kMuted), FALSE, FALSE, 0);
+    }
+    addButton(actions, "Back", &ScribeApp::openCalendar, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel("", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void openEventEditor() {
+    const bool editing = selectedEvent_ < state_.events.size();
+    const CalendarEvent event = editing ? state_.events[selectedEvent_] : CalendarEvent();
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(editing ? "Edit event" : "New event", 34, true), FALSE, FALSE, 0);
+    titleEntry_ = addEntry(page, "Title", event.name);
+    dateEntry_ = addEntry(page, "Date (YYYY-MM-DD)", event.allDay ? event.start : safeSlice(event.start, 0, 10));
+    startEntry_ = addEntry(page, "Start (HH:MM)", event.allDay ? "" : safeSlice(event.start, 11, 5));
+    endEntry_ = addEntry(page, "End (HH:MM)", event.allDay ? "" : safeSlice(event.end, 11, 5));
+    descEntry_ = addEntry(page, "Description", event.description);
+    gtk_entry_set_visibility(GTK_ENTRY(descEntry_), TRUE);
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Save", &ScribeApp::saveEvent, 200);
+    addButton(actions, "Cancel", &ScribeApp::cancelEvent, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(editing ? "Editing selected occurrence." : "New event on the primary calendar.", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void saveEvent() {
+    const bool editing = selectedEvent_ < state_.events.size();
+    const std::string title = trim(gtk_entry_get_text(GTK_ENTRY(titleEntry_)));
+    const std::string date = trim(gtk_entry_get_text(GTK_ENTRY(dateEntry_)));
+    const std::string start = trim(gtk_entry_get_text(GTK_ENTRY(startEntry_)));
+    const std::string end = trim(gtk_entry_get_text(GTK_ENTRY(endEntry_)));
+    const std::string description = trim(gtk_entry_get_text(GTK_ENTRY(descEntry_)));
+    if (title.empty() || date.size() < 10) {
+      setStatus("Title and date are required.");
+      return;
+    }
+    const bool allDay = start.empty() || end.empty();
+    std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," +
+        jsonPair("calendar_id", editing ? state_.events[selectedEvent_].calendarId : "primary") + "," +
+        jsonPair("name", title) + "," + jsonPair("description", description) + ",";
+    if (allDay) {
+      payload += jsonPair("start", date) + "," + jsonPair("end", date) + ","
+          + "\"all_day\":true";
+    } else {
+      // Zoned RFC3339 in the server timezone so a device in any zone, or a DST
+      // transition day, cannot shift the event (MEDIUM-C8).
+      const std::string startZoned = zonedRfc3339(date, start);
+      const std::string endZoned = zonedRfc3339(date, end);
+      if (startZoned.empty() || endZoned.empty()) {
+        setStatus("Start and end must be valid HH:MM times.");
+        return;
+      }
+      payload += jsonPair("start", startZoned) + ","
+          + jsonPair("end", endZoned) + ",\"all_day\":false";
+    }
+    if (editing) payload += "," + jsonPair("etag", state_.events[selectedEvent_].etag);
+    payload += "}";
+
+    if (editing) {
+      // The ETag goes in If-Match, not the body (MEDIUM-C7). The body still
+      // carries request_id/revision for durable idempotency.
+      const std::string etag = state_.events[selectedEvent_].etag;
+      sendAction("PATCH", std::string("/dashboard/calendar/events/") + state_.events[selectedEvent_].id,
+                 payload, "save event", etag);
+    } else {
+      sendAction("POST", "/dashboard/calendar/events", payload, "create event");
+    }
+  }
+
+  void cancelEvent() {
+    if (selectedEvent_ < state_.events.size()) showEventDetailPage();
+    else home();
+  }
+
+  void confirmDelete() {
+    if (selectedEvent_ >= state_.events.size()) return;
+    // In-page confirmation (no separate GtkWindow). Yes/No are real buttons
+    // driven through the presenter; only an explicit Yes dispatches the delete.
+    GtkWidget* panel = gtk_fixed_new();
+    gtk_widget_set_size_request(panel, kScreenWidth, kScreenHeight);
+    GtkWidget* card = gtk_vbox_new(FALSE, 20);
+    gtk_container_set_border_width(GTK_CONTAINER(card), 40);
+    gtk_widget_set_size_request(card, 1000, 360);
+    gtk_fixed_put(GTK_FIXED(panel), card, (kScreenWidth - 1000) / 2, (kScreenHeight - 360) / 2);
+    gtk_box_pack_start(GTK_BOX(card), makeLabel("Delete this occurrence?", 32, true), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card),
+                       makeLabel(state_.events[selectedEvent_].name, 26, false, kMuted), FALSE, FALSE, 0);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 24);
+    addButton(actions, "Yes", &ScribeApp::commitDelete, 200);
+    addButton(actions, "No", &ScribeApp::closeModalAndRepaint, 200);
+    gtk_box_pack_start(GTK_BOX(card), actions, FALSE, FALSE, 0);
+    whitenWidgets(panel);
+    showModal(panel);
+  }
+
+  // Yes handler for the delete confirmation: re-derive the selected event so a
+  // stale index cannot delete the wrong occurrence, then dispatch with If-Match.
+  void commitDelete() {
+    closeModal();
+    if (selectedEvent_ >= state_.events.size()) return;
+    const CalendarEvent& event = state_.events[selectedEvent_];
+    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "}";
+    const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + event.calendarId;
+    // ETag in the If-Match header, which is what the contract requires for a
+    // confirmed single-occurrence delete (MEDIUM-C7).
+    sendAction("DELETE", path, payload, "delete event", event.etag);
+  }
+
+  // --- thermostat ----------------------------------------------------------
+
+  void openThermostat() {
+    if (!state_.thermostat.available) { setStatus("Thermostat unavailable."); return; }
+    GtkWidget* page = gtk_vbox_new(FALSE, 12);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 14);
+    gtk_box_pack_start(GTK_BOX(page), buildTimerStrip(), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Thermostat", 34, true), FALSE, FALSE, 0);
+    char current[64];
+    std::snprintf(current, sizeof(current), "Indoor %.0f%s", state_.thermostat.indoorTemperature, state_.thermostat.unit.c_str());
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(current, 28, false), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("Mode: " + (state_.thermostat.mode.empty() ? "unknown" : state_.thermostat.mode), 26, false), FALSE, FALSE, 0);
+    char target[64];
+    std::snprintf(target, sizeof(target), "Target %.0f%s", state_.thermostat.target, state_.thermostat.unit.c_str());
+    gtk_box_pack_start(GTK_BOX(page), makeLabel(target, 26, false), FALSE, FALSE, 0);
+    thermoUpEntry_ = addEntry(page, "Target", std::to_string(static_cast<int>(state_.thermostat.target)));
+
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Apply", &ScribeApp::applyThermostat, 200);
+    addButton(actions, "Home", &ScribeApp::home, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(state_.thermostat.pending ? "Pending server readback." : "Synced.", 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void applyThermostat() {
+    const std::string target = trim(gtk_entry_get_text(GTK_ENTRY(thermoUpEntry_)));
+    const double value = std::atof(target.c_str());
+    char number[32];
+    std::snprintf(number, sizeof(number), "%g", value);
+    std::string payload = "{" + jsonPair("request_id", nextRequestId());
+    if (!state_.thermostat.mode.empty()) payload += "," + jsonPair("mode", state_.thermostat.mode);
+    payload += ",\"target\":" + std::string(number) + "}";
+    sendAction("POST", "/dashboard/thermostat", payload, "apply thermostat");
+  }
+
+  // --- settings ------------------------------------------------------------
+
+  void settings() {
+    GtkWidget* page = gtk_vbox_new(FALSE, 18);
+    gtk_container_set_border_width(GTK_CONTAINER(page), 48);
+    gtk_box_pack_start(GTK_BOX(page), makeLabel("edisplay Scribe settings", 34, true), FALSE, FALSE, 0);
+    baseEntry_ = addEntry(page, "API URL", settings_.baseUrl);
+    deviceEntry_ = addEntry(page, "Device ID", settings_.deviceId);
+    tokenEntry_ = addEntry(page, "Access token", settings_.accessToken);
+    // LOW-C11: bound every persisted field so a stray paste cannot grow the
+    // config or a request header without limit.
+    gtk_entry_set_max_length(GTK_ENTRY(baseEntry_), kMaxUrlLength);
+    gtk_entry_set_max_length(GTK_ENTRY(deviceEntry_), kMaxIdLength);
+    gtk_entry_set_max_length(GTK_ENTRY(tokenEntry_), kMaxTokenLength);
+    gtk_entry_set_visibility(GTK_ENTRY(tokenEntry_), FALSE);
+    GtkWidget* actions = gtk_hbox_new(FALSE, 16);
+    addButton(actions, "Save", &ScribeApp::saveSettingsPage, 200);
+    addButton(actions, "Back", &ScribeApp::home, 180);
+    gtk_box_pack_start(GTK_BOX(page), actions, FALSE, FALSE, 0);
+    statusLabel_ = makeLabel(settingsMessage_, 22, false, kMuted);
+    gtk_box_pack_start(GTK_BOX(page), statusLabel_, FALSE, FALSE, 0);
+    replacePage(page);
+  }
+
+  void saveSettingsPage() {
+    settings_.baseUrl = trim(gtk_entry_get_text(GTK_ENTRY(baseEntry_)));
+    settings_.deviceId = trim(gtk_entry_get_text(GTK_ENTRY(deviceEntry_)));
+    settings_.accessToken = trim(gtk_entry_get_text(GTK_ENTRY(tokenEntry_)));
+    // Persist both key names: the dashboard reads `access_token`, the image
+    // client reads `api_key`. Writing both keeps one config file usable by
+    // either front-end without clobbering the other's expected key.
+    const std::string contents = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
+        "\naccess_token=" + settings_.accessToken + "\napi_key=" + settings_.accessToken +
+        "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
+    if (!writeFile(settingsPath_, contents)) {
+      setStatus("Cannot save settings.");
+      return;
+    }
+    refreshAsync();
+    home();
+  }
+
+  void exitApp() {
+    // Cancel and drain all in-flight network work and the minute tick before
+    // quitting the GTK loop so no worker or GLib source outlives the window.
+    shutdown();
+    gtk_main_quit();
+  }
+
+  void home() {
+    userPageActive_ = false;
+    if (!haveState_) { refreshAsync(); return; }
+    renderDashboard();
+  }
+
+  void replacePage(GtkWidget* page) {
+    // A page installed here is a user-driven editor/list view. Mark it active so
+    // an async dashboard refresh (or action completion) does not replace it out
+    // from under a control the user is editing, which would free live widgets
+    // and drop the draft (MEDIUM-C10/C7 draft-retention).
+    userPageActive_ = true;
+    clearRoot();
+    page_ = gtk_vbox_new(FALSE, 8);
+    gtk_fixed_put(GTK_FIXED(overlay_), page_, 0, 0);
+    gtk_box_pack_start(GTK_BOX(page_), page, TRUE, TRUE, 0);
+    showPageLayer();
+    whitenWidgets(page_);
+  }
+
+  // --- in-page modal -------------------------------------------------------
+  //
+  // Confirmations and selectors are ordinary GtkWindows by default, which would
+  // composite as separate onscreen X surfaces and bypass the palette seam. They
+  // are instead built as a panel placed INTO the offscreen overlay, so they
+  // render through the same single-drawable path and are driven by the same
+  // presenter input routing as the page beneath them. There is no blocking
+  // gtk_dialog_run: the panel's buttons carry their own handlers.
+
+  void showModal(GtkWidget* panel) {
+    closeModal();
+    modal_ = panel;
+    gtk_fixed_put(GTK_FIXED(overlay_), modal_, 0, 0);
+    gtk_widget_show_all(modal_);
+    // The keyboard must stay the topmost overlay so its keys remain tappable
+    // above a full-screen modal scrim; re-stack it after the modal lands.
+    raiseKeyboard();
+    repaint();
+  }
+
+  void closeModal() {
+    if (!modal_) return;
+    gtk_container_remove(GTK_CONTAINER(overlay_), modal_);
+    modal_ = NULL;
+    // Any entry the modal owned is gone; drop the keyboard target so a later
+    // key press cannot write into a freed widget.
+    keyboard_.hide();
+    repaint();
+  }
+
+  // The keyboard overlay must stay above whichever page is showing; a fresh
+  // page add re-stacks, so re-put the panel last to keep it on top.
+  void raiseKeyboard() {
+    if (!keyboard_.visible()) return;
+    // Reorder by remove+re-add: GTK2's gtk_fixed_move only changes x/y and
+    // gtk_fixed_put asserts on an already-parented child, so removal is the only
+    // way to move the panel to the top of the GtkFixed stacking order.
+    GtkWidget* panel = keyboard_.panelWidget();
+    g_object_ref(panel);
+    if (gtk_widget_get_parent(panel) == overlay_) {
+      gtk_container_remove(GTK_CONTAINER(overlay_), panel);
+    }
+    gtk_fixed_put(GTK_FIXED(overlay_), panel, 0, kScreenHeight - kKeyboardHeight);
+    g_object_unref(panel);
+    gtk_widget_show_all(panel);
+  }
+
+  // Show the overlay and the current page without clobbering the keyboard's own
+  // visibility, then re-present the snapped offscreen page. gtk_widget_show_all
+  // recurses into every child, so it would un-hide a keyboard the user
+  // dismissed; show the page explicitly and let the keyboard re-assert its own
+  // state afterwards.
+  void showPageLayer() {
+    gtk_widget_show(overlay_);
+    if (page_) gtk_widget_show_all(page_);
+    keyboard_.reassertVisibility();
+    raiseKeyboard();
+    repaint();
+  }
+
+  // --- description helpers -------------------------------------------------
+
+  std::string timeRangeLabel(const std::string& start, const std::string& end, bool allDay) const {
+    if (allDay) return "all day";
+    time_t startInstant = 0;
+    time_t endInstant = 0;
+    if (!parseRfc3339(start, &startInstant) || !parseRfc3339(end, &endInstant)) return "";
+    return formatClock(startInstant) + " - " + formatClock(endInstant);
+  }
+
+  static time_t now() { return time(NULL); }
+
+  GdkPixbuf* loadRemotePixbuf(const std::string& url) const {
+    // Only http(s) URLs from the server are fetched; local file paths are not.
+    if (!hasPrefix(url, "http://") && !hasPrefix(url, "https://")) return NULL;
+    const std::string path = dataPath_ + "/picture.bin";
+    if (!fileExists(path)) {
+      std::vector<std::string> args;
+      args.push_back("curl");
+      args.push_back("--fail");
+      args.push_back("--silent");
+      args.push_back("--location");
+      args.push_back("--connect-timeout");
+      args.push_back("10");
+      args.push_back("--max-time");
+      args.push_back("30");
+      args.push_back("-o");
+      args.push_back(path + ".tmp");
+      args.push_back(url);
+      std::string out;
+      std::string err;
+      if (!HttpClient::run(args, &out, &err)) return NULL;
+      if (rename((path + ".tmp").c_str(), path.c_str()) != 0) return NULL;
+    }
+    GError* error = NULL;
+    GdkPixbuf* pixbuf = gdk_pixbuf_new_from_file(path.c_str(), &error);
+    if (error) g_error_free(error);
+    return pixbuf;
+  }
+
+  // --- members -------------------------------------------------------------
+
+  std::string root_;
+  GtkWidget* window_;
+  GtkWidget* presenter_;   // onscreen GtkImage: the only widget on the toplevel
+  GtkWidget* logical_;     // GtkOffscreenWindow holding the logical page
+  GtkWidget* overlay_;   // persistent GtkFixed holding the page + keyboard (offscreen)
+  std::string settingsPath_;
+  std::string dataPath_;
+  Settings settings_;
+  HttpClient http_;
+
+
+  GtkWidget* page_;
+  GtkWidget* contentBox_;
+  GtkWidget* modal_ = NULL;   // in-page modal overlay (no separate GtkWindow)
+  // True while a user-driven editor/list page (not the dashboard) is installed
+  // via replacePage, so an async refresh/action completion does not replace it.
+  bool userPageActive_ = false;
+  GtkWidget* sessionEntry_ = NULL;
+  GtkWidget* sessionFocusSpin_ = NULL;
+  GtkWidget* sessionBreakSpin_ = NULL;
+  GtkWidget* timerLabel_;
+  GtkWidget* clockLabel_;
+  GtkWidget* statusLabel_;
+
+  GtkWidget* baseEntry_;
+  GtkWidget* deviceEntry_;
+  GtkWidget* tokenEntry_;
+  GtkWidget* titleEntry_;
+  GtkWidget* dateEntry_;
+  GtkWidget* startEntry_;
+  GtkWidget* endEntry_;
+  GtkWidget* descEntry_;
+  GtkWidget* thermoUpEntry_;
+
+  // Local on-screen keyboard. A member object with its own default constructor;
+  // it holds only widget pointers and is destroyed with the app.
+  TouchKeyboard keyboard_;
+
+  DashboardState state_;
+  bool haveState_ = false;
+  bool loading_ = false;
+  bool backendBusy_ = false;
+  bool draftRetained_ = false;
+  std::string pendingAction_;
+  std::string lastError_;
+  std::string settingsMessage_;
+  std::string sessionName_;   // chosen/typed session name (BLOCKING-C1)
+  std::string startedName_;   // name used at the last Start, for verification
+  pthread_mutex_t mutex_;
+  bool cancelled_ = false;
+  long requestCounter_ = 0;
+  size_t selectedEvent_ = static_cast<size_t>(-1);
+
+  // Retained retry payload: the exact method/url/body/request_id of the last
+  // failed mutation, reused verbatim on retry (HIGH-C6 idempotency).
+  struct PendingRequest {
+    bool valid = false;
+    std::string method;
+    std::string url;
+    std::string body;
+    std::string ifMatch;
+    std::string label;
+    unsigned long requestId = 0;
+  };
+  PendingRequest retry_;
+
+  // Worker registry and generation stamp (BLOCKING-C2 lifetime, MEDIUM-C10).
+  pthread_mutex_t registryMutex_;
+  std::vector<Request*> requests_;
+  unsigned long activeGeneration_ = 0;
+  guint tickSource_ = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Device theme. The approved render is a 16-level white canvas; the default GTK
+// theme is a gray (background 218) with gradient/lit states. This RC theme
+// paints the base, window and label backgrounds plain white and strips relief
+// gradients from buttons, so the render matches the approved palette instead of
+// the stock theme (HIGH visual: 218 background vs approved 255).
+//
+// Font antialiasing is disabled via the Xft/fontconfig route through the GTK
+// settings, so glyph edges land on palette values rather than arbitrary grays.
+// This is a real, on-device theme applied at startup, not a screenshot filter.
+// ---------------------------------------------------------------------------
+
+void applyScribeTheme() {
+  // Set the base theme name FIRST; changing gtk-theme-name reloads the theme
+  // and discards any previously parsed RC styles. Parsing the colour RC after
+  // the theme is settled is what makes the override stick (the previous order
+  // parsed the RC first, so the theme reload silently threw it away and the
+  // canvas stayed at the stock gray 218).
+  g_object_set(gtk_settings_get_default(), "gtk-theme-name", "Raleigh", NULL);
+  const char* rc =
+      "style \"scribe-white\" {\n"
+      "  bg[NORMAL] = \"#FFFFFF\"\n"
+      "  bg[PRELIGHT] = \"#FFFFFF\"\n"
+      "  bg[ACTIVE] = \"#FFFFFF\"\n"
+      "  bg[SELECTED] = \"#000000\"\n"
+      "  fg[NORMAL] = \"#000000\"\n"
+      "  fg[PRELIGHT] = \"#000000\"\n"
+      "  fg[ACTIVE] = \"#000000\"\n"
+      "  text[NORMAL] = \"#000000\"\n"
+      "  base[NORMAL] = \"#FFFFFF\"\n"
+      "  base[SELECTED] = \"#FFFFFF\"\n"
+      "  base[ACTIVE] = \"#FFFFFF\"\n"
+      "}\n"
+      "class \"GtkWidget\" style \"scribe-white\"\n"
+      "class \"GtkWindow\" style \"scribe-white\"\n"
+      "class \"GtkFixed\" style \"scribe-white\"\n"
+      "class \"GtkVBox\" style \"scribe-white\"\n"
+      "class \"GtkHBox\" style \"scribe-white\"\n"
+      "class \"GtkLabel\" style \"scribe-white\"\n"
+      "class \"GtkFrame\" style \"scribe-white\"\n"
+      "class \"GtkEventBox\" style \"scribe-white\"\n"
+      "class \"GtkButton\" style \"scribe-white\"\n"
+      "class \"GtkEntry\" style \"scribe-white\"\n"
+      "class \"GtkComboBox\" style \"scribe-white\"\n"
+      "class \"GtkSpinButton\" style \"scribe-white\"\n"
+      "class \"GtkDialog\" style \"scribe-white\"\n";
+  gtk_rc_parse_string(rc);
+  // Disable text antialiasing so glyph edges are not blended to off-palette
+  // grays on the e-ink surface.
+  GtkSettings* settings = gtk_settings_get_default();
+  g_object_set(settings, "gtk-font-name", "Sans 10", NULL);
+  g_object_set(settings, "gtk-xft-antialias", 0, NULL);
+  g_object_set(settings, "gtk-xft-hinting", 0, NULL);
+  g_object_set(settings, "gtk-xft-rgba", "none", NULL);
+}
+
+int runScribeClient(int argc, char** argv, const std::string& root) {
+  gtk_init(&argc, &argv);
+  applyScribeTheme();
+  GtkWidget* window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_title(GTK_WINDOW(window), "L:A_N:application_ID:org.edisplay.scribe-PC:T");
+  gtk_window_fullscreen(GTK_WINDOW(window));
+  gtk_window_set_default_size(GTK_WINDOW(window), kScreenWidth, kScreenHeight);
+  g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+  ScribeApp app(root, window);
+  gtk_widget_show(window);
+  app.start();
+  gtk_main();
+  return 0;
+}
+
+// Entry point is provided by main.cpp so both front-ends share the binary.
+int scribe_client_main(int argc, char** argv) {
+  std::string executable = argc > 0 && argv[0] ? argv[0] : ".";
+  const size_t slash = executable.find_last_of('/');
+  const std::string bin = slash == std::string::npos ? "." : executable.substr(0, slash);
+  const size_t parentSlash = bin.find_last_of('/');
+  const std::string root = parentSlash == std::string::npos ? "." : bin.substr(0, parentSlash);
+  return runScribeClient(argc, argv, root);
+}

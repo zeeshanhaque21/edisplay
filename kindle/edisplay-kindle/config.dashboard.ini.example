@@ -1,0 +1,7 @@
+# Calendar + Pomodoro dashboard config.
+# Copy to config.dashboard.ini on the Kindle, then edit values in app Settings.
+# The dashboard reads the per-device key from access_token or api_key, but never
+# stores an admin/OAuth credential on the device.
+base_url=http://kindle-server.local:8080/api
+device_id=AA:BB:CC:DD:EE:03
+access_token=replace-with-a-long-per-device-key
