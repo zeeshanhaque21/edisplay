@@ -1794,7 +1794,7 @@ class ScribeApp {
       return;
     }
     if (!exitHint_) {
-      exitHint_ = makeRaisedButton("Exit to reading", 300);
+      exitHint_ = makeRaisedButton(exitLabel(), 300);
       g_object_ref_sink(exitHint_);
     }
     if (gtk_widget_get_parent(exitHint_) == overlay_) gtk_container_remove(GTK_CONTAINER(overlay_), exitHint_);
@@ -1863,6 +1863,9 @@ class ScribeApp {
   }
 
   void tick() {
+    // In quiet mode (bin/sleeper.sh is about to suspend, or is waking once a
+    // minute with Wi-Fi off) only the sleep manager's redraw requests draw or fetch.
+    if (isQuiet()) return;
     // While a session runs the countdown is redrawn every 30 seconds; otherwise
     // only when the clock minute changes, so an idle e-ink panel is left alone.
     // The server is fetched every refresh_seconds (default 60), and at once when
@@ -2052,6 +2055,14 @@ class ScribeApp {
       exitApp();
       return;
     }
+    // The sleep manager asks for a redraw before suspending, after each minute
+    // wake and when the user wakes the device ("sync" also refetches first).
+    const std::string redrawPath = dataPath_ + "/redraw";
+    if (access(redrawPath.c_str(), F_OK) == 0) {
+      const std::string mode = readFile(redrawPath);
+      unlink(redrawPath.c_str());
+      redrawForSleeper(mode.compare(0, 4, "sync") == 0);
+    }
     std::vector<Request*> ready;
     pthread_mutex_lock(&registryMutex_);
     for (size_t i = 0; i < requests_.size(); ++i) {
@@ -2065,6 +2076,33 @@ class ScribeApp {
     }
     pthread_mutex_unlock(&registryMutex_);
     for (size_t i = 0; i < ready.size(); ++i) finishRequest(ready[i]);
+  }
+
+  // Quiet mode: the sleep manager keeps data/quiet while the device is (about to
+  // be) suspended. The dashboard then shows minutes only, because a frozen e-ink
+  // image must not show seconds that stopped counting.
+  bool isQuiet() const { return fileExists(dataPath_ + "/quiet"); }
+
+  // Redraw on request and tell the sleep manager when the screen is current
+  // (data/redraw-done), so it never suspends in the middle of an update.
+  void redrawForSleeper(bool sync) {
+    if (sync) {
+      syncAckPending_ = true;  // the fetch result acknowledges
+      if (!backendBusy_) refreshAsync();
+      return;
+    }
+    if (haveState_ && !userPageActive_ && !modal_ && pendingAction_.empty()) renderDashboard();
+    ackSleeper();
+  }
+
+  void ackSleeper() {
+    syncAckPending_ = false;
+    writeFile(dataPath_ + "/redraw-done", "1\n");
+  }
+
+  void onRefreshResult(Request* request) {
+    onRefreshResultInner(request);
+    if (syncAckPending_) ackSleeper();
   }
 
   void finishRequest(Request* request) {
@@ -2083,7 +2121,7 @@ class ScribeApp {
     releaseRequest(request);
   }
 
-  void onRefreshResult(Request* request) {
+  void onRefreshResultInner(Request* request) {
     loading_ = false;
     if (!request->result.ok) {
       // Retain the last-known dashboard and show a clear, bounded error.
@@ -2535,9 +2573,10 @@ class ScribeApp {
     decor->rect(left, top, width, height, 255, 0, 3);
     placeText(page_, isBreak ? "BREAK" : "FOCUS SESSION", left + 40, top + 24, 900, 50, 30, true, kMuted);
     placeText(page_, timer.name.empty() ? (isBreak ? "Break" : "Focus") : timer.name, left + 40, top + 80, width - 80, 90, 56, true);
-    const long minutes = over > 0 ? over / 60 : (remaining + 59) / 60;
-    placeText(page_, (over > 0 ? "+" : "") + std::to_string(minutes), left + 40, top + 190, width - 80, 300, 250, true);
-    placeText(page_, over > 0 ? "min over" : "min left", left + 40, top + 500, 700, 70, 48);
+    const bool overShown = over >= 60;
+    const long minutes = overShown ? over / 60 : (over > 0 ? 0 : (remaining + 59) / 60);
+    placeText(page_, (overShown ? "+" : "") + std::to_string(minutes), left + 40, top + 190, width - 80, 300, 250, true);
+    placeText(page_, overShown ? "min over" : "min left", left + 40, top + 500, 700, 70, 48);
     placeText(page_, running ? (over > 0 ? "Overtime: it keeps counting until you stop" : "Focusing") : "Paused",
               left + 40, top + 580, width - 80, 50, 30, false, kMuted);
     // Progress through the plan; full once the plan is used up.
@@ -2599,15 +2638,19 @@ class ScribeApp {
     placeText(page_, "NOW", 1000, 32, 110, 46, 30, true);
     placeText(page_, formatClock12(current), 1110, 18, 350, 66, 42);
     placeText(page_, formatDateLong(current), 1510, 28, 620, 68, 34);
-    placeText(page_, "Exit to reading", 2150, 28, 270, 64, 32);
+    placeText(page_, exitLabel(), 2150, 28, 270, 64, 32);
 
     // Timer block.
     const long seconds = timerDisplaySeconds();
     const long over = (running || paused) ? timerOvertimeSeconds() : 0;
     char big[16];
-    if (over > 0) std::snprintf(big, sizeof(big), "+%02ld:%02ld", over / 60, over % 60);
+    const bool minutesOnly = (running || paused) && isQuiet();
+    if (minutesOnly) {
+      if (over >= 60) std::snprintf(big, sizeof(big), "+%ld min", over / 60);
+      else std::snprintf(big, sizeof(big), "%ld min", over > 0 ? 0L : (seconds + 59) / 60);
+    } else if (over > 0) std::snprintf(big, sizeof(big), "+%02ld:%02ld", over / 60, over % 60);
     else std::snprintf(big, sizeof(big), "%02ld:%02ld", seconds / 60, seconds % 60);
-    placeText(page_, big, 70, 94, 460, 158, over > 0 ? 96 : 116, true);
+    placeText(page_, big, 70, 94, 460, 158, minutesOnly ? 100 : (over > 0 ? 96 : 116), true);
     std::string head, sub;
     if (running) {
       head = timer.name.empty() ? "Focus" : timer.name;
@@ -3008,7 +3051,7 @@ class ScribeApp {
     if (opaque) sp.decor->rect(0, 0, kScreenWidth, kScreenHeight, 255, -1);
     placeText(sp.page, title, 70, 28, 1900, 84, 60, true);
     placeText(sp.page, subtitle, 70, 116, 1900, 44, 28, false, kMuted);
-    placeText(sp.page, "Exit to reading", 2150, 28, 270, 64, 32);
+    placeText(sp.page, exitLabel(), 2150, 28, 270, 64, 32);
     sp.decor->rect(70, 180, 2340, 3, 0, -1);
     return sp;
   }
@@ -3702,6 +3745,10 @@ class ScribeApp {
     return writeFile(settingsPath_, base + extra + kept);
   }
 
+  // Low power mode (bin/lowpower.sh) runs the dashboard in place of the Kindle UI, so
+  // leaving it returns to the Kindle UI rather than to a book.
+  static std::string exitLabel() { return getenv("EDISPLAY_LOWPOWER") ? "Exit to Kindle" : "Exit to reading"; }
+
   void exitApp() {
     // Cancel and drain all in-flight network work and the minute tick before
     // quitting the GTK loop so no worker or GLib source outlives the window.
@@ -3896,6 +3943,7 @@ class ScribeApp {
   int lastTickMinute_ = -1;
   time_t lastRefreshAt_ = 0;
   std::string publishedDeadline_;
+  bool syncAckPending_ = false;  // a "sync" redraw request waits for its fetch to finish
   bool timerWasActive_ = false;
   bool timerPanelHidden_ = false;
   std::string newEventCalendar_;

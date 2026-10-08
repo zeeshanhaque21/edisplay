@@ -15,13 +15,7 @@ fi
 # Reach the server over Tailscale when the config asks for a proxy and the
 # optional userspace daemon is installed (see docs). It keeps its own login, so
 # starting it is all that is needed; it is a no-op when already running.
-TS=/mnt/us/tailscale
-if grep -q '^proxy=' "$ROOT/config.dashboard.ini" 2>/dev/null && [ -x "$TS/tailscaled" ] && [ -z "$(pidof tailscaled)" ]; then
-  mkdir -p /var/run/tailscale "$TS/state"
-  GOGC=50 GOMEMLIMIT=40MiB "$TS/tailscaled" --tun=userspace-networking --socks5-server=127.0.0.1:1055 \
-    --state="$TS/state/tailscaled.state" --socket=/var/run/tailscale/tailscaled.sock \
-    >"$TS/tailscaled.log" 2>&1 </dev/null &
-fi
+sh "$ROOT/bin/tailscale.sh" up
 
 MODE=--dashboard
 if [ "$#" -gt 0 ]; then
@@ -37,7 +31,13 @@ if [ "$MODE" = "--dashboard" ] && grep -q '^sleep_after_seconds=' "$ROOT/config.
   setsid sh "$ROOT/bin/sleeper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
-if [ -n "$MODE" ]; then
+if [ "$MODE" = "--dashboard" ]; then
+  # The Kindle's power manager shows its screen saver over any app when the power button
+  # wakes the device. Block it while the dashboard runs and give it back when it exits.
+  lipc-set-prop -i com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1
+  ( "$ROOT/bin/edisplay-kindle" "$MODE" >>"$ROOT/data/app.log" 2>&1 </dev/null
+    lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 ) &
+elif [ -n "$MODE" ]; then
   "$ROOT/bin/edisplay-kindle" "$MODE" >>"$ROOT/data/app.log" 2>&1 </dev/null &
 else
   "$ROOT/bin/edisplay-kindle" >>"$ROOT/data/app.log" 2>&1 </dev/null &

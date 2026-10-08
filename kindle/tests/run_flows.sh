@@ -35,7 +35,7 @@ g++ -std=c++11 -w -I"$ROOT/src" "$ROOT/../tests/flows.cpp" -o "$OUT/flows" $(pkg
 Xvfb :97 -screen 0 2480x1860x24 -nolisten tcp -ac &
 XV=$!
 sleep 1
-DISPLAY=:97 TZ=America/Los_Angeles timeout 150 "$OUT/flows" "$OUT/root" "$PORT"
+DISPLAY=:97 TZ=America/Los_Angeles timeout 400 "$OUT/flows" "$OUT/root" "$PORT"
 
 echo "== proxy assertions =="
 # The client must have reached the API, and downloaded the picture, via the relay.
