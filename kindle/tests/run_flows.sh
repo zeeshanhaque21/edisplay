@@ -27,6 +27,8 @@ device_id=scribe-test
 access_token=test-scribe-token
 interactive=1
 proxy=socks5h://127.0.0.1:$PROXY_PORT
+sleep_after_seconds=60
+wake_at=20:00
 EOF
 if pkg-config --exists cjson; then JSON_PC=cjson; else JSON_PC=libcjson; fi
 g++ -std=c++11 -w -I"$ROOT/src" "$ROOT/../tests/flows.cpp" -o "$OUT/flows" $(pkg-config --cflags --libs gtk+-2.0 "$JSON_PC") -pthread
@@ -65,6 +67,11 @@ assert [r["body"].get("phase", "focus") for r in starts] == ["focus", "break", "
 assert starts[0]["body"]["name"] == "Quick" and starts[1]["body"]["name"] == "Quick", starts
 assert starts[2]["body"]["name"] == "Deep work", starts
 assert len(pick("timer", action="stop")) == 2, "the break and the Deep work session were each stopped once"
+
+lay = pick("calendar", "POST", name="Layla pick")
+assert len(lay) == 1 and lay[0]["body"]["calendar_id"] == "layla", f"new event must go to the chosen calendar: {lay}"
+hides = json.load(open(sys.argv[1])).get("hide_queries", [])
+assert hides and all(h == ["layla"] for h in hides), f"the client must send hide=layla while Layla is switched off: {hides}"
 
 c = pick("calendar", "POST", name="Flow test")
 assert len(c) == 1, f"event create count {len(c)}"

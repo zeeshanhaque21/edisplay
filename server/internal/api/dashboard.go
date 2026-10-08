@@ -53,6 +53,34 @@ type (
 	}
 )
 
+// CalendarFilter is an optional CalendarProvider extension. A provider that
+// implements it skips fetching the hidden calendars; one that does not has its
+// events filtered after the fact. Every calendar is still listed, so a client
+// can offer a switch for each.
+type CalendarFilter interface {
+	EventsExcluding(ctx context.Context, hidden map[string]bool) (any, error)
+}
+
+// maxHiddenCalendars bounds the ?hide= list a client may send.
+const maxHiddenCalendars = 16
+
+// hiddenCalendars parses the comma-separated ?hide= list into a set.
+func hiddenCalendars(r *http.Request) map[string]bool {
+	raw := r.URL.Query().Get("hide")
+	if raw == "" {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, id := range strings.Split(raw, ",") {
+		id = strings.TrimSpace(id)
+		if id == "" || len(id) > 200 || len(out) >= maxHiddenCalendars {
+			continue
+		}
+		out[id] = true
+	}
+	return out
+}
+
 // CalendarWrite is the provider-facing calendar mutation input. It mirrors the
 // contract payload without importing provider-owned types.
 type CalendarWrite struct {
@@ -385,7 +413,7 @@ func (s *Server) dashboardState(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "unavailable", "Could not persist dashboard state.")
 		return
 	}
-	out := s.dashboardResponse(snap)
+	out := s.dashboardResponseHiding(snap, hiddenCalendars(r))
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -395,9 +423,15 @@ func (s *Server) dashboardState(w http.ResponseWriter, r *http.Request) {
 // rather than synthetic data. weather and picture remain honest placeholders
 // until a real configured source exists.
 func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
+	return s.dashboardResponseHiding(snap, nil)
+}
+
+// dashboardResponseHiding is dashboardResponse for a client that hides some
+// calendars: their events are not fetched or returned.
+func (s *Server) dashboardResponseHiding(snap dashboard.Snapshot, hidden map[string]bool) map[string]any {
 	cal := any(snap.Calendar)
 	if cal == nil {
-		cal = s.calendarSection()
+		cal = s.calendarSection(hidden)
 	}
 	th := any(snap.Thermostat)
 	if th == nil {
@@ -429,16 +463,34 @@ func (s *Server) dashboardResponse(snap dashboard.Snapshot) map[string]any {
 // calendarSection reads the injected calendar provider for the dashboard GET.
 // It never fails the whole response: a nil provider, an error, or an unexpected
 // type yields the explicit unavailable calendar section.
-func (s *Server) calendarSection() any {
+func (s *Server) calendarSection(hidden map[string]bool) any {
 	cal := s.calendarProvider()
 	if cal == nil {
 		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is not configured."}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), providerTimeout)
 	defer cancel()
-	v, err := cal.Events(ctx)
+	var v any
+	var err error
+	filtered := false
+	if f, ok := cal.(CalendarFilter); ok && len(hidden) > 0 {
+		v, err = f.EventsExcluding(ctx, hidden)
+		filtered = true
+	} else {
+		v, err = cal.Events(ctx)
+	}
 	if err != nil {
 		return CalendarView{Status: dashboard.StatusUnavailable, Calendars: []CalendarMetaView{}, Events: []CalendarEventView{}, Reason: "Calendar is temporarily unavailable."}
+	}
+	if cv, ok := v.(CalendarView); ok && len(hidden) > 0 && !filtered {
+		kept := make([]CalendarEventView, 0, len(cv.Events))
+		for _, e := range cv.Events {
+			if !hidden[e.CalendarID] {
+				kept = append(kept, e)
+			}
+		}
+		cv.Events = kept
+		v = cv
 	}
 	if cv, ok := v.(CalendarView); ok {
 		if cv.Calendars == nil {

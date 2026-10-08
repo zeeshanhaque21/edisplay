@@ -313,6 +313,50 @@ int main(int argc, char** argv) {
   CHECK(saved.find("proxy=socks5h://127.0.0.1:") != std::string::npos, "saving settings keeps the proxy setting");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "settings returns to the dashboard");
 
+  // 7. Calendar switches.
+  CHECK(hasLabelText(app.debugOverlay(), "Layla dinner"), "events of every calendar show by default");
+  tapAt(app, 1280, 1805);
+  CHECK(tapLabel(app, "Calendars"), "settings has a Calendars page");
+  CHECK(findButton(app.debugOverlay(), "Hide Primary") != NULL && findButton(app.debugOverlay(), "Hide Layla") != NULL,
+        "every calendar gets a switch");
+  CHECK(tapLabel(app, "Hide Layla"), "hide Layla");
+  CHECK(findButton(app.debugOverlay(), "Show Layla") != NULL, "the switch flips");
+  {
+    const std::string cfg = readFile(std::string(argv[1]) + "/config.ini");
+    CHECK(cfg.find("hidden_calendars=layla") != std::string::npos, "the choice is saved on the Scribe");
+    CHECK(cfg.find("sleep_after_seconds=60") != std::string::npos && cfg.find("wake_at=20:00") != std::string::npos,
+          "config lines the app does not manage survive a save");
+  }
+  CHECK(tapLabel(app, "Back"), "back to settings");
+  CHECK(tapLabel(app, "Back"), "back to the dashboard");
+  pump(150);
+  CHECK(!hasLabelText(app.debugOverlay(), "Layla dinner"), "a hidden calendar's events are not shown");
+  CHECK(hasLabelText(app.debugOverlay(), "Late review"), "the other calendar's events still are");
+  tapAt(app, 1280, 1805);
+  CHECK(tapLabel(app, "Calendars"), "reopen Calendars");
+  CHECK(tapLabel(app, "Show Layla"), "show Layla again");
+  CHECK(readFile(std::string(argv[1]) + "/config.ini").find("hidden_calendars") == std::string::npos,
+        "showing it again clears the setting");
+  CHECK(tapLabel(app, "Back"), "back to settings after showing");
+  CHECK(tapLabel(app, "Back"), "back to the dashboard after showing");
+  pump(150);
+  CHECK(hasLabelText(app.debugOverlay(), "Layla dinner"), "its events return");
+
+  // 8. A new event goes to the calendar you pick.
+  CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor again");
+  CHECK(hasLabelText(app.debugOverlay(), "New event"), "+ Event opens a blank editor even after an event was opened before");
+  CHECK(hasLabelText(app.debugOverlay(), "Primary"), "a new event defaults to the first visible calendar");
+  tapAt(app, 900, 818);
+  CHECK(hasLabelText(app.debugOverlay(), "Layla"), "tapping the calendar row cycles to the next calendar");
+  fields = entries(app);
+  if (fields.size() == 5) {
+    gtk_entry_set_text(GTK_ENTRY(fields[0]), "Layla pick");
+    gtk_entry_set_text(GTK_ENTRY(fields[1]), today().c_str());
+    gtk_entry_set_text(GTK_ENTRY(fields[2]), "12:00");
+    gtk_entry_set_text(GTK_ENTRY(fields[3]), "12:30");
+  }
+  CHECK(tapLabel(app, "Save"), "save the event on Layla's calendar");
+
   g_print("FLOWS DONE failures=%d\n", failures);
   return failures ? 1 : 0;
 }

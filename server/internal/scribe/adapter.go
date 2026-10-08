@@ -128,6 +128,12 @@ func NewAdapter(cal Calendar, opt Options) (*Adapter, error) {
 // allowlisted calendars only, with each calendar's server-side role resolved
 // from the account (so a READER calendar is reported read-only).
 func (a *Adapter) Events(ctx context.Context) (any, error) {
+	return a.EventsExcluding(ctx, nil)
+}
+
+// EventsExcluding implements api.CalendarFilter: every allowlisted calendar is
+// listed, but events are only fetched for the calendars that are not hidden.
+func (a *Adapter) EventsExcluding(ctx context.Context, hidden map[string]bool) (any, error) {
 	if a.cal == nil {
 		return nil, errCalendarNotConfigured
 	}
@@ -160,6 +166,9 @@ func (a *Adapter) Events(ctx context.Context) (any, error) {
 	timeMin := dayStart.Format(time.RFC3339)
 	timeMax := dayStart.AddDate(0, 0, a.eventPage).Format(time.RFC3339)
 	for _, id := range a.order {
+		if hidden[id] {
+			continue
+		}
 		role, rerr := a.cal.AccessRoleOf(ctx, id)
 		writable := rerr == nil && role.CanWrite()
 		evs, lerr := a.cal.ListEvents(ctx, id, calendar.ListOptions{

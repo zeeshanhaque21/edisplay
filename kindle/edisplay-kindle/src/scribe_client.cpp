@@ -125,6 +125,39 @@ bool makeDirectory(const std::string& path) {
   return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
+std::vector<std::string> splitCommas(const std::string& value) {
+  std::vector<std::string> out;
+  size_t start = 0;
+  while (start <= value.size()) {
+    size_t end = value.find(',', start);
+    if (end == std::string::npos) end = value.size();
+    size_t a = start, b = end;
+    while (a < b && std::isspace(static_cast<unsigned char>(value[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(value[b - 1]))) --b;
+    if (b > a) out.push_back(value.substr(a, b - a));
+    start = end + 1;
+  }
+  return out;
+}
+
+std::string joinCommas(const std::vector<std::string>& items) {
+  std::string out;
+  for (size_t i = 0; i < items.size(); ++i) out += (i ? "," : "") + items[i];
+  return out;
+}
+
+// Percent-encodes everything outside the URL "unreserved" set.
+std::string urlEncode(const std::string& value) {
+  static const char* hex = "0123456789ABCDEF";
+  std::string out;
+  for (size_t i = 0; i < value.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += static_cast<char>(c);
+    else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+  }
+  return out;
+}
+
 bool hasPrefix(const std::string& value, const std::string& prefix) {
   return value.size() >= prefix.size() && value.compare(0, prefix.size(), prefix) == 0;
 }
@@ -177,6 +210,8 @@ struct Settings {
   // Seconds between server fetches while nothing is happening (the countdown is
   // computed locally, so this only bounds how stale shared state can get).
   int refreshSeconds = 60;
+  // Calendars the user switched off on this Scribe. They are not fetched or shown.
+  std::vector<std::string> hiddenCalendars;
   // Kindle window-manager title; its tokens (PC, WS, ...) decide the chrome.
   std::string windowTitle;
 };
@@ -207,6 +242,7 @@ Settings loadSettings(const std::string& path) {
         if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
         if (key == "window_title") settings.windowTitle = value;
         if (key == "proxy" && (hasPrefix(value, "socks5h://127.0.0.1:") || hasPrefix(value, "socks5h://localhost:"))) settings.proxy = value;
+        if (key == "hidden_calendars") settings.hiddenCalendars = splitCommas(value);
         if (key == "refresh_seconds") {
           const int n = std::atoi(value.c_str());
           if (n >= 30 && n <= 3600) settings.refreshSeconds = n;
@@ -269,6 +305,12 @@ struct FocusEntry {
   std::vector<std::pair<std::string, std::string>> intervals;
 };
 
+struct CalendarMeta {
+  std::string id;
+  std::string name;
+  bool writable = false;
+};
+
 struct Tracker {
   std::string id;
   std::string name;
@@ -318,7 +360,9 @@ struct DashboardState {
   std::string calendarStatus = "unavailable";
   long calendarPendingCount = 0;
   std::vector<CalendarEvent> events;
-  std::vector<std::string> calendarIds;
+  std::vector<std::string> calendarIds;   // the visible calendars, in server order
+  std::vector<CalendarMeta> calendarMeta; // every calendar the server lists
+  std::string primaryCalendarId;          // the account's own calendar (first in the list)
   ThermostatState thermostat;
   std::vector<Tracker> trackers;
   bool trackersConfigured = false;
@@ -415,7 +459,15 @@ void parseCalendar(cJSON* root, DashboardState* state) {
   state->calendarAvailable = state->calendarStatus != "unavailable";
   cJSON* calendars = cJSON_GetObjectItem(node, "calendars");
   if (calendars && (calendars->type & 0xff) == cJSON_Array) {
-    for (cJSON* item = calendars->child; item; item = item->next) state->calendarIds.push_back(jsonString(item, "id"));
+    for (cJSON* item = calendars->child; item; item = item->next) {
+      CalendarMeta meta;
+      meta.id = jsonString(item, "id");
+      meta.name = jsonString(item, "name");
+      meta.writable = jsonBool(item, "writable", false);
+      state->calendarMeta.push_back(meta);
+      state->calendarIds.push_back(meta.id);
+    }
+    if (!state->calendarMeta.empty()) state->primaryCalendarId = state->calendarMeta[0].id;
   }
   cJSON* events = cJSON_GetObjectItem(node, "events");
   if (!events || (events->type & 0xff) != cJSON_Array) return;
@@ -2047,6 +2099,7 @@ class ScribeApp {
     if (takeCancelled()) return;
     state_ = parseDashboard(request->result.body);
     haveState_ = true;
+    applyHiddenCalendars();
     publishTimerDeadline();
     // Do not clobber a user-driven editor/list page or an open modal with a
     // background refresh; the state is adopted so the UI is correct on return.
@@ -2093,6 +2146,7 @@ class ScribeApp {
     if (updated.error.empty() && !updated.revision.empty()) {
       state_ = updated;
       haveState_ = true;
+      applyHiddenCalendars();
       publishTimerDeadline();
     }
     retry_ = PendingRequest();  // a confirmed transition clears the retained retry
@@ -2229,7 +2283,7 @@ class ScribeApp {
     request->actionLabel = "refresh";
     request->isAction = false;
     request->http.method = "GET";
-    request->http.url = joinUrl("/dashboard");
+    request->http.url = joinUrl("/dashboard" + hideQuery());
     request->http.token = settings_.accessToken;
     startWorker(request);
   }
@@ -2606,14 +2660,14 @@ class ScribeApp {
     }
     placeText(page_, focusSub, 100, 602, 850, 44, 28);
     placeText(page_, "CALENDAR", 1430, 540, 620, 64, 44, true);
-    const std::string primary = state_.calendarIds.empty() ? "" : state_.calendarIds[0];
+    const std::string primary = state_.primaryCalendarId;
     std::string calendarSub;
     for (size_t i = 0; i < state_.calendarIds.size(); ++i) {
       calendarSub += (i ? " / " : "") + calendarNickname(state_.calendarIds[i], primary);
     }
     if (calendarSub.empty()) calendarSub = state_.calendarAvailable ? "No calendars" : "Calendar unavailable";
     placeText(page_, calendarSub, 1430, 602, 1000, 44, 28);
-    designButton(decor, &hits, 2150, 540, 270, 86, "+ Event", &ScribeApp::openEventEditor);
+    designButton(decor, &hits, 2150, 540, 270, 86, "+ Event", &ScribeApp::newEvent);
 
     // Time rail: axis, hour ticks and labels, 6 AM to midnight.
     decor->rect(1236, kTimelineTop, 4, kTimelineHeight, 0, -1);
@@ -3036,7 +3090,7 @@ class ScribeApp {
     if (selectedEvent_ >= state_.events.size()) { home(); return; }
     const CalendarEvent& event = state_.events[selectedEvent_];
     SubPage sp = beginSubpage(event.name, timeRangeLabel(event.start, event.end, event.allDay) + "  -  " +
-                                              calendarNickname(event.calendarId, state_.calendarIds.empty() ? "" : state_.calendarIds[0]),
+                                              calendarNickname(event.calendarId, state_.primaryCalendarId),
                               false);
     // Description is untrusted plain text; rendered as a non-editable label.
     const std::string description = event.description.empty() ? "(no description)" : event.description;
@@ -3065,17 +3119,34 @@ class ScribeApp {
     showSubpage(&sp);
   }
 
+  // "+ Event": always a blank editor, even after another event was opened.
+  void newEvent() {
+    selectedEvent_ = static_cast<size_t>(-1);
+    openEventEditor();
+  }
+
   void openEventEditor() {
     const bool editing = selectedEvent_ < state_.events.size();
     const CalendarEvent event = editing ? state_.events[selectedEvent_] : CalendarEvent();
     SubPage sp = beginSubpage(editing ? "Edit event" : "New event",
-                              editing ? "Editing the selected occurrence" : "New event on the primary calendar", false);
+                              editing ? "Editing the selected occurrence" : "New event", false);
     titleEntry_ = placeField(&sp, "Title", event.name);
     dateEntry_ = placeField(&sp, "Date (YYYY-MM-DD)", event.allDay ? event.start : safeSlice(event.start, 0, 10), 700);
     startEntry_ = placeField(&sp, "Start (HH:MM)", event.allDay ? "" : safeSlice(event.start, 11, 5), 400);
     endEntry_ = placeField(&sp, "End (HH:MM)", event.allDay ? "" : safeSlice(event.end, 11, 5), 400);
     descEntry_ = placeField(&sp, "Description", event.description);
     gtk_entry_set_visibility(GTK_ENTRY(descEntry_), TRUE);
+    eventCalendarLabel_ = NULL;
+    if (!editing) {
+      // Tap to cycle through the visible, writable calendars.
+      newEventCalendar_ = defaultEventCalendar();
+      placeText(sp.page, "Calendar", 70, sp.y, 440, 76, 30);
+      sp.decor->rect(520, sp.y, 700, 76, 255, 0, 2);
+      eventCalendarLabel_ = placeText(sp.page, eventCalendarText(), 544, sp.y + 12, 650, 52, 34, true);
+      Hit pick = {520, sp.y, 700, 76, "", &ScribeApp::cycleEventCalendar, -1, NULL};
+      sp.hits.push_back(pick);
+      sp.y += 110;
+    }
     subpageButton(&sp, 70, sp.y + 20, 270, "Save", &ScribeApp::saveEvent);
     subpageButton(&sp, 380, sp.y + 20, 270, "Cancel", &ScribeApp::cancelEvent);
     subpageStatus(&sp, "Leave start and end empty for an all-day event.");
@@ -3096,7 +3167,7 @@ class ScribeApp {
     }
     const bool allDay = start.empty() || end.empty();
     std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "," +
-        jsonPair("calendar_id", editing ? state_.events[selectedEvent_].calendarId : "primary") + "," +
+        jsonPair("calendar_id", editing ? state_.events[selectedEvent_].calendarId : newEventCalendar_) + "," +
         jsonPair("name", title) + "," + jsonPair("description", description) + ",";
     if (allDay) {
       payload += jsonPair("start", date) + "," + jsonPair("end", date) + ","
@@ -3322,33 +3393,142 @@ class ScribeApp {
     gtk_entry_set_visibility(GTK_ENTRY(tokenEntry_), FALSE);
     subpageButton(&sp, 70, sp.y + 20, 270, "Save", &ScribeApp::saveSettingsPage);
     subpageButton(&sp, 380, sp.y + 20, 270, "Back", &ScribeApp::home);
+    subpageButton(&sp, 690, sp.y + 20, 330, "Calendars", &ScribeApp::openCalendars);
     subpageStatus(&sp, settingsMessage_);
     showSubpage(&sp);
+  }
+
+  // --- calendar switches ---------------------------------------------------
+
+  bool calendarHidden(const std::string& id) const {
+    return std::find(settings_.hiddenCalendars.begin(), settings_.hiddenCalendars.end(), id) !=
+           settings_.hiddenCalendars.end();
+  }
+
+  // Drops the events of hidden calendars (cards refer to events by position, so
+  // the list itself must be filtered) and leaves only visible calendar ids.
+  void applyHiddenCalendars() {
+    std::vector<CalendarEvent> kept;
+    for (size_t i = 0; i < state_.events.size(); ++i) {
+      if (!calendarHidden(state_.events[i].calendarId)) kept.push_back(state_.events[i]);
+    }
+    state_.events.swap(kept);
+    std::vector<std::string> visible;
+    for (size_t i = 0; i < state_.calendarMeta.size(); ++i) {
+      if (!calendarHidden(state_.calendarMeta[i].id)) visible.push_back(state_.calendarMeta[i].id);
+    }
+    state_.calendarIds.swap(visible);
+  }
+
+  // "?hide=a,b" so the server does not fetch calendars that are switched off.
+  std::string hideQuery() const {
+    if (settings_.hiddenCalendars.empty()) return "";
+    std::string out = "?hide=";
+    for (size_t i = 0; i < settings_.hiddenCalendars.size(); ++i) {
+      out += (i ? "," : "") + urlEncode(settings_.hiddenCalendars[i]);
+    }
+    return out;
+  }
+
+  void openCalendars() {
+    SubPage sp = beginSubpage("Calendars", "Choose which calendars show on the dashboard", false);
+    int y = 250;
+    for (size_t i = 0; i < state_.calendarMeta.size(); ++i) {
+      const CalendarMeta& meta = state_.calendarMeta[i];
+      const bool hidden = calendarHidden(meta.id);
+      const std::string nick = calendarNickname(meta.id, state_.primaryCalendarId);
+      placeText(sp.page, nick, 70, y, 700, 86, 40, true, hidden ? kMuted : kInk);
+      placeText(sp.page, meta.name == nick ? meta.id : meta.name, 700, y + 14, 700, 60, 26, false, kMuted);
+      subpageIndexedButton(&sp, 1500, y, 420, (hidden ? "Show " : "Hide ") + nick, &ScribeApp::toggleCalendar, i);
+      y += 130;
+    }
+    if (state_.calendarMeta.empty()) placeText(sp.page, "No calendars available.", 70, y, 1200, 60, 32, false, kMuted);
+    subpageButton(&sp, 70, y + 40, 270, "Back", &ScribeApp::settings);
+    subpageStatus(&sp, "");
+    showSubpage(&sp);
+  }
+
+  void toggleCalendar(size_t index) {
+    if (index >= state_.calendarMeta.size()) return;
+    const std::string id = state_.calendarMeta[index].id;
+    std::vector<std::string>& hidden = settings_.hiddenCalendars;
+    std::vector<std::string>::iterator it = std::find(hidden.begin(), hidden.end(), id);
+    if (it == hidden.end()) hidden.push_back(id); else hidden.erase(it);
+    writeSettings();
+    applyHiddenCalendars();
+    refreshAsync();  // a calendar that was just shown needs its events fetched
+    openCalendars();
+  }
+
+  // The calendar a new event is saved to: the first visible, writable one.
+  std::string defaultEventCalendar() const {
+    for (size_t i = 0; i < state_.calendarMeta.size(); ++i) {
+      if (!calendarHidden(state_.calendarMeta[i].id) && state_.calendarMeta[i].writable) return state_.calendarMeta[i].id;
+    }
+    return "primary";
+  }
+
+  void cycleEventCalendar() {
+    std::vector<std::string> options;
+    for (size_t i = 0; i < state_.calendarMeta.size(); ++i) {
+      if (!calendarHidden(state_.calendarMeta[i].id) && state_.calendarMeta[i].writable) options.push_back(state_.calendarMeta[i].id);
+    }
+    if (options.size() > 1) {
+      size_t at = 0;
+      for (size_t i = 0; i < options.size(); ++i) if (options[i] == newEventCalendar_) at = i;
+      newEventCalendar_ = options[(at + 1) % options.size()];
+    }
+    if (eventCalendarLabel_) gtk_label_set_text(GTK_LABEL(eventCalendarLabel_), eventCalendarText().c_str());
+    repaint();
+  }
+
+  std::string eventCalendarText() const {
+    return calendarNickname(newEventCalendar_, state_.primaryCalendarId);
   }
 
   void saveSettingsPage() {
     settings_.baseUrl = trim(gtk_entry_get_text(GTK_ENTRY(baseEntry_)));
     settings_.deviceId = trim(gtk_entry_get_text(GTK_ENTRY(deviceEntry_)));
     settings_.accessToken = trim(gtk_entry_get_text(GTK_ENTRY(tokenEntry_)));
+    if (!writeSettings()) {
+      setStatus("Cannot save settings.");
+      return;
+    }
+    refreshAsync();
+    home();
+  }
+
+  // Writes the config. The keys the app manages are rewritten; every other line
+  // (the sleep manager's keys, comments) is kept exactly as it was.
+  bool writeSettings() {
     // Persist both key names: the dashboard reads `access_token`, the image
     // client reads `api_key`. Writing both keeps one config file usable by
     // either front-end without clobbering the other's expected key.
     const std::string base = "base_url=" + settings_.baseUrl + "\ndevice_id=" + settings_.deviceId +
         "\naccess_token=" + settings_.accessToken + "\napi_key=" + settings_.accessToken +
         "\ninteractive=" + (settings_.interactive ? "1" : "0") + "\n";
-    // Keep the keys this page has no field for: saving must not drop them.
     std::string extra;
     if (settings_.rotation) extra += std::string("rotation=") + (settings_.rotation > 0 ? "cw" : "ccw") + "\n";
     if (!settings_.proxy.empty()) extra += "proxy=" + settings_.proxy + "\n";
     if (settings_.refreshSeconds != 60) extra += "refresh_seconds=" + std::to_string(settings_.refreshSeconds) + "\n";
+    if (!settings_.hiddenCalendars.empty()) extra += "hidden_calendars=" + joinCommas(settings_.hiddenCalendars) + "\n";
     if (!settings_.windowTitle.empty()) extra += "window_title=" + settings_.windowTitle + "\n";
-    const std::string contents = base + extra;
-    if (!writeFile(settingsPath_, contents)) {
-      setStatus("Cannot save settings.");
-      return;
+    static const char* managed[] = {"base_url", "device_id", "access_token", "api_key", "interactive", "rotation",
+                                    "proxy", "refresh_seconds", "hidden_calendars", "window_title"};
+    std::string kept;
+    const std::string old = readFile(settingsPath_);
+    size_t lineStart = 0;
+    while (lineStart < old.size()) {
+      const size_t lineEnd = old.find('\n', lineStart);
+      const std::string line = old.substr(lineStart, lineEnd == std::string::npos ? std::string::npos : lineEnd - lineStart);
+      const std::string key = trim(line.substr(0, line.find('=')));
+      bool ours = false;
+      for (size_t i = 0; i < sizeof(managed) / sizeof(managed[0]); ++i) ours = ours || key == managed[i];
+      if (!ours && !trim(line).empty()) kept += line + "\n";
+      if (lineEnd == std::string::npos) break;
+      lineStart = lineEnd + 1;
     }
-    refreshAsync();
-    home();
+    return writeFile(settingsPath_, base + extra + kept);
   }
 
   void exitApp() {
@@ -3545,6 +3725,8 @@ class ScribeApp {
   int lastTickMinute_ = -1;
   time_t lastRefreshAt_ = 0;
   std::string publishedDeadline_;
+  std::string newEventCalendar_;
+  GtkWidget* eventCalendarLabel_ = NULL;
   GtkWidget* timerLabel_;
   GtkWidget* clockLabel_;
   GtkWidget* statusLabel_;

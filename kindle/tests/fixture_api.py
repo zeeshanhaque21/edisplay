@@ -17,10 +17,11 @@ import json
 import threading
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 DEVICE_TOKEN = "test-scribe-token"
 REVISION = {"value": 1}
-REQUESTS = {"count": 0, "records": []}
+REQUESTS = {"count": 0, "records": [], "hide_queries": []}
 # A retained name list the fixture serves and extends on each settings/start.
 RECENT_NAMES = ["Deep work", "Writing", "Reading"]
 # Injected fault mode, set by the harness for a specific request index.
@@ -40,7 +41,8 @@ def dump_requests():
     if not path:
         return
     with LOCK:
-        snapshot = {"count": REQUESTS["count"], "records": list(REQUESTS["records"])}
+        snapshot = {"count": REQUESTS["count"], "records": list(REQUESTS["records"]),
+                    "hide_queries": list(REQUESTS["hide_queries"])}
     try:
         with open(path, "w") as handle:
             json.dump(snapshot, handle)
@@ -163,7 +165,8 @@ def dashboard_state():
         },
         "calendar": {
             "status": "ok",
-            "calendars": [{"id": "primary", "name": "Primary", "writable": True}],
+            "calendars": [{"id": "primary", "name": "Primary", "writable": True},
+                          {"id": "layla", "name": "Layla", "writable": True}],
             "events": [
                 {"id": "e1", "calendar_id": "primary", "name": "Standup",
                  "description": "Daily sync", "start": local_z(14, 42),
@@ -179,6 +182,10 @@ def dashboard_state():
                  "description": "", "start": pacific_today().isoformat(),
                  "end": (pacific_today() + __import__("datetime").timedelta(days=1)).isoformat(),
                  "all_day": True, "etag": "\"etag-3\"", "recurring_event_id": "", "writable": True},
+                {"id": "e4", "calendar_id": "layla", "name": "Layla dinner",
+                 "description": "", "start": local_z(17, 30),
+                 "end": local_z(18, 15),
+                 "all_day": False, "etag": "\"etag-4\"", "recurring_event_id": "", "writable": True},
             ],
         },
         "thermostat": {
@@ -236,8 +243,18 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._send(401, {"error": {"code": "unauthorized", "message": "Bad device token."}})
             return
-        if self.path.rstrip("/") == "/api/dashboard":
-            self._send(200, dashboard_state())
+        parts = urlsplit(self.path)
+        if parts.path.rstrip("/") == "/api/dashboard":
+            state = dashboard_state()
+            hidden = [h for h in parse_qs(parts.query).get("hide", [""])[0].split(",") if h]
+            if hidden:
+                # Like the real server: hidden calendars are still listed, but their
+                # events are not returned. The query is logged as evidence.
+                state["calendar"]["events"] = [e for e in state["calendar"]["events"] if e["calendar_id"] not in hidden]
+                with LOCK:
+                    REQUESTS["hide_queries"].append(hidden)
+                dump_requests()
+            self._send(200, state)
             return
         if self.path == "/api/dashboard/picture/" + PICTURE_ID:
             body = picture_png()
