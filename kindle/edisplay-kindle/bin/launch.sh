@@ -31,7 +31,13 @@ if [ "$MODE" = "--dashboard" ] && grep -q '^sleep_after_seconds=' "$ROOT/config.
   setsid sh "$ROOT/bin/sleeper.sh" </dev/null >/dev/null 2>&1 &
 fi
 
-if [ -n "$MODE" ]; then
+if [ "$MODE" = "--dashboard" ]; then
+  # The Kindle's power manager shows its screen saver over any app when the power button
+  # wakes the device. Block it while the dashboard runs and give it back when it exits.
+  lipc-set-prop -i com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1
+  ( "$ROOT/bin/edisplay-kindle" "$MODE" >>"$ROOT/data/app.log" 2>&1 </dev/null
+    lipc-set-prop -i com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 ) &
+elif [ -n "$MODE" ]; then
   "$ROOT/bin/edisplay-kindle" "$MODE" >>"$ROOT/data/app.log" 2>&1 </dev/null &
 else
   "$ROOT/bin/edisplay-kindle" >>"$ROOT/data/app.log" 2>&1 </dev/null &
