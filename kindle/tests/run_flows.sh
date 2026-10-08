@@ -61,9 +61,10 @@ w = [r for r in s if r["body"]["name"] == "Writing"]
 assert w, f"recent name not sent: {s}"
 assert w[-1]["body"]["focus_minutes"] == 30 and w[-1]["body"]["break_minutes"] == 5, f"stepper minutes: {w[-1]['body']}"
 starts = pick("timer", action="start")
-assert [r["body"].get("phase", "focus") for r in starts] == ["focus", "break"], f"start then break expected: {[r['body'] for r in starts]}"
+assert [r["body"].get("phase", "focus") for r in starts] == ["focus", "break", "focus"], f"focus, break, focus expected: {[r['body'] for r in starts]}"
 assert starts[0]["body"]["name"] == "Quick" and starts[1]["body"]["name"] == "Quick", starts
-assert len(pick("timer", action="stop")) == 1, "the break was stopped once"
+assert starts[2]["body"]["name"] == "Deep work", starts
+assert len(pick("timer", action="stop")) == 2, "the break and the Deep work session were each stopped once"
 
 c = pick("calendar", "POST", name="Flow test")
 assert len(c) == 1, f"event create count {len(c)}"

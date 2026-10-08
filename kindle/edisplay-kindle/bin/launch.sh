@@ -32,6 +32,11 @@ if [ "$#" -gt 0 ]; then
   esac
 fi
 
+# Optional deep sleep between uses (needs sleep_after_seconds in the config).
+if [ "$MODE" = "--dashboard" ] && grep -q '^sleep_after_seconds=' "$ROOT/config.dashboard.ini" 2>/dev/null; then
+  setsid sh "$ROOT/bin/sleeper.sh" </dev/null >/dev/null 2>&1 &
+fi
+
 if [ -n "$MODE" ]; then
   "$ROOT/bin/edisplay-kindle" "$MODE" >>"$ROOT/data/app.log" 2>&1 </dev/null &
 else

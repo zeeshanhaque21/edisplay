@@ -174,6 +174,9 @@ struct Settings {
   // device). Only a loopback socks5h:// URL is accepted, so the access token
   // can never be sent through an arbitrary proxy.
   std::string proxy;
+  // Seconds between server fetches while nothing is happening (the countdown is
+  // computed locally, so this only bounds how stale shared state can get).
+  int refreshSeconds = 60;
   // Kindle window-manager title; its tokens (PC, WS, ...) decide the chrome.
   std::string windowTitle;
 };
@@ -204,6 +207,10 @@ Settings loadSettings(const std::string& path) {
         if (key == "interactive") settings.interactive = (value == "1" || value == "true" || value == "yes");
         if (key == "window_title") settings.windowTitle = value;
         if (key == "proxy" && (hasPrefix(value, "socks5h://127.0.0.1:") || hasPrefix(value, "socks5h://localhost:"))) settings.proxy = value;
+        if (key == "refresh_seconds") {
+          const int n = std::atoi(value.c_str());
+          if (n >= 30 && n <= 3600) settings.refreshSeconds = n;
+        }
         if (key == "rotation") settings.rotation = value == "cw" ? 1 : (value == "ccw" ? -1 : 0);
       }
     }
@@ -1804,8 +1811,8 @@ class ScribeApp {
   void tick() {
     // While a session runs the countdown is redrawn every 30 seconds; otherwise
     // only when the clock minute changes, so an idle e-ink panel is left alone.
-    // A server refresh follows each new minute, and as soon as a countdown
-    // reaches zero so "complete" appears promptly.
+    // The server is fetched every refresh_seconds (default 60), and at once when
+    // a countdown reaches zero so "complete" appears promptly.
     const int minute = static_cast<int>(now() / 60);
     const bool minuteChanged = minute != lastTickMinute_;
     lastTickMinute_ = minute;
@@ -1816,7 +1823,7 @@ class ScribeApp {
       renderDashboard();
       drew = true;
     }
-    if (!backendBusy_ && (minuteChanged || expired)) refreshAsync();
+    if (!backendBusy_ && (expired || now() - lastRefreshAt_ >= settings_.refreshSeconds)) refreshAsync();
     if (drew) repaint();
   }
 
@@ -2027,6 +2034,7 @@ class ScribeApp {
     loading_ = false;
     if (!request->result.ok) {
       // Retain the last-known dashboard and show a clear, bounded error.
+      lastRefreshAt_ = 0;  // retry at the next tick instead of waiting a full refresh interval
       setStatus("Offline: " + request->result.error);
       if (!haveState_) showDashboardPage("No connection. Showing last state when available.");
       return;
@@ -2039,6 +2047,7 @@ class ScribeApp {
     if (takeCancelled()) return;
     state_ = parseDashboard(request->result.body);
     haveState_ = true;
+    publishTimerDeadline();
     // Do not clobber a user-driven editor/list page or an open modal with a
     // background refresh; the state is adopted so the UI is correct on return.
     if (pendingAction_.empty() && !userPageActive_ && !modal_) renderDashboard();
@@ -2084,6 +2093,7 @@ class ScribeApp {
     if (updated.error.empty() && !updated.revision.empty()) {
       state_ = updated;
       haveState_ = true;
+      publishTimerDeadline();
     }
     retry_ = PendingRequest();  // a confirmed transition clears the retained retry
     draftRetained_ = false;
@@ -2211,6 +2221,7 @@ class ScribeApp {
       return;
     }
     loading_ = true;
+    lastRefreshAt_ = now();
     Request* request = new Request;
     request->app = this;
     request->id = ++activeGeneration_;
@@ -2565,6 +2576,24 @@ class ScribeApp {
       focusedTotal += entry.focusedSeconds;
       card.sub = mins < 1 ? std::string("<1 min") : std::to_string(mins) + " min";
       card.time = timeRangeLabel(entry.start, entry.end, false);
+      focusCards.push_back(card);
+    }
+    // The session in progress is drawn in the timeline as soon as it starts. It
+    // runs from the elapsed time up to the planned end; once it finishes or is
+    // stopped, the server's ledger entry takes its place.
+    if ((running || paused) && timer.phase != "break") {
+      const long total = timer.focusMinutes * 60;
+      const long remaining = running ? timerDisplaySeconds() : timer.remainingSeconds;
+      const long elapsed = std::max(0L, std::min(total, total - remaining));
+      const time_t sessionStart = current - elapsed;
+      const time_t sessionEnd = current + remaining;
+      Card card;
+      card.name = timer.name.empty() ? "Focus" : timer.name;
+      card.sub = running ? "In progress" : "Paused";
+      card.from = localMinutes(sessionStart);
+      card.to = localMinutes(sessionEnd);
+      if (card.to <= card.from) card.to = std::min(1440, card.from + 1);  // crosses midnight or is tiny
+      card.time = formatClock(sessionStart) + " - " + formatClock(sessionEnd);
       focusCards.push_back(card);
     }
     placeText(page_, "FOCUS LOG", 100, 540, 850, 64, 44, true);
@@ -3311,6 +3340,7 @@ class ScribeApp {
     std::string extra;
     if (settings_.rotation) extra += std::string("rotation=") + (settings_.rotation > 0 ? "cw" : "ccw") + "\n";
     if (!settings_.proxy.empty()) extra += "proxy=" + settings_.proxy + "\n";
+    if (settings_.refreshSeconds != 60) extra += "refresh_seconds=" + std::to_string(settings_.refreshSeconds) + "\n";
     if (!settings_.windowTitle.empty()) extra += "window_title=" + settings_.windowTitle + "\n";
     const std::string contents = base + extra;
     if (!writeFile(settingsPath_, contents)) {
@@ -3420,6 +3450,20 @@ class ScribeApp {
 
   static time_t now() { return time(NULL); }
 
+  // The sleep manager (bin/sleeper.sh) must not suspend the Scribe while a focus
+  // session is counting down, so the deadline of a running timer is published
+  // to a file (0 when nothing is running). Written only when it changes.
+  void publishTimerDeadline() {
+    time_t deadline = 0;
+    const TimerState& timer = state_.timer;
+    if (haveState_ && timer.status == "running") {
+      if (!(timer.hasDeadline && parseRfc3339(timer.deadline, &deadline))) deadline = now() + timer.remainingSeconds;
+    }
+    const std::string text = std::to_string(static_cast<long>(deadline)) + "\n";
+    if (text == publishedDeadline_) return;
+    if (writeFile(dataPath_ + "/timer-deadline", text)) publishedDeadline_ = text;
+  }
+
   // Today's picture, downloaded once per picture id and kept on disk. A failed
   // download is not retried for five minutes so a dead server cannot stall every
   // redraw of the dashboard.
@@ -3499,6 +3543,8 @@ class ScribeApp {
   int sessionFocusMinutes_ = 25;
   int sessionBreakMinutes_ = 5;
   int lastTickMinute_ = -1;
+  time_t lastRefreshAt_ = 0;
+  std::string publishedDeadline_;
   GtkWidget* timerLabel_;
   GtkWidget* clockLabel_;
   GtkWidget* statusLabel_;

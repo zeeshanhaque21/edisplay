@@ -188,10 +188,27 @@ int main(int argc, char** argv) {
   CHECK(findButton(app.debugOverlay(), "Start break") != NULL, "a finished focus offers Start break");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "a finished focus offers Start focus");
   CHECK(tapLabel(app, "Start break"), "start the break");
+  CHECK(std::atol(readFile(std::string(argv[1]) + "/data/timer-deadline").c_str()) > static_cast<long>(time(NULL)),
+        "a running timer publishes its deadline for the sleep manager");
   CHECK(findButton(app.debugOverlay(), "Pause") != NULL && findButton(app.debugOverlay(), "Stop") != NULL,
         "a running break can be paused or stopped");
   CHECK(tapLabel(app, "Stop"), "stop the break");
+  CHECK(std::atol(readFile(std::string(argv[1]) + "/data/timer-deadline").c_str()) == 0,
+        "stopping clears the published deadline");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "stopping returns to a ready timer");
+
+  // 1c. A running focus session shows in the focus timeline the moment it starts.
+  CHECK(tapLabel(app, "Name / recent"), "name dialog opens for a real session");
+  {
+    std::vector<GtkWidget*> f = entries(app);
+    if (!f.empty()) gtk_entry_set_text(GTK_ENTRY(f[0]), "Deep work");
+  }
+  CHECK(tapLabel(app, "OK"), "commit the Deep work name");
+  CHECK(!hasLabelText(app.debugOverlay(), "In progress"), "nothing is in progress before starting");
+  CHECK(tapLabel(app, "Start focus"), "start the focus session");
+  CHECK(hasLabelText(app.debugOverlay(), "In progress"), "the running session is in the timeline at once");
+  CHECK(tapLabel(app, "Stop"), "stop the session");
+  CHECK(!hasLabelText(app.debugOverlay(), "In progress"), "a stopped session leaves the in-progress lane");
 
   // 2. Create an event.
   CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor");

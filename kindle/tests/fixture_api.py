@@ -144,7 +144,7 @@ def dashboard_state():
             "status": status,
             "phase": phase,
             "name": started_name or (RECENT_NAMES[0] if RECENT_NAMES else ""),
-            "deadline": "2026-10-06T22:07:38Z" if started_focus else None,
+            "deadline": (datetime.now(timezone.utc) + timedelta(seconds=1500)).strftime("%Y-%m-%dT%H:%M:%SZ") if status == "running" else None,
             "remaining_seconds": 1500 if status in ("running", "paused") else 0,
             "focused_seconds": 300,
             "focus_minutes": focus_minutes,
