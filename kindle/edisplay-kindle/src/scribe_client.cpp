@@ -2156,6 +2156,7 @@ class ScribeApp {
     // sent it, so return to the dashboard. Other confirmed actions (timer) leave
     // an open editor or modal alone; the adopted state_ is correct on return.
     if (completed == "save event" || completed == "create event" || completed == "delete event" ||
+        completed == "edit session" || completed == "delete session" ||
         completed == "apply thermostat" || completed == "set thermostat mode") {
       userPageActive_ = false;
     }
@@ -2390,6 +2391,7 @@ class ScribeApp {
     bool allDay = false;
     std::string name, sub, time;
     long event = -1;
+    long focus = -1;  // index into state_.focusLog for a finished focus slice
   };
 
   long timerDisplaySeconds() const {
@@ -2460,6 +2462,9 @@ class ScribeApp {
       placeText(page, card.time, x + 618, card.y, 328, kCardHeight, 28, false, kInk, 1.0, "Monospace");
       if (card.event >= 0) {
         Hit hit = {x, card.y, kCardWidth, kCardHeight, "", NULL, card.event};
+        hits->push_back(hit);
+      } else if (card.focus >= 0) {
+        Hit hit = {x, card.y, kCardWidth, kCardHeight, "", NULL, card.focus, &ScribeApp::openFocusEntry};
         hits->push_back(hit);
       }
     }
@@ -2626,6 +2631,7 @@ class ScribeApp {
       Card card;
       if (!daySpan(entry.start, entry.end, false, todayKey, dayStart, &card.from, &card.to)) continue;
       card.name = entry.name;
+      card.focus = static_cast<long>(i);
       const long mins = entry.focusedSeconds > 0 ? entry.focusedSeconds / 60 : card.to - card.from;
       focusedTotal += entry.focusedSeconds;
       card.sub = mins < 1 ? std::string("<1 min") : std::to_string(mins) + " min";
@@ -2907,6 +2913,7 @@ class ScribeApp {
     DecorData* decor = NULL;
     std::vector<Hit> hits;
     int y = 230;
+    GtkWidget* status = NULL;  // this page's status line; replacePage clears statusLabel_, so it is restored
   };
 
   SubPage beginSubpage(const std::string& title, const std::string& subtitle, bool opaque) {
@@ -2961,8 +2968,9 @@ class ScribeApp {
   }
 
   GtkWidget* subpageStatus(SubPage* sp, const std::string& text) {
-    statusLabel_ = placeText(sp->page, text, 70, 1780, 2340, 44, 24, false, kMuted);
-    return statusLabel_;
+    sp->status = placeText(sp->page, text, 70, 1780, 2340, 44, 24, false, kMuted);
+    statusLabel_ = sp->status;
+    return sp->status;
   }
 
   // Install as a full page (editor, detail, settings, thermostat).
@@ -2970,6 +2978,7 @@ class ScribeApp {
     placeHits(sp->page, sp->hits);
     stripDragDest(sp->page);
     replacePage(sp->page);
+    statusLabel_ = sp->status;  // replacePage cleared it: messages like "Overlaps ..." must reach this page
     dashboardShown_ = true;  // the page draws its own "Exit to reading"
     repaint();
   }
@@ -3076,6 +3085,87 @@ class ScribeApp {
     sessionFocusLabel_ = NULL;
     sessionBreakLabel_ = NULL;
     closeModal();
+  }
+
+  // --- focus slices --------------------------------------------------------
+
+  static std::string minuteLabel(int minutes) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "%02d:%02d", minutes / 60, minutes % 60);
+    return text;
+  }
+
+  // Tapping a finished slice opens its editor: name, start and end (in 5 minute
+  // steps), Save and Delete. The server enforces the rules (no overlap, at least
+  // a minute, one day, not in the future) and its reason is shown on this page.
+  void openFocusEntry(size_t index) {
+    if (index >= state_.focusLog.size()) return;
+    const FocusEntry& entry = state_.focusLog[index];
+    time_t startAt = 0, endAt = 0;
+    if (!parseRfc3339(entry.start, &startAt) || !parseRfc3339(entry.end, &endAt)) return;
+    focusSelected_ = index;
+    focusDate_ = formatZoned(startAt, "%Y-%m-%d");
+    focusStartMin_ = localMinutes(startAt);
+    focusEndMin_ = localMinutes(endAt);
+    if (focusEndMin_ <= focusStartMin_) focusEndMin_ = std::min(1439, focusStartMin_ + 1);
+    SubPage sp = beginSubpage("Edit session", formatDateLong(startAt), false);
+    focusNameEntry_ = placeField(&sp, "Name", entry.name);
+    gtk_entry_set_max_length(GTK_ENTRY(focusNameEntry_), kMaxNameLength);
+    placeText(sp.page, "Start", 70, 420, 300, 86, 36);
+    focusStartLabel_ = placeText(sp.page, minuteLabel(focusStartMin_), 400, 420, 260, 86, 52, true);
+    subpageButton(&sp, 700, 420, 270, "Start - 5", &ScribeApp::focusStartLess);
+    subpageButton(&sp, 1010, 420, 270, "Start + 5", &ScribeApp::focusStartMore);
+    placeText(sp.page, "End", 70, 560, 300, 86, 36);
+    focusEndLabel_ = placeText(sp.page, minuteLabel(focusEndMin_), 400, 560, 260, 86, 52, true);
+    subpageButton(&sp, 700, 560, 270, "End - 5", &ScribeApp::focusEndLess);
+    subpageButton(&sp, 1010, 560, 270, "End + 5", &ScribeApp::focusEndMore);
+    subpageButton(&sp, 70, 740, 270, "Save", &ScribeApp::saveFocusEntry);
+    subpageButton(&sp, 380, 740, 270, "Delete", &ScribeApp::confirmDeleteFocus);
+    subpageButton(&sp, 690, 740, 270, "Back", &ScribeApp::home);
+    subpageStatus(&sp, "Times use the server's time zone.");
+    showSubpage(&sp);
+  }
+
+  void adjustFocusTime(bool start, int delta) {
+    int value = (start ? focusStartMin_ : focusEndMin_) + delta;
+    value = start ? std::max(0, std::min(value, focusEndMin_ - 1)) : std::min(1439, std::max(value, focusStartMin_ + 1));
+    (start ? focusStartMin_ : focusEndMin_) = value;
+    GtkWidget* label = start ? focusStartLabel_ : focusEndLabel_;
+    if (label) gtk_label_set_text(GTK_LABEL(label), minuteLabel(value).c_str());
+    repaint();
+  }
+  void focusStartLess() { adjustFocusTime(true, -5); }
+  void focusStartMore() { adjustFocusTime(true, 5); }
+  void focusEndLess() { adjustFocusTime(false, -5); }
+  void focusEndMore() { adjustFocusTime(false, 5); }
+
+  void saveFocusEntry() {
+    if (focusSelected_ >= state_.focusLog.size()) return;
+    const std::string name = trim(gtk_entry_get_text(GTK_ENTRY(focusNameEntry_)));
+    if (name.empty()) { setStatus("A session needs a name."); return; }
+    const std::string startZ = zonedRfc3339(focusDate_, minuteLabel(focusStartMin_));
+    const std::string endZ = zonedRfc3339(focusDate_, minuteLabel(focusEndMin_));
+    if (startZ.empty() || endZ.empty()) { setStatus("Those times are not valid."); return; }
+    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + ",\"revision\":" +
+        (state_.revision.empty() ? "0" : state_.revision) + "," + jsonPair("name", name) + "," +
+        jsonPair("start", startZ) + "," + jsonPair("end", endZ) + "}";
+    sendAction("PATCH", "/dashboard/focus-log/" + urlEncode(state_.focusLog[focusSelected_].id), payload, "edit session");
+  }
+
+  void confirmDeleteFocus() {
+    if (focusSelected_ >= state_.focusLog.size()) return;
+    SubPage sp = beginSubpage("Delete this session?", state_.focusLog[focusSelected_].name, true);
+    subpageButton(&sp, 70, 300, 270, "Yes", &ScribeApp::commitDeleteFocus);
+    subpageButton(&sp, 380, 300, 270, "No", &ScribeApp::closeModalAndRepaint);
+    showSubpageModal(&sp);
+  }
+
+  void commitDeleteFocus() {
+    closeModal();
+    if (focusSelected_ >= state_.focusLog.size()) return;
+    const std::string path = "/dashboard/focus-log/" + urlEncode(state_.focusLog[focusSelected_].id) +
+        "?request_id=" + urlEncode(nextRequestId()) + "&revision=" + (state_.revision.empty() ? "0" : state_.revision);
+    sendAction("DELETE", path, "", "delete session");
   }
 
   // --- calendar ------------------------------------------------------------
@@ -3726,6 +3816,12 @@ class ScribeApp {
   time_t lastRefreshAt_ = 0;
   std::string publishedDeadline_;
   std::string newEventCalendar_;
+  size_t focusSelected_ = static_cast<size_t>(-1);
+  std::string focusDate_;
+  int focusStartMin_ = 0, focusEndMin_ = 1;
+  GtkWidget* focusNameEntry_ = NULL;
+  GtkWidget* focusStartLabel_ = NULL;
+  GtkWidget* focusEndLabel_ = NULL;
   GtkWidget* eventCalendarLabel_ = NULL;
   GtkWidget* timerLabel_;
   GtkWidget* clockLabel_;

@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlsplit
 
 DEVICE_TOKEN = "test-scribe-token"
 REVISION = {"value": 1}
-REQUESTS = {"count": 0, "records": [], "hide_queries": []}
+REQUESTS = {"count": 0, "records": [], "hide_queries": [], "focus_refused": []}
 # A retained name list the fixture serves and extends on each settings/start.
 RECENT_NAMES = ["Deep work", "Writing", "Reading"]
 # Injected fault mode, set by the harness for a specific request index.
@@ -42,7 +42,8 @@ def dump_requests():
         return
     with LOCK:
         snapshot = {"count": REQUESTS["count"], "records": list(REQUESTS["records"]),
-                    "hide_queries": list(REQUESTS["hide_queries"])}
+                    "hide_queries": list(REQUESTS["hide_queries"]),
+                    "focus_refused": list(REQUESTS["focus_refused"])}
     try:
         with open(path, "w") as handle:
             json.dump(snapshot, handle)
@@ -83,6 +84,39 @@ def local_z(hour, minute, day_offset=0):
 
 def now_rfc3339():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def focus_entries():
+    """Finished focus slices: two adjacent ones, then whatever accepted edits and deletes did."""
+    entries = [
+        {"id": "f1", "name": "Deep work", "start": local_z(21, 0), "end": local_z(22, 45)},
+        {"id": "f2", "name": "Review", "start": local_z(22, 45), "end": local_z(23, 15)},
+    ]
+    for record in REQUESTS["records"]:
+        if record["kind"] != "focus":
+            continue
+        fid = record["path"].split("?")[0].rsplit("/", 1)[1]
+        if record["method"] == "DELETE":
+            entries = [e for e in entries if e["id"] != fid]
+        else:
+            for e in entries:
+                if e["id"] == fid:
+                    e["name"] = record["body"]["name"]
+                    e["start"] = _utc(_parse(record["body"]["start"]))
+                    e["end"] = _utc(_parse(record["body"]["end"]))
+    for e in entries:
+        seconds = int((_parse(e["end"]) - _parse(e["start"])).total_seconds())
+        e["focused_seconds"] = seconds
+        e["intervals"] = [{"start": e["start"], "end": e["end"]}]
+    return entries
 
 
 def dashboard_state():
@@ -156,12 +190,7 @@ def dashboard_state():
         "focus_log": {
             "status": "ok",
             "pending_count": 0,
-            "entries": [
-                # 21:00-22:45 PDT so the card lands inside the evening rail.
-                {"id": "f1", "name": "Deep work", "start": local_z(21, 0),
-                 "end": local_z(22, 45), "focused_seconds": 6300,
-                 "intervals": [{"start": local_z(21, 0), "end": local_z(22, 45)}]},
-            ],
+            "entries": focus_entries(),
         },
         "calendar": {
             "status": "ok",
@@ -327,7 +356,49 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": {"code": "not_found", "message": "Unknown path."}})
 
+    def _focus(self):
+        """PATCH/DELETE /api/dashboard/focus-log/{id} with the real server's overlap rule."""
+        from zoneinfo import ZoneInfo
+        if not self._authorized():
+            self._send(401, {"error": {"code": "unauthorized", "message": "Bad device token."}})
+            return
+        parts = urlsplit(self.path)
+        fid = parts.path.rsplit("/", 1)[1]
+        if self.command == "PATCH":
+            body = self._read_body()
+        else:
+            query = parse_qs(parts.query)
+            body = {"request_id": query.get("request_id", [""])[0], "revision": query.get("revision", [""])[0]}
+        if not body.get("request_id"):
+            self._send(400, {"error": {"code": "invalid", "message": "Missing request_id."}})
+            return
+        with LOCK:
+            entries = focus_entries()
+        if not any(e["id"] == fid for e in entries):
+            self._send(404, {"error": {"code": "not_found", "message": "Unknown dashboard state."}})
+            return
+        if self.command == "PATCH":
+            start, end = _parse(body["start"]), _parse(body["end"])
+            for other in entries:
+                if other["id"] != fid and start < _parse(other["end"]) and _parse(other["start"]) < end:
+                    zone = ZoneInfo("America/Los_Angeles")
+                    msg = "Overlaps %s, %s - %s" % (other["name"], _parse(other["start"]).astimezone(zone).strftime("%H:%M"),
+                                                   _parse(other["end"]).astimezone(zone).strftime("%H:%M"))
+                    with LOCK:
+                        REQUESTS["focus_refused"].append({"id": fid, "message": msg})
+                    dump_requests()
+                    self._send(400, {"error": {"code": "invalid", "message": msg}})
+                    return
+        self._record("focus", body)
+        with LOCK:
+            REVISION["value"] += 1
+        dump_requests()
+        self._send(200, dashboard_state())
+
     def do_PATCH(self):
+        if self.path.startswith("/api/dashboard/focus-log/"):
+            self._focus()
+            return
         if self.path.startswith("/api/dashboard/calendar/events/"):
             # The contract requires the saved ETag in If-Match on update.
             if not self.headers.get("If-Match"):
@@ -338,6 +409,9 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": {"code": "not_found", "message": "Unknown path."}})
 
     def do_DELETE(self):
+        if self.path.startswith("/api/dashboard/focus-log/"):
+            self._focus()
+            return
         if self.path.startswith("/api/dashboard/calendar/events/"):
             if not self.headers.get("If-Match"):
                 self._send(428, {"error": {"code": "precondition_required", "message": "If-Match required."}})

@@ -306,7 +306,12 @@ func dashErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, dashboard.ErrConflict):
 		writeErr(w, http.StatusConflict, "conflict", "request_id was reused with a different request.")
 	case errors.Is(err, dashboard.ErrInvalid):
-		writeErr(w, http.StatusBadRequest, "invalid", err.Error())
+		// Show the reason only ("Overlaps Deep work, 14:00 - 14:30"), without the sentinel prefix.
+		msg := strings.TrimPrefix(err.Error(), dashboard.ErrInvalid.Error()+": ")
+		if msg != "" {
+			msg = strings.ToUpper(msg[:1]) + msg[1:]
+		}
+		writeErr(w, http.StatusBadRequest, "invalid", msg)
 	case errors.Is(err, dashboard.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "Unknown dashboard state.")
 	default:

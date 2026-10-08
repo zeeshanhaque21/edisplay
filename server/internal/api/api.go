@@ -103,6 +103,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dashboard/timer", s.timer)
 	mux.HandleFunc("POST /api/dashboard/trackers/check-in", s.trackersCheckIn)
 	mux.HandleFunc("POST /api/dashboard/trackers/reset", s.trackersReset)
+	mux.HandleFunc("PATCH /api/dashboard/focus-log/{id}", s.focusEdit)
+	mux.HandleFunc("DELETE /api/dashboard/focus-log/{id}", s.focusDelete)
 	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.calendarEvent)
 	mux.HandleFunc("POST /api/dashboard/calendar/events", s.calendarCreate)
 	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.calendarUpdate)

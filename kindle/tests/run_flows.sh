@@ -73,6 +73,16 @@ assert len(lay) == 1 and lay[0]["body"]["calendar_id"] == "layla", f"new event m
 hides = json.load(open(sys.argv[1])).get("hide_queries", [])
 assert hides and all(h == ["layla"] for h in hides), f"the client must send hide=layla while Layla is switched off: {hides}"
 
+blob = json.load(open(sys.argv[1]))
+fe = [r for r in records if r["kind"] == "focus"]
+patches = [r for r in fe if r["method"] == "PATCH"]
+dels = [r for r in fe if r["method"] == "DELETE"]
+assert len(patches) == 1 and patches[0]["path"].endswith("/f1") and patches[0]["body"]["name"] == "Deep work 2", f"one accepted rename expected: {patches}"
+assert re.search(r"T21:00:00-0[78]:00$", patches[0]["body"]["start"]) and re.search(r"T22:45:00-0[78]:00$", patches[0]["body"]["end"]), patches[0]["body"]
+assert len(dels) == 1 and "/f2?" in dels[0]["path"] and "request_id=" in dels[0]["path"] and "revision=" in dels[0]["path"], f"No must not delete; Yes deletes once: {dels}"
+refused = blob["focus_refused"]
+assert len(refused) == 1 and refused[0]["message"] == "Overlaps Review, 22:45 - 23:15", f"the overlapping edit must have been sent and refused: {refused}"
+
 c = pick("calendar", "POST", name="Flow test")
 assert len(c) == 1, f"event create count {len(c)}"
 b = c[0]["body"]

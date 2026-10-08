@@ -349,6 +349,10 @@ int main(int argc, char** argv) {
   tapAt(app, 900, 818);
   CHECK(hasLabelText(app.debugOverlay(), "Layla"), "tapping the calendar row cycles to the next calendar");
   fields = entries(app);
+  if (!fields.empty()) gtk_entry_set_text(GTK_ENTRY(fields[0]), "");
+  CHECK(tapLabel(app, "Save"), "try to save without a title");
+  CHECK(hasLabelText(app.debugOverlay(), "Title and date are required."), "an editor page shows its own validation message");
+  fields = entries(app);
   if (fields.size() == 5) {
     gtk_entry_set_text(GTK_ENTRY(fields[0]), "Layla pick");
     gtk_entry_set_text(GTK_ENTRY(fields[1]), today().c_str());
@@ -356,6 +360,39 @@ int main(int argc, char** argv) {
     gtk_entry_set_text(GTK_ENTRY(fields[3]), "12:30");
   }
   CHECK(tapLabel(app, "Save"), "save the event on Layla's calendar");
+
+  // 9. A finished focus slice opens an editor: rename, retime, delete.
+  const int deepY = layoutMinute(21 * 60) - 8 + kCardHeight / 2;
+  const int reviewY = layoutMinute(22 * 60 + 45) - 8 + kCardHeight / 2;
+  pump(120);
+  tapAt(app, kFocusX + 300, deepY);
+  CHECK(hasLabelText(app.debugOverlay(), "Edit session"), "tapping a focus slice opens its editor");
+  fields = entries(app);
+  CHECK(!fields.empty() && std::string(gtk_entry_get_text(GTK_ENTRY(fields[0]))) == "Deep work",
+        "the editor is prefilled with the slice name");
+  CHECK(hasLabelText(app.debugOverlay(), "21:00") && hasLabelText(app.debugOverlay(), "22:45"), "start and end are shown");
+  CHECK(tapLabel(app, "End + 5"), "extend the end by five minutes");
+  CHECK(hasLabelText(app.debugOverlay(), "22:50"), "the end label follows");
+  CHECK(tapLabel(app, "Save"), "save the longer slice");
+  pump(150);
+  CHECK(hasLabelText(app.debugOverlay(), "Overlaps Review, 22:45 - 23:15"), "an overlapping edit is refused with the reason");
+  CHECK(hasLabelText(app.debugOverlay(), "Edit session"), "the editor stays open after a refusal");
+  CHECK(tapLabel(app, "End - 5"), "back to 22:45");
+  fields = entries(app);
+  if (!fields.empty()) gtk_entry_set_text(GTK_ENTRY(fields[0]), "Deep work 2");
+  CHECK(tapLabel(app, "Save"), "save the rename");
+  pump(150);
+  CHECK(hasLabelText(app.debugOverlay(), "Deep work 2"), "the renamed slice shows in the timeline");
+  tapAt(app, kFocusX + 300, reviewY);
+  CHECK(hasLabelText(app.debugOverlay(), "Edit session"), "the second slice opens too");
+  CHECK(tapLabel(app, "Delete"), "Delete asks first");
+  CHECK(findButton(app.debugOverlay(), "Yes") != NULL && findButton(app.debugOverlay(), "No") != NULL, "confirmation offers Yes and No");
+  CHECK(tapLabel(app, "No"), "No keeps the slice");
+  CHECK(hasLabelText(app.debugOverlay(), "Edit session"), "still in the editor after No");
+  CHECK(tapLabel(app, "Delete"), "Delete again");
+  CHECK(tapLabel(app, "Yes"), "confirm the delete");
+  pump(150);
+  CHECK(!hasLabelText(app.debugOverlay(), "Review"), "a deleted slice is gone from the timeline");
 
   g_print("FLOWS DONE failures=%d\n", failures);
   return failures ? 1 : 0;
