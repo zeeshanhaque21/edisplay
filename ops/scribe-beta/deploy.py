@@ -61,13 +61,24 @@ def kindle(args, timeout=90):
     return run([sys.executable, str(HERE / 'kindle-ssh.py'), *args], timeout=timeout, check=False)
 
 
-def kindle_scp(local, remote, tries=4):
+def kindle_put(local, remote, tries=6):
+    """Upload to a temporary name, rename into place (safe for a running file) and verify the checksum.
+
+    The Kindle's scp is flaky for destination paths of certain lengths (the transfer drops, or the
+    file lands under a slightly different name). So each retry uses a temporary name of a different
+    length, the leftover is matched with a wildcard, and the checksum is checked on the device."""
     host = envfile.load()['SCRIBE_SSH_HOST']
-    for _ in range(tries):
-        p = kindle(['scp', '-O', '-v', str(local), f'root@{host}:{remote}'], 80)
+    want = hashlib.md5(pathlib.Path(local).read_bytes()).hexdigest()
+    for attempt in range(tries):
+        tmp = remote + '.upload' + 'x' * attempt
+        p = kindle(['scp', '-O', '-v', str(local), f'root@{host}:{tmp}'], 80)
         if 'Exit status 0' in p.stdout:
-            return
-        time.sleep(4)
+            q = kindle(['ssh', f'f=$(ls {remote}.upload* 2>/dev/null | head -1); [ -n "$f" ] && mv -f "$f" {remote} && md5sum {remote}'], 60)
+            if want in q.stdout:
+                kindle(['ssh', f'rm -f {remote}.upload*'], 30)
+                return
+        kindle(['ssh', f'rm -f {remote}.upload*'], 30)
+        time.sleep(2)
     sys.exit(f'Could not upload {local} to the Scribe (is it awake? press the power button).')
 
 
@@ -227,10 +238,9 @@ def build_client(cfg):
 def cmd_client(_):
     cfg = envfile.load()
     binary = build_client(cfg)
-    kindle_scp(binary, f'{EXT}/bin/edisplay-kindle.new')
-    out = kindle_ssh(f'cd {EXT} && for p in $(pidof edisplay-kindle); do kill -TERM $p; done; sleep 1; '
-                     f'mv bin/edisplay-kindle.new bin/edisplay-kindle && chmod 755 bin/edisplay-kindle && sync && '
-                     f'DISPLAY=:0 sh bin/launch.sh --dashboard; sleep 12; echo pid=$(pidof edisplay-kindle)')
+    kindle_put(binary, f'{EXT}/bin/edisplay-kindle')
+    out = kindle_ssh(f'cd {EXT} && chmod 755 bin/edisplay-kindle && for p in $(pidof edisplay-kindle); do kill -TERM $p; done; sleep 1; '
+                     f'sync && DISPLAY=:0 sh bin/launch.sh --dashboard; sleep 12; echo pid=$(pidof edisplay-kindle)')
     print(out.strip()[-80:])
 
 
@@ -259,12 +269,12 @@ def cmd_kindle_install(args):
     binary = build_client(cfg)
     kindle_ssh(f'mkdir -p {EXT}/bin {EXT}/data {DOCS}')
     for name in sorted(p.name for p in (src / 'bin').glob('*.sh')):
-        kindle_scp(src / 'bin' / name, f'{EXT}/bin/{name}')
+        kindle_put(src / 'bin' / name, f'{EXT}/bin/{name}')
     for name in ('menu.json', 'config.xml'):
-        kindle_scp(src / name, f'{EXT}/{name}')
-    kindle_scp(binary, f'{EXT}/bin/edisplay-kindle')
-    kindle_scp(src / 'documents/edisplay-focus.sh', f'{DOCS}/edisplay-focus.sh')
-    kindle_ssh(f'chmod 755 {EXT}/bin/* {DOCS}/edisplay-focus.sh')
+        kindle_put(src / name, f'{EXT}/{name}')
+    kindle_put(binary, f'{EXT}/bin/edisplay-kindle')
+    kindle_put(src / 'documents/edisplay-focus.sh', f'{DOCS}/edisplay-focus.sh')
+    kindle_ssh(f'rm -f {EXT}/bin/*.upload* {EXT}/*.upload* {DOCS}/*.upload*; chmod 755 {EXT}/bin/* {DOCS}/edisplay-focus.sh')
     have = 'config.dashboard.ini' in kindle_ssh(f'ls {EXT}')
     if have and not args.force_config:
         print('config.dashboard.ini exists on the Scribe: kept (use --force-config to rewrite it)')
@@ -276,7 +286,7 @@ def cmd_kindle_install(args):
         try:
             with os.fdopen(fd, 'w') as f:
                 f.write(dashboard_config(c, key))
-            kindle_scp(tmp, f'{EXT}/config.dashboard.ini')
+            kindle_put(tmp, f'{EXT}/config.dashboard.ini')
         finally:
             os.unlink(tmp)
         kindle_ssh(f'chmod 600 {EXT}/config.dashboard.ini')

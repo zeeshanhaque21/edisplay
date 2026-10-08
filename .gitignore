@@ -33,3 +33,5 @@ kindle/edisplay-kindle/bin/edisplay-kindle
 /.treehouse/
 /.treehouse-delivery/
 /.e2e-adversarial/
+__pycache__/
+*.pyc
