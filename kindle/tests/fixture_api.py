@@ -161,7 +161,7 @@ def dashboard_state():
             thermo_mode = body.get("mode", thermo_mode)
             thermo_target = None if thermo_mode == "off" else body.get("target", thermo_target if thermo_target is not None else 70)
     # Trackers start at day 2; a reset or a slipped check-in makes today day 1.
-    names = {"spaa": "SPAA", "edge": "Edge", "lying": "Lying"}
+    names = {"alpha": "Alpha", "bravo": "Bravo", "charlie": "Charlie"}
     tracker_days = {k: 2 for k in names}
     answered = set()
     for record in REQUESTS["records"]:
@@ -198,7 +198,7 @@ def dashboard_state():
         "calendar": {
             "status": "ok",
             "calendars": [{"id": "primary", "name": "Primary", "writable": True},
-                          {"id": "layla", "name": "Layla", "writable": True}],
+                          {"id": "partner", "name": "Partner", "writable": True}],
             "events": [
                 {"id": "e1", "calendar_id": "primary", "name": "Standup",
                  "description": "Daily sync", "start": local_z(14, 42),
@@ -214,7 +214,7 @@ def dashboard_state():
                  "description": "", "start": pacific_today().isoformat(),
                  "end": (pacific_today() + __import__("datetime").timedelta(days=1)).isoformat(),
                  "all_day": True, "etag": "\"etag-3\"", "recurring_event_id": "", "writable": True},
-                {"id": "e4", "calendar_id": "layla", "name": "Layla dinner",
+                {"id": "e4", "calendar_id": "partner", "name": "Partner dinner",
                  "description": "", "start": local_z(17, 30),
                  "end": local_z(18, 15),
                  "all_day": False, "etag": "\"etag-4\"", "recurring_event_id": "", "writable": True},

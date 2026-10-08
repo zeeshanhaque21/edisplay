@@ -4,7 +4,7 @@ SERVER := server
 BIN    := $(SERVER)/bin/edisplayd
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
-.PHONY: help build test vet run check docker preview deploy install fw-build fw-esp32s3 fw-esp8266 fw-publish clean
+.PHONY: help build test test-ops check-private vet run check docker preview deploy install fw-build fw-esp32s3 fw-esp8266 fw-publish clean
 
 help:
 	@grep -E '^[a-z0-9-]+:.*##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/' | column -t -s "$$(printf '\t')"
@@ -21,6 +21,12 @@ deploy: ## build the arm64 image and (re)start it on the server (see deploy/depl
 
 test: ## run all server tests with the race detector
 	cd $(SERVER) && go vet ./... && go test -race -count=1 ./...
+
+test-ops: ## run the deploy tooling tests
+	python3 ops/scribe-beta/test_deploy_tools.py && python3 ops/scribe-beta/test_prepare_env.py
+
+check-private: ## fail if a value from your .env appears in a tracked file (run before pushing)
+	python3 ops/check_private_data.py
 
 run: build ## run the server with the demo config (fake data) on :8080
 	cd $(SERVER) && ./bin/edisplayd -config config.example.yaml

@@ -14,7 +14,8 @@ It draws every screen itself in pure Go, with no headless browser, and ships as 
 | Publisher | `edisp` (`server/cmd/edisp`) | Push pictures, screenshots or a watched file from your computer to any display. |
 | Nook client | existing project | The NOOK Simple Touch already has a community TRMNL client. Nothing to build, see [the Nook guide](docs/devices/nook-simple-touch.md). |
 | Kindle client | `kindle/edisplay-kindle/` | Native interactive GTK client for jailbroken Kindle Scribe devices. See [the Kindle Scribe guide](docs/devices/kindle-scribe.md). |
-| Deployment | `deploy/` | One command builds the arm64 image and runs it on the server. See [deployment](docs/deployment.md). |
+| Deployment | `deploy/`, `.env` | One command builds the arm64 image and runs it on the server. Personal settings live in `.env` (see `.env.example`). See [deployment](docs/deployment.md). |
+| Kindle Scribe deploy | `ops/scribe-beta/` | `deploy.py` ships the beta server and the Kindle client from `.env`. See [the guide](ops/scribe-beta/README.md). |
 | Hardware | `docs/hardware/`, `case/` | Wiring diagram for the Wemos, panel and LiPo with USB charging, and an Onshape-built 3D-printable case. |
 | Home Assistant snippets | `ha/` | `rest_command` and automation examples. |
 | Research | `docs/research/` | The protocol, hardware and library findings behind each decision. |
@@ -69,9 +70,9 @@ Read this before you rely on anything.
 | Server: protocol, rendering, registry, config, image push, OTA offers | Automated tests pass (`make test`, with the race detector). Exercised over real HTTP by simulated clients, and the deployed instance answered the same checks. |
 | Web UI | Loaded in a real browser. Devices, Studio, Image and Firmware views were exercised, including an image upload and push. Not tested on a phone or in other browsers. |
 | Publisher (`edisp`) | Pushed to and cleared an image on the deployed server. |
-| Deployment | Running on moonscape as a container, healthy, reachable on the LAN. Re-running `make deploy` keeps config and data. |
+| Deployment | Ran on a home server as a container, healthy, reachable on the LAN. Re-running `make deploy` keeps config and data. |
 | Home Assistant client | Tested against a fake Home Assistant only. Home Assistant is reachable from the container, but the server runs in demo mode until you give it a token. |
-| ESP8266 firmware | Flashed to a Wemos D1 mini over USB. It joined Wi-Fi, registered with the server on moonscape and updated itself over the air from 0.1.2 to 0.1.3 (MD5 verified), all confirmed on its serial log. **Never driven a panel**: nothing was wired to it, so drawing a frame and the deep-sleep wake wire are unverified. |
+| ESP8266 firmware | Flashed to a Wemos D1 mini over USB. It joined Wi-Fi, registered with the server and updated itself over the air from 0.1.2 to 0.1.3 (MD5 verified), all confirmed on its serial log. **Never driven a panel**: nothing was wired to it, so drawing a frame and the deep-sleep wake wire are unverified. |
 | ESP32-S3 firmware | Compiles. Never flashed. |
 | Kindle Scribe client | Cross-compiled as ARM EABI5 in Docker. **Not tried on a Scribe.** |
 | Raw frame to panel orientation | Verified against GxEPD2's `drawPixel` source. The `weact29` versus `weact29_flip` choice depends on how you mount the panel. |
@@ -83,6 +84,8 @@ server/        Go server (cmd/edisplayd, cmd/edisp, internal/{api,config,device,
 firmware/      PlatformIO project (src/main.cpp, include/config.h)
 kindle/        native GTK client and Kindle package
 deploy/        Image build and server install (deploy.sh, compose.yaml, default config)
+ops/           Kindle Scribe deploy tooling and the private-data check
+.env.example   Every personal setting, documented (copy to .env)
 case/          3D-printable case: FeatureScript source, STL files, notes
 ha/            Home Assistant example YAML
 docs/          Guides, and docs/research for the evidence behind decisions

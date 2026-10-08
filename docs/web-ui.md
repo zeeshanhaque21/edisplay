@@ -70,7 +70,7 @@ edisp firmware esp8266 0.1.2 firmware.bin
 It finds the server and token in this order: the `-server` and `-token` flags, the `EDISPLAY_URL` and `EDISPLAY_TOKEN` environment variables, then the file `~/.config/edisplay/env`:
 
 ```
-EDISPLAY_URL=http://192.168.68.119:8096
+EDISPLAY_URL=http://192.168.1.10:8096
 EDISPLAY_TOKEN=...
 ```
 

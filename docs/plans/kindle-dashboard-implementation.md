@@ -20,7 +20,7 @@ Device touch-target mapping, orientation and on-Scribe display quality remain im
 The server supplies typed dashboard state, accepts narrow authenticated actions and owns timer state.
 Reuse the existing Home Assistant HTTP client and the existing device authentication seam.
 Use the Google Calendar REST API through Go's HTTP client and a maintained OAuth2 token-source package rather than a broad Google client SDK or a shell CLI at runtime.
-Runtime OAuth credentials and the HA token stay on moonscape.
+Runtime OAuth credentials and the HA token stay on homeserver.
 Atomic state files are sufficient for this one-device dashboard, provided memory transitions roll back when persistence fails and concurrent mutations are serialized.
 
 ## Task list
@@ -57,7 +57,7 @@ An end-to-end test authenticates as the Scribe, starts a timer, closes/reopens t
 
 Provision Calendar-only OAuth access for the expected account with an explicit human consent step if needed.
 Do not transfer the Mac's broader authenticated Google token store.
-Allowlist the primary calendar, `layla.ghaznavi@gmail.com` and `akkasuddin@gmail.com`.
+Allowlist the primary calendar, `partner@example.com` and `family@example.com`.
 Fetch today's events with pagination and recurring instances, normalizing display into `America/Los_Angeles` while preserving source date/time semantics.
 Display all-day entries and events spanning midnight correctly.
 Provide descriptions as plain text on the event detail page.
@@ -99,7 +99,7 @@ The live Nest is not changed solely for testing without a specifically approved 
 
 ### 5a. Durable daily trackers
 
-Add device-scoped tracker state for SPAA, Edge and Lying to the existing durable dashboard store.
+Add device-scoped tracker state for Alpha, Edge and Lying to the existing durable dashboard store.
 Represent check-ins by tracker ID and local calendar date, not elapsed 24-hour windows.
 Keep separate due, pending and answered states for each tracker.
 Persist each explicit answer before acknowledging it to the Kindle; retries must not count the same tracker/date twice.

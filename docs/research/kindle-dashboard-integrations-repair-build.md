@@ -5,7 +5,7 @@ Fresh independent review required before provisioning or coordinator wiring.
 Nothing is merged, pushed, provisioned, or deployed.
 No live OAuth consent, no real calendar or thermostat write, no Google or Home Assistant network call was made.
 
-Branch: `feat/scribe-integrations` in worktree `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
+Branch: `feat/scribe-integrations` in worktree `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
 Baseline: `03f7304` (original provider build), which the independent review assessed.
 Repair commit: `70cfbce` "fix(integrations): repair review findings M1/M2/L1/L2/L3 and climate bounds".
 Original review preserved at `docs/research/kindle-dashboard-integrations-review.md`.

@@ -6,7 +6,7 @@ It is not a claim that the combined server is product-ready, merged, deployed, o
 
 ## Scope and boundaries
 
-- Assigned tree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`, branch `feat/scribe-dashboard`.
+- Assigned tree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`, branch `feat/scribe-dashboard`.
 - Baseline at resume: `ad2d9be` (reviewed core, reviewed provider, integration, formatting, provider merge all present; `73921ea` is now an ancestor).
 - Owned server paths only: `server/cmd/edisplayd/`, `server/internal/api/`, `server/internal/dashboard/`, `server/internal/scribe/`, `server/internal/config/`, `server/config.example.yaml`, server tests.
 - No `AccountIdentity`, `writeToken`, or pagination helper file was modified; the seam check over `b02346f..HEAD` for those names, plus `CHANGELOG`, `graph`, and `generated`, returned none.

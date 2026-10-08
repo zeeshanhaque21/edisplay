@@ -7,7 +7,7 @@ No live Google or Home Assistant call, no OAuth consent, no token, Bitwarden or 
 
 ## Reviewed artifacts
 
-Worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
+Worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
 Branch: `feat/scribe-integrations`.
 Repair commit: `70cfbce` "fix(integrations): repair review findings M1/M2/L1/L2/L3 and climate bounds".
 Baseline assessed by the original review: `03f7304` "feat(integrations): calendar and hass climate provider layer".

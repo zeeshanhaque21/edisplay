@@ -7,7 +7,7 @@ Two real composition defects live in the one seam the coordinator's gates cannot
 One of the two makes the thermostat permanently unavailable in the exact configuration the example config documents.
 The other makes a calendar create replay with changed content a false success instead of a conflict.
 
-Reviewed tree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`.
+Reviewed tree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`.
 Branch `feat/scribe-dashboard`, HEAD `ad2d9be9023fbebbe8f35c4cefdc2d017f62e61c`.
 Baseline `b02346f` (reviewed core `522b9e5` plus reviewed provider `70cfbce`), integration `44100aa`, formatting `1310ca5`, provider merge `73921ea`.
 The native Kindle client branch `84be880` was not inspected, and no physical-client claim is made here.
@@ -32,7 +32,7 @@ This is not a graceful degradation the user can work around at runtime: the clim
 
 Reachability is the documented default path, not an exotic case.
 `server/config.example.yaml:38` sets `climate_entity: climate.thermostat` while the calendar credential block on lines 41-50 is commented out, so a user who follows the example exactly gets a dead thermostat.
-The current real deployment state per the requirements doc is worse: the HA entity `climate.thermostat` is verified and configured, and "No Google credentials have been copied to moonscape", so calendar is unfitted and the climate-only branch is the live path.
+The current real deployment state per the requirements doc is worse: the HA entity `climate.thermostat` is verified and configured, and "No Google credentials have been copied to homeserver", so calendar is unfitted and the climate-only branch is the live path.
 
 Why the coordinator's gates missed it: `cmd/edisplayd/` has no test file at all, and the adapter's own tests always pass a non-nil calendar client, so `go test ./...`, `go vet`, `go build` and `gofmt -l` are all green on a broken runtime wiring.
 
@@ -170,7 +170,7 @@ Weather and picture remain honest unavailable placeholders; no real configured s
 Tracker check-ins remain disabled by default; no initial counts or prompt time were seeded, and the counting rule is unconfirmed.
 No live Google Calendar, Home Assistant, OAuth or secret-manager call was made; the token file in tests is an in-process fake and the Google server is a local fake.
 Physical Scribe input, on-screen keyboard focus/insertion/dismissal, e-ink quality and the native client remain live acceptance gates; the client branch is unaccepted and was not inspected.
-Runtime credential provisioning on moonscape, server-side OAuth with the minimum scopes, and Focus Log calendar creation against the real account remain operator steps.
+Runtime credential provisioning on homeserver, server-side OAuth with the minimum scopes, and Focus Log calendar creation against the real account remain operator steps.
 The `calendar_api_base` override is documented test-only; production must leave it empty.
 The device was not accessed, launched or inspected for this server-only review.
 Pushes, PRs, merges, lease return and deployment were not performed, and no source or tracked test was modified.

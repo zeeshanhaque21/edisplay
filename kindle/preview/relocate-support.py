@@ -63,7 +63,7 @@ def relocate(saved):
         w = text(name)
         w.update(y=540, height=64)
         w['config']['fontSize'] = 44
-    for name in ('Actual time / 1h 45m today', 'Primary / Layla / Akkasuddin'):
+    for name in ('Actual time / 1h 45m today', 'Primary / Partner / Family'):
         w = text(name)
         w.update(y=602, height=44)
         w['config']['fontSize'] = 28
@@ -71,7 +71,7 @@ def relocate(saved):
     text('+ Event').update(y=558)
 
     one(x=100, y=1298, width=970, height=210).update(y=300, width=610)
-    text('WEATHER / CHATSWORTH').update(y=304, width=566)
+    text('WEATHER / SPRINGFIELD').update(y=304, width=566)
     weather = one(x=110, y=1352, width=950)
     weather.update(y=350, width=590, height=154)
     one(x=1430, y=1352, width=970, height=348).update(x=1780, y=300, width=620, height=210)
@@ -81,7 +81,7 @@ def relocate(saved):
     text('Upload an image or paste its URL')['config']['fontSize'] = 22
     text('DAILY TRACKERS').update(x=750, y=304, width=970, height=38)
     text('Separate end-of-day check-ins').update(x=750, y=344, width=970, height=34)
-    for i, name in enumerate(('SPAA', 'Edge', 'Lying')):
+    for i, name in enumerate(('Alpha', 'Bravo', 'Charlie')):
         old, new = 100 + i * 332, 750 + i * 332
         one(x=old, y=1604, width=306).update(x=new, y=390, height=120)
         text(f'{name}: X days').update(x=new + 18, y=402)
@@ -90,8 +90,8 @@ def relocate(saved):
     # Every secondary tile is above the column headings and the 6 AM tick.
     assert weather['y'] + weather['height'] < 540
     assert all(w['y'] + w['height'] <= 540 for w in widgets if w['config'].get('text') in (
-        'PICTURE', 'WEATHER / CHATSWORTH', 'DAILY TRACKERS', 'Separate end-of-day check-ins',
-        'SPAA: X days', 'Edge: X days', 'Lying: X days', 'Check-in pending'))
+        'PICTURE', 'WEATHER / SPRINGFIELD', 'DAILY TRACKERS', 'Separate end-of-day check-ins',
+        'Alpha: X days', 'Bravo: X days', 'Charlie: X days', 'Check-in pending'))
     assert all(0 <= w['x'] and 0 <= w['y'] and w['x'] + w['width'] <= 2480
                and w['y'] + w['height'] <= 1860 for w in widgets)
     return result

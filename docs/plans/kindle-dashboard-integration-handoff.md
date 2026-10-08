@@ -49,7 +49,7 @@ The original core tree in slot 2 is stable and remains separate from coordinator
 Canonical integration report: `docs/research/kindle-dashboard-server-integration-build.md` in the main checkout.
 No remote is configured, so pushes, PRs and GitHub issues remain blocked.
 OAuth consent, live HA credential transfer, physical Scribe input and e-ink verification remain separate release gates.
-The user supplied Kindle SSH access as `root@192.168.68.133` on port `2222`.
+The user supplied Kindle SSH access as `root@192.168.1.20` on port `2222`.
 An initial key-only BatchMode attempt failed, then an explicit empty-password login succeeded after the user clarified that the Kindle has no password.
 Read-only inspection verified firmware 5.18.3, ARMv7, active 1860 by 2480 8-bit framebuffer geometry and the installed client binary.
 The GTK2 input module advertises the Kindle Input Method and `com.lab126.keyboard`; actual keyboard focus/entry/dismissal remains a live acceptance gate.

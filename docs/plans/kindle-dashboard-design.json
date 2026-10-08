@@ -7,9 +7,9 @@
   "preview": "http://127.0.0.1:8097/screens/designer/4",
   "timeline": {"x": 1240, "top": 650, "height": 1050, "startMinute": 360, "endMinute": 1440, "analogClockSize": 56},
   "columns": {"focusX": 100, "calendarX": 1430, "cardWidth": 970, "cardHeight": 60, "nameOffsetX": 24, "nameWidth": 550, "timeOffsetX": 618, "timeWidth": 328, "dividerOffsetX": 592},
-  "weather": {"x": 74, "y": 266, "width": 331, "height": 244, "location": "Chatsworth, United States", "latitude": 34.25723, "longitude": -118.6012, "units": "imperial", "fontSize": 52, "removedTitle": true},
+  "weather": {"x": 74, "y": 266, "width": 331, "height": 244, "location": "Springfield, United States", "latitude": 40.7128, "longitude": -74.0060, "units": "imperial", "fontSize": 52, "removedTitle": true},
   "picture": {"x": 1796, "y": 348, "width": 588, "height": 122, "fit": "contain", "url": ""},
-  "trackers": {"names": ["SPAA", "Edge", "Lying"], "x": [750, 1082, 1414], "y": 390, "width": 306, "height": 120, "initialCounts": null, "checkInTime": null},
+  "trackers": {"names": ["Alpha", "Edge", "Lying"], "x": [750, 1082, 1414], "y": 390, "width": 306, "height": 120, "initialCounts": null, "checkInTime": null},
   "buttons": {"face": "#EEEEEE", "border": "#000000", "borderWidth": 2, "shadow": "#666666", "shadowOffset": 10, "bevel": "#BBBBBB", "bevelWidth": 4, "highlight": "#FFFFFF", "highlightWidth": 4},
   "readingExit": "Text link; do not replace normal reading or notes.",
   "dataPolicy": "Fixture events and X-day counts are not production data. Replace only through authenticated device APIs."

@@ -1,7 +1,10 @@
-listen: "192.168.68.119:8099"
-base_url: "http://192.168.68.119:8099"
+# Server config for the Kindle Scribe dashboard. This is a template: render_config.py fills the
+# ${...} personal values from .env, and leaves the secrets (EDISPLAY_*) for the server to read
+# from its own environment at start-up. See .env.example for every variable.
+listen: "${SCRIBE_BETA_LISTEN}"
+base_url: "${SCRIBE_BETA_BASE_URL}"
 data_dir: "${EDISPLAY_BETA_DATA_DIR}"
-timezone: America/Los_Angeles
+timezone: ${TIMEZONE}
 admin_token: "${EDISPLAY_ADMIN_TOKEN}"
 auto_register: false
 default_profile: scribe-beta
@@ -9,26 +12,33 @@ default_refresh: 900
 default_playlist: [home]
 
 homeassistant:
-  demo: false
+  url: "${HASS_URL}"
+  token: "${EDISPLAY_HASS_TOKEN}"
+  demo: ${HASS_DEMO}
   publish_telemetry: false
 
 interactive:
   enabled: true
-  devices: [scribe-beta]
-  timezone: America/Los_Angeles
-  calendars:
-    - zhaque.mail@gmail.com
-    - layla.ghaznavi@gmail.com
-    - akkasuddin@gmail.com
+  devices: [${SCRIBE_DEVICE_ID}]
+  climate_entity: "${HASS_CLIMATE_ENTITY}"
+  timezone: ${TIMEZONE}
+  calendars: [${CALENDARS}]
   calendar_credential: "${EDISPLAY_CALENDAR_TOKEN_FILE}"
   calendar_client_id: "${EDISPLAY_CALENDAR_CLIENT_ID}"
   calendar_client_secret: "${EDISPLAY_CALENDAR_CLIENT_SECRET}"
-  calendar_account: zhaque.mail@gmail.com
-  focus_log_calendar: "${EDISPLAY_FOCUS_LOG_CALENDAR}"
+  calendar_account: ${GOOGLE_ACCOUNT}
+  focus_log_calendar: "${FOCUS_LOG_CALENDAR}"
   reconcile_interval_seconds: 15
   focus_minutes: 25
   break_minutes: 5
-  tracker_check_ins: false
+  tracker_check_ins: true
+  tracker_prompt_time: "${TRACKER_PROMPT_TIME}"
+  trackers: [${TRACKERS}]
+  weather:
+    latitude: ${WEATHER_LATITUDE}
+    longitude: ${WEATHER_LONGITUDE}
+    label: "${WEATHER_LABEL}"
+    unit: ${WEATHER_UNIT}
 
 profiles:
   scribe-beta:
@@ -38,7 +48,7 @@ profiles:
     format: png
 
 devices:
-  - id: scribe-beta
+  - id: ${SCRIBE_DEVICE_ID}
     profile: scribe-beta
     api_key: "${EDISPLAY_SCRIBE_BETA_DEVICE_KEY}"
     refresh: 900

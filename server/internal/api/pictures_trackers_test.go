@@ -36,9 +36,9 @@ interactive:
   tracker_check_ins: true
   tracker_prompt_time: "20:00"
   trackers:
-    - {id: spaa, name: SPAA, initial_days: 2}
-    - {id: edge, name: Edge, initial_days: 2}
-    - {id: lying, name: Lying, initial_days: 2}
+    - {id: alpha, name: Alpha, initial_days: 2}
+    - {id: bravo, name: Bravo, initial_days: 2}
+    - {id: charlie, name: Charlie, initial_days: 2}
 devices:
   - id: scribe
     mac: "AA:BB:CC:DD:EE:10"
@@ -256,15 +256,15 @@ func TestTrackersOverHTTP(t *testing.T) {
 	post := func(path, body string) (int, []byte) {
 		return e.call(t, "POST", path, device1, "application/json", []byte(body))
 	}
-	code, b := post("/api/dashboard/trackers/reset", fmt.Sprintf(`{"request_id":"r1","revision":%d,"tracker_id":"edge"}`, int(rev)))
+	code, b := post("/api/dashboard/trackers/reset", fmt.Sprintf(`{"request_id":"r1","revision":%d,"tracker_id":"bravo"}`, int(rev)))
 	if code != http.StatusOK {
 		t.Fatalf("reset = %d %s", code, b)
 	}
 	items, _, rev = trackerItems(t, b)
-	if items["edge"]["days"] != float64(1) || items["spaa"]["days"] != float64(2) {
+	if items["bravo"]["days"] != float64(1) || items["alpha"]["days"] != float64(2) {
 		t.Fatalf("after reset: %v", items)
 	}
-	if code, _ = post("/api/dashboard/trackers/reset", `{"request_id":"r2","revision":0,"tracker_id":"edge"}`); code != http.StatusConflict {
+	if code, _ = post("/api/dashboard/trackers/reset", `{"request_id":"r2","revision":0,"tracker_id":"bravo"}`); code != http.StatusConflict {
 		t.Fatalf("stale revision = %d, want 409", code)
 	}
 	if code, _ = post("/api/dashboard/trackers/reset", fmt.Sprintf(`{"request_id":"r3","revision":%d,"tracker_id":"ghost"}`, int(rev))); code != http.StatusBadRequest {
@@ -278,26 +278,26 @@ func TestTrackersOverHTTP(t *testing.T) {
 	clk.t = time.Date(2026, 10, 7, 20, 0, 0, 0, loc)
 	_, b = e.call(t, "GET", "/api/dashboard", device1, "", nil)
 	items, _, rev = trackerItems(t, b)
-	if items["spaa"]["check_in_due"] != true || items["lying"]["check_in_due"] != true || items["edge"]["check_in_due"] != false {
+	if items["alpha"]["check_in_due"] != true || items["charlie"]["check_in_due"] != true || items["bravo"]["check_in_due"] != false {
 		t.Fatalf("at 20:00: %v", items)
 	}
 
 	// On track keeps the count; slipped restarts it.
-	code, b = post("/api/dashboard/trackers/check-in", fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"spaa","date":"2026-10-07","on_track":true}`, int(rev)))
+	code, b = post("/api/dashboard/trackers/check-in", fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"alpha","date":"2026-10-07","on_track":true}`, int(rev)))
 	if code != http.StatusOK {
 		t.Fatalf("check-in = %d %s", code, b)
 	}
 	items, _, rev = trackerItems(t, b)
-	if items["spaa"]["days"] != float64(2) || items["spaa"]["check_in_due"] != false {
-		t.Fatalf("on track: %v", items["spaa"])
+	if items["alpha"]["days"] != float64(2) || items["alpha"]["check_in_due"] != false {
+		t.Fatalf("on track: %v", items["alpha"])
 	}
-	code, b = post("/api/dashboard/trackers/check-in", fmt.Sprintf(`{"request_id":"c2","revision":%d,"tracker_id":"lying","date":"2026-10-07","on_track":false}`, int(rev)))
+	code, b = post("/api/dashboard/trackers/check-in", fmt.Sprintf(`{"request_id":"c2","revision":%d,"tracker_id":"charlie","date":"2026-10-07","on_track":false}`, int(rev)))
 	if code != http.StatusOK {
 		t.Fatalf("slip = %d %s", code, b)
 	}
 	items, _, _ = trackerItems(t, b)
-	if items["lying"]["days"] != float64(1) {
-		t.Fatalf("slipped: %v", items["lying"])
+	if items["charlie"]["days"] != float64(1) {
+		t.Fatalf("slipped: %v", items["charlie"])
 	}
 }
 

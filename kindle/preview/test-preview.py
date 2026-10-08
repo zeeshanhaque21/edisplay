@@ -42,7 +42,7 @@ else:
 assert m['canonical'](actual['widgets']) == m['canonical'](expected['widgets'])
 print('Layout PASS: split event columns and stronger buttons; weather, tracker, image and timeline widgets preserved.' if columns.exists() else
       'Layout PASS: all approved widgets and weather resizing preserved; only four raised-button effects added.' if approved.exists() else
-      'Layout PASS: support tiles above event lanes, shared timeline geometry, Chatsworth settings, picture URL and three separate trackers.')
+      'Layout PASS: support tiles above event lanes, shared timeline geometry, Springfield settings, picture URL and three separate trackers.')
 
 # Use an owned temporary design, never mutate screen 4 to test validation.
 name = 'Layer regression ' + uuid.uuid4().hex

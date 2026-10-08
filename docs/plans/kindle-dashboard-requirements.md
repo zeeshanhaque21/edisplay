@@ -22,8 +22,8 @@ Existing ESP, NOOK, image-rendering and TRMNL clients must continue working.
 
 ## Calendar
 
-- Use the Google account `zhaque.mail@gmail.com`.
-- Show today's primary-calendar events plus the Layla and Akkasuddin secondary calendars.
+- Use the Google account `you@example.com`.
+- Show today's primary-calendar events plus the Partner and Family secondary calendars.
 - Show titles, event times and all-day entries on the agenda.
 - Tapping an entry opens its description and an event detail view.
 - Allow creating, editing and deleting events on calendars the user owns.
@@ -55,7 +55,7 @@ Existing ESP, NOOK, image-rendering and TRMNL clients must continue working.
 
 ## Daily trackers
 
-- Show three separate counters labelled `SPAA: X days`, `Edge: X days`, and `Lying: X days`.
+- Show three separate counters labelled `Alpha: X days`, `Edge: X days`, and `Lying: X days`.
 - Ask whether each tracker remained on track at the end of the local day, with separate answers rather than one shared confirmation.
 - Persist answers and counters through closing the dashboard, Kindle sleep and server restarts.
 - Do not interpret an unanswered prompt as success or failure.
@@ -69,7 +69,7 @@ The Inker preview uses `X` placeholders and does not record check-in answers yet
 
 ## Weather and picture
 
-- Preserve the user's Chatsworth weather location, Fahrenheit units and selected weather fields.
+- Preserve the user's Springfield weather location, Fahrenheit units and selected weather fields.
 - Use a dedicated support row above the focus/calendar headings for weather, picture and daily trackers.
 - Keep the full 6 AM to midnight event lanes free of unrelated tiles, including hours with no current sample events.
 - Preserve the chosen picture URL and fit mode when styling the widget.
@@ -97,7 +97,7 @@ The Inker preview uses `X` placeholders and does not record check-in answers yet
 - Verify actual on-screen key taps insert, correct and submit draft text in representative timer and event forms; desktop text injection alone is not keyboard proof.
 - Use the existing device keyboard only if its activation, focus and dismissal are verified; otherwise implement a local native fallback without boot hooks or shared-service changes.
 - Verify exiting the app and returning to normal reading and notes.
-- Keep Google OAuth credentials and the Home Assistant token on moonscape only.
+- Keep Google OAuth credentials and the Home Assistant token on homeserver only.
 - The Kindle receives only its own device-scoped credential.
 - Never put the server's shared admin credential on the Kindle.
 - Allowlist accessible calendars and the selected climate entity on the server.
@@ -106,17 +106,17 @@ The Inker preview uses `X` placeholders and does not record check-in answers yet
 
 ## Verified setup facts
 
-The primary checkout is `/Users/zeeshanhaque/Projects/homeassistant/edisplay`.
-The user supplied Kindle SSH access as `ssh root@192.168.68.133 -p 2222`.
+The primary checkout is `~/Projects/homeassistant/edisplay`.
+The user supplied Kindle SSH access as `ssh root@192.168.1.20 -p 2222`.
 Initial key-only BatchMode access failed, but an explicit empty-password SSH login succeeded after the user's clarification.
 Read-only inspection verified firmware 5.18.3, ARMv7 Linux, an active 1860 by 2480 8-bit framebuffer, and the existing client binary under `/mnt/us/extensions/edisplay-kindle/bin/`.
 The framebuffer's 1872 by 4960 virtual allocation is stride and double-buffer metadata, not the physical panel resolution.
 The installed GTK2 `libinput.so` advertises the Kindle Input Method and `com.lab126.keyboard`; automatic keyboard activation, field focus, insertion and dismissal still need live validation.
-The server health endpoint at `http://192.168.68.119:8096/healthz` responds successfully.
-The live moonscape container is healthy and reports version `66a50a2`.
+The server health endpoint at `http://192.168.1.10:8096/healthz` responds successfully.
+The live homeserver container is healthy and reports version `66a50a2`.
 The server's current configuration enables demo mode and has no configured Scribe device.
 The server `.env` has no populated `HA_TOKEN` field.
-An authenticated read-only probe to Home Assistant at `http://192.168.68.112:8123` now succeeds.
+An authenticated read-only probe to Home Assistant at `http://192.168.1.12:8123` now succeeds.
 The token was obtained through the user's corrected Bitwarden Secrets Manager `hass` lookup and used opaquely inside a child process.
 Its value was never printed, returned as tool output or written into these documents.
 No token has yet been persisted to edisplay's server environment.
@@ -124,19 +124,19 @@ The actual entity is `climate.thermostat`, named Thermostat.
 Home Assistant reports Fahrenheit units, timezone `America/Los_Angeles`, modes `heat`, `cool`, `heat_cool` and `off`, and setpoint bounds of 50 to 90 degrees Fahrenheit.
 At the time of the probe, the thermostat was in cool mode, with indoor temperature 79 degrees Fahrenheit and target temperature 77 degrees Fahrenheit.
 These readings are a timestamped discovery sample, not permanently current values.
-The account `zhaque.mail@gmail.com` is authenticated through the Mac's `gws-axi` installation.
+The account `you@example.com` is authenticated through the Mac's `gws-axi` installation.
 Listing its calendar metadata succeeds.
-The available secondary calendars are Layla, Akkasuddin, TripIt, Muslim Holidays and Holidays in United States.
+The available secondary calendars are Partner, Family, TripIt, Muslim Holidays and Holidays in United States.
 The first two have owner access, and the remaining three have reader access.
-The user selected Layla and Akkasuddin.
+The user selected Partner and Family.
 The TripIt and holiday calendars are excluded from this version.
 Working Mac Google access is not evidence of server-side OAuth provisioning or appropriate production scopes.
-No Google credentials have been copied to moonscape.
+No Google credentials have been copied to homeserver.
 No calendar events or thermostat settings have been changed.
 
 ## Remaining setup prerequisites
 
-1. Securely provision the verified Home Assistant credential on moonscape without exposing its value.
+1. Securely provision the verified Home Assistant credential on homeserver without exposing its value.
 2. Handle the verified entity's heat/cool dual-setpoint mode as well as its single-setpoint modes.
 3. Provision server-side Google Calendar access with the minimum scopes required by the approved functions.
 4. Locate or create the dedicated Focus Log calendar after checking for an existing one.

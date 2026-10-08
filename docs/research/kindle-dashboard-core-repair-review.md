@@ -2,7 +2,7 @@
 
 Reviewer: fresh independent critic subagent.
 Date: 2026-10-06.
-Reviewed artifact: branch `feat/scribe-core`, HEAD `522b9e5979648371c4edafe15f5d7b2724efb489` (parent repair target `817c269`, prior broken core), read-only worktree `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
+Reviewed artifact: branch `feat/scribe-core`, HEAD `522b9e5979648371c4edafe15f5d7b2724efb489` (parent repair target `817c269`, prior broken core), read-only worktree `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
 Canonical documents read: `docs/research/kindle-dashboard-core-review.md` (original H1/H2 do-not-merge review), `docs/research/kindle-dashboard-core-repair-build.md` (builder summary, treated as a claim not authority), the shared build contract and requirement/implementation plans under `docs/plans/`.
 Authorization honored: no tracked implementation change, no commit, no merge, no lease return, no deploy, no live network provider/OAuth/hass call, no Bitwarden or token read, no SSH, no Kindle, no preview or container action.
 

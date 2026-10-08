@@ -27,7 +27,7 @@ func newTestStore(t *testing.T, clk *fakeClock) *Store {
 		// The tests written before overtime expect a session to end at its planned
 		// 25 minutes; a cap of 25 minutes reproduces that. Overtime has its own tests.
 		MaxSessionMinutes: 25,
-		Trackers:          []TrackerSpec{{ID: "spaa", Name: "SPAA"}, {ID: "edge", Name: "Edge"}, {ID: "lying", Name: "Lying"}},
+		Trackers:          []TrackerSpec{{ID: "alpha", Name: "Alpha"}, {ID: "bravo", Name: "Bravo"}, {ID: "charlie", Name: "Charlie"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -299,16 +299,16 @@ func TestTrackersSeparateAnswersIdempotent(t *testing.T) {
 		}
 	}
 	// Disabled by default: check-ins must be rejected.
-	_, err := s.CheckIn("spaa", "2026-01-02", true, "r1", snap.Revision, false)
+	_, err := s.CheckIn("alpha", "2026-01-02", true, "r1", snap.Revision, false)
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("disabled check-in err = %v, want ErrInvalid", err)
 	}
 	// Enabled answers are separate per tracker.
-	if _, err := s.CheckIn("spaa", "2026-01-02", true, "r2", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-01-02", true, "r2", snap.Revision, true); err != nil {
 		t.Fatal(err)
 	}
 	snap = s.Snapshot()
-	if _, err := s.CheckIn("edge", "2026-01-02", false, "r3", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("bravo", "2026-01-02", false, "r3", snap.Revision, true); err != nil {
 		t.Fatal(err)
 	}
 	snap = s.Snapshot()
@@ -316,23 +316,23 @@ func TestTrackersSeparateAnswersIdempotent(t *testing.T) {
 	for _, it := range snap.Trackers.Items {
 		byID[it.ID] = it
 	}
-	if len(byID["spaa"].Answers) != 1 || !byID["spaa"].Answers[0].OnTrack {
-		t.Fatalf("spaa answers = %+v", byID["spaa"].Answers)
+	if len(byID["alpha"].Answers) != 1 || !byID["alpha"].Answers[0].OnTrack {
+		t.Fatalf("alpha answers = %+v", byID["alpha"].Answers)
 	}
-	if len(byID["edge"].Answers) != 1 || byID["edge"].Answers[0].OnTrack {
-		t.Fatalf("edge answers = %+v", byID["edge"].Answers)
+	if len(byID["bravo"].Answers) != 1 || byID["bravo"].Answers[0].OnTrack {
+		t.Fatalf("bravo answers = %+v", byID["bravo"].Answers)
 	}
-	if len(byID["lying"].Answers) != 0 {
-		t.Fatalf("lying should be untouched, got %+v", byID["lying"].Answers)
+	if len(byID["charlie"].Answers) != 0 {
+		t.Fatalf("charlie should be untouched, got %+v", byID["charlie"].Answers)
 	}
 	// Duplicate tracker/date must not count twice.
 	snap = s.Snapshot()
-	if _, err := s.CheckIn("spaa", "2026-01-02", false, "r4", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-01-02", false, "r4", snap.Revision, true); err != nil {
 		t.Fatal(err)
 	}
 	snap = s.Snapshot()
 	for _, it := range snap.Trackers.Items {
-		if it.ID == "spaa" && len(it.Answers) != 1 {
+		if it.ID == "alpha" && len(it.Answers) != 1 {
 			t.Fatalf("duplicate answer counted: %d", len(it.Answers))
 		}
 	}
@@ -355,16 +355,16 @@ func TestPendingDatesNotInferred(t *testing.T) {
 	}
 	// Answering one date clears it from pending for that tracker only.
 	snap = s.Snapshot()
-	if _, err := s.CheckIn("spaa", "2026-01-01", true, "r1", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-01-01", true, "r1", snap.Revision, true); err != nil {
 		t.Fatal(err)
 	}
 	snap = s.Snapshot()
 	for _, it := range snap.Trackers.Items {
-		if it.ID == "spaa" && len(it.DueDates) != 1 {
-			t.Fatalf("spaa due dates = %v, want 1", it.DueDates)
+		if it.ID == "alpha" && len(it.DueDates) != 1 {
+			t.Fatalf("alpha due dates = %v, want 1", it.DueDates)
 		}
-		if it.ID == "edge" && len(it.DueDates) != 2 {
-			t.Fatalf("edge due dates = %v, want 2", it.DueDates)
+		if it.ID == "bravo" && len(it.DueDates) != 2 {
+			t.Fatalf("bravo due dates = %v, want 2", it.DueDates)
 		}
 	}
 }

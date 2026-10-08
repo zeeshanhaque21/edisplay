@@ -68,10 +68,10 @@ assert starts[0]["body"]["name"] == "Quick" and starts[1]["body"]["name"] == "Qu
 assert starts[2]["body"]["name"] == "Deep work" and starts[3]["body"]["name"] == "Over time", starts
 assert len(pick("timer", action="stop")) == 3, "the break, Deep work and Over time were each stopped once"
 
-lay = pick("calendar", "POST", name="Layla pick")
-assert len(lay) == 1 and lay[0]["body"]["calendar_id"] == "layla", f"new event must go to the chosen calendar: {lay}"
+lay = pick("calendar", "POST", name="Partner pick")
+assert len(lay) == 1 and lay[0]["body"]["calendar_id"] == "partner", f"new event must go to the chosen calendar: {lay}"
 hides = json.load(open(sys.argv[1])).get("hide_queries", [])
-assert hides and all(h == ["layla"] for h in hides), f"the client must send hide=layla while Layla is switched off: {hides}"
+assert hides and all(h == ["partner"] for h in hides), f"the client must send hide=partner while Partner is switched off: {hides}"
 
 blob = json.load(open(sys.argv[1]))
 fe = [r for r in records if r["kind"] == "focus"]
@@ -110,10 +110,10 @@ from zoneinfo import ZoneInfo
 today = datetime.now(ZoneInfo("America/Los_Angeles")).date().isoformat()
 tr = [r for r in records if r["kind"] == "tracker"]
 resets = [r for r in tr if r["path"].endswith("/trackers/reset")]
-assert len(resets) == 1 and resets[0]["body"]["tracker_id"] == "spaa", f"cancel must not reset; resets: {resets}"
+assert len(resets) == 1 and resets[0]["body"]["tracker_id"] == "alpha", f"cancel must not reset; resets: {resets}"
 checks = [r for r in tr if r["path"].endswith("/trackers/check-in")]
 got = {(r["body"]["tracker_id"], r["body"]["on_track"]) for r in checks}
-assert got == {("edge", False), ("lying", True)}, f"check-ins: {got}"
+assert got == {("bravo", False), ("charlie", True)}, f"check-ins: {got}"
 assert all(r["body"]["date"] == today for r in checks), "check-ins must be filed under the server's local date"
 assert all(r["method"] == "POST" for r in tr)
 print("PASS: fixture saw settings, create, patch, delete (once), thermostat with correct headers and bodies")

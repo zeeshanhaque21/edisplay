@@ -60,7 +60,7 @@ def design(templates, dots):
     text("FOCUS LOG", 100, 306, 850, 50, True)
     text("Actual time / 1h 45m today", 100, 378, 850, 34)
     text("CALENDAR", 1430, 306, 620, 50, True)
-    text("Primary / Layla / Akkasuddin", 1430, 378, 1000, 32)
+    text("Primary / Partner / Family", 1430, 378, 1000, 32)
     button("+ Event", 2150, 309, 270)
 
     def ordinate(minutes):
@@ -83,9 +83,9 @@ def design(templates, dots):
         ("focus", 780, 805, "Inbox and admin", "13:00 - 13:25 / 25 min"),
         ("focus", 970, 1000, "Follow-ups", "16:10 - 16:40 / 30 min"),
         ("calendar", 540, 585, "Project planning", "09:00 - 09:45 / Primary"),
-        ("calendar", 690, 735, "Family lunch", "11:30 - 12:15 / Layla"),
-        ("calendar", 810, 870, "Catch up", "13:30 - 14:30 / Akkasuddin"),
-        ("calendar", 960, 1020, "School pickup", "16:00 - 17:00 / Layla"),
+        ("calendar", 690, 735, "Family lunch", "11:30 - 12:15 / Partner"),
+        ("calendar", 810, 870, "Catch up", "13:30 - 14:30 / Family"),
+        ("calendar", 960, 1020, "School pickup", "16:00 - 17:00 / Partner"),
     ]
     for side, start, end, title, detail in samples:
         y, end_y = ordinate(start), ordinate(end)

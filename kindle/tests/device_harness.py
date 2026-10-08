@@ -5,19 +5,23 @@ Taps use the X server's XTEST extension on the Kindle (bin/touchtap), so the
 event reaches the app through the same X input path as a finger. Screenshots are
 raw framebuffer captures pulled over scp, rotated to the landscape page.
 
-Environment:
-  KINDLE_SSH   path to the ssh wrapper (kindle-ssh.py), required
-  KINDLE_HOST  default 192.168.68.133
+The Scribe's address comes from .env (SCRIBE_SSH_HOST, SCRIBE_SSH_PORT, SCRIBE_SSH_HOSTKEY), through
+ops/scribe-beta/kindle-ssh.py. Optional overrides: KINDLE_SSH (another ssh wrapper), KINDLE_HOST.
 """
 import os
+import pathlib
 import subprocess
 import sys
 import time
 
 from PIL import Image
 
-HOST = os.environ.get("KINDLE_HOST", "192.168.68.133")
-WRAP = os.environ["KINDLE_SSH"]
+_OPS = pathlib.Path(__file__).resolve().parents[2] / "ops" / "scribe-beta"
+sys.path.insert(0, str(_OPS))
+import envfile  # noqa: E402
+
+HOST = os.environ.get("KINDLE_HOST") or envfile.load().get("SCRIBE_SSH_HOST", "")
+WRAP = os.environ.get("KINDLE_SSH") or str(_OPS / "kindle-ssh.py")
 EXT = "/mnt/us/extensions/edisplay-kindle"
 PAGE_W, PAGE_H = 2480, 1860
 

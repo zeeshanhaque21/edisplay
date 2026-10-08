@@ -42,8 +42,8 @@ Command:
 
 ```
 docker run --rm \
-  -v /Users/zeeshanhaque/x-tools:/root/x-tools \
-  -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro \
+  -v ~/x-tools:/root/x-tools \
+  -v ~/kindle-sdk:/root/kindle-sdk:ro \
   -v <worktree>/kindle:/kindle \
   edisplay-kindle-build:local \
   bash -lc 'cd /kindle/edisplay-kindle && meson setup --reconfigure \
@@ -60,8 +60,8 @@ Command:
 
 ```
 docker run --rm \
-  -v /Users/zeeshanhaque/x-tools:/root/x-tools \
-  -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro \
+  -v ~/x-tools:/root/x-tools \
+  -v ~/kindle-sdk:/root/kindle-sdk:ro \
   -v <worktree>/kindle:/kindle \
   edisplay-kindle-build:local \
   bash -lc 'cd /kindle/edisplay-kindle && bash /kindle/tests/run_scribe_smoke.sh /kindle/edisplay-kindle'

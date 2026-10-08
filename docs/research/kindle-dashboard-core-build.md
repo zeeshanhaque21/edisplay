@@ -1,7 +1,7 @@
 # Interactive Scribe core build report
 
 Branch: `feat/scribe-core`, based on `b5a0e60`.
-Worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
+Worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
 This documents the core worker's owned surface only: the durable dashboard store and the device-scoped interactive HTTP API.
 It is not evidence of a deployed product or a completed physical Kindle client.
 
@@ -37,7 +37,7 @@ Durable store (`server/internal/dashboard`):
 - 10-entry unique LRU of session names, updated only when a focus session starts.
 - Serialized mutations, atomic temp-file plus rename, and in-memory rollback when persistence fails.
 - Durable outbox queued before any sync attempt, with deterministic ids, acknowledged only after verified success.
-- Tracker state for SPAA, Edge and Lying keyed by tracker id and local calendar date, separate answers, pending unanswered dates, no inferred answers.
+- Tracker state for Alpha, Edge and Lying keyed by tracker id and local calendar date, separate answers, pending unanswered dates, no inferred answers.
 
 Config (`server/internal/config`):
 - Opt-in `interactive` block: `enabled`, `devices` allowlist, `climate_entity`, `calendars`, `focus_log_calendar`, `trackers`, `focus_minutes`, `break_minutes`, `tracker_check_ins`, `tracker_prompt_time`.
@@ -87,7 +87,7 @@ rtk proxy go test ./internal/api/ -run "ExpiryRecovery|TrackersCheckInPersists|T
 - `go test -race ./...`: all packages pass.
 - `TestTimerEndToEndHTTP` authenticates as the Scribe key, drives start/pause/resume/stop over real HTTP, confirms one ledger entry with the paused gap excluded, verifies the state file exists on disk, then reopens a fresh server over the same data dir and confirms the ledger survived the restart.
 - `TestExpiryRecoveryWithoutPolling` starts a timer, advances the injected clock past the deadline with no client reads, runs the reconcile path, and confirms `completed` with 1500 focused seconds.
-- `TestTrackersCheckInPersistsAcrossRestart` records one SPAA answer, confirms a duplicate does not count twice, restarts the server, and confirms the single answer survived.
+- `TestTrackersCheckInPersistsAcrossRestart` records one Alpha answer, confirms a duplicate does not count twice, restarts the server, and confirms the single answer survived.
 - `TestDashboardRequiresAllowlist` and `TestSetupRefusesInteractiveKey` prove unauthorized and non-allowlisted keys cannot reach `/api/dashboard` and that setup never leaks an interactive key.
 
 ## Limitations and blockers
@@ -95,10 +95,10 @@ rtk proxy go test ./internal/api/ -run "ExpiryRecovery|TrackersCheckInPersists|T
 - Calendar and thermostat are explicit unavailable states; no real provider is wired and no live HA or Google write was attempted. Provider wiring is the coordinator's follow-up.
 - Weather and picture are unavailable placeholders until real sources are configured.
 - Tracker check-ins are disabled by default and the counters report nil days; initial counts, prompt time and reset policy remain unconfirmed by the user and were not assumed.
-- A reconcile ticker runs only when `interactive.enabled` is true; the deployed moonscape container is not reconfigured here.
+- A reconcile ticker runs only when `interactive.enabled` is true; the deployed homeserver container is not reconfigured here.
 - No physical Kindle client, e-ink rendering or on-device keyboard path was exercised; that is the client worker's scope.
 - No commit was made to `dev`/`main`, no branch merged, no lease returned.
 
 ## Report location
 
-Canonical path: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-core-build.md`.
+Canonical path: `~/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-core-build.md`.
