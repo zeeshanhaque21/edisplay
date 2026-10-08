@@ -8,7 +8,7 @@ No live Google or Home Assistant call, no OAuth consent, no token, Bitwarden or 
 
 ## Reviewed artifacts
 
-Worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
+Worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
 Branch: `feat/scribe-integrations`.
 Hardening commit: `73921ea` "harden(integrations): paginate AccountIdentity, O_EXCL credential write".
 Baseline assessed by the prior independent review: `70cfbce`.

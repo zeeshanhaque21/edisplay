@@ -63,16 +63,16 @@ const allScopes = "https://www.googleapis.com/auth/calendar.events.owned " +
 func TestProvisionWritesVerifiedCalendarOnlyCredential(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "token.json")
-	seam := &fakeSeam{tok: tokWithScopes(allScopes), identity: "zhaque.mail@gmail.com"}
+	seam := &fakeSeam{tok: tokWithScopes(allScopes), identity: "you@example.com"}
 
-	tf, err := provision(context.Background(), seam, "auth-code", "zhaque.mail@gmail.com")
+	tf, err := provision(context.Background(), seam, "auth-code", "you@example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !seam.idCalled {
 		t.Fatal("identity seam was not used for account verification")
 	}
-	if tf.Account != "zhaque.mail@gmail.com" {
+	if tf.Account != "you@example.com" {
 		t.Fatalf("account = %q", tf.Account)
 	}
 	if len(tf.Scopes) != 4 {
@@ -95,7 +95,7 @@ func TestProvisionWritesVerifiedCalendarOnlyCredential(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.RefreshToken == "" || got.Account != "zhaque.mail@gmail.com" {
+	if got.RefreshToken == "" || got.Account != "you@example.com" {
 		t.Fatalf("persisted credential malformed: %+v", got)
 	}
 }
@@ -107,7 +107,7 @@ func TestProvisionFailsClosedWhenIdentityUnavailable(t *testing.T) {
 	out := filepath.Join(dir, "token.json")
 	seam := &fakeSeam{tok: tokWithScopes(allScopes), idErr: errors.New("no primary calendar")}
 
-	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+	if _, err := provision(context.Background(), seam, "code", "you@example.com"); err == nil {
 		t.Fatal("expected failure when identity seam errors")
 	}
 	if _, err := os.Stat(out); err == nil {
@@ -121,7 +121,7 @@ func TestProvisionRejectsWrongAccount(t *testing.T) {
 	out := filepath.Join(dir, "token.json")
 	seam := &fakeSeam{tok: tokWithScopes(allScopes), identity: "[[PSR2:pL9GxKuTIy]]"}
 
-	_, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com")
+	_, err := provision(context.Background(), seam, "code", "you@example.com")
 	if err == nil {
 		t.Fatal("expected wrong-account rejection")
 	}
@@ -135,9 +135,9 @@ func TestProvisionRejectsWrongAccount(t *testing.T) {
 func TestProvisionRejectsMissingGrantedScopes(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "token.json")
-	seam := &fakeSeam{tok: tokWithScopes(""), identity: "zhaque.mail@gmail.com"}
+	seam := &fakeSeam{tok: tokWithScopes(""), identity: "you@example.com"}
 
-	_, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com")
+	_, err := provision(context.Background(), seam, "code", "you@example.com")
 	if err == nil {
 		t.Fatal("expected failure when granted scopes are absent")
 	}
@@ -153,9 +153,9 @@ func TestProvisionRejectsInsufficientScopes(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "token.json")
 	// Only one of the four required scopes granted.
-	seam := &fakeSeam{tok: tokWithScopes("https://www.googleapis.com/auth/calendar.events.owned"), identity: "zhaque.mail@gmail.com"}
+	seam := &fakeSeam{tok: tokWithScopes("https://www.googleapis.com/auth/calendar.events.owned"), identity: "you@example.com"}
 
-	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+	if _, err := provision(context.Background(), seam, "code", "you@example.com"); err == nil {
 		t.Fatal("expected insufficient-scope rejection")
 	}
 	if _, statErr := os.Stat(out); statErr == nil {
@@ -171,8 +171,8 @@ func TestProvisionRejectsLegacyThreeGrant(t *testing.T) {
 	legacy := "https://www.googleapis.com/auth/calendar.events.owned " +
 		"https://www.googleapis.com/auth/calendar.calendarlist.readonly " +
 		"https://www.googleapis.com/auth/calendar.app.created"
-	seam := &fakeSeam{tok: tokWithScopes(legacy), identity: "zhaque.mail@gmail.com"}
-	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+	seam := &fakeSeam{tok: tokWithScopes(legacy), identity: "you@example.com"}
+	if _, err := provision(context.Background(), seam, "code", "you@example.com"); err == nil {
 		t.Fatal("expected rejection of the legacy three-scope grant")
 	}
 }
@@ -206,8 +206,8 @@ func TestProvisionRejectsMalformedScopes(t *testing.T) {
 	// A non-string scope extra means we cannot parse grants; fail closed.
 	tok := tokWithScopes("x")
 	tok = tok.WithExtra(map[string]any{"scope": 12345})
-	seam := &fakeSeam{tok: tok, identity: "zhaque.mail@gmail.com"}
-	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+	seam := &fakeSeam{tok: tok, identity: "you@example.com"}
+	if _, err := provision(context.Background(), seam, "code", "you@example.com"); err == nil {
 		t.Fatal("expected malformed-scope rejection")
 	}
 }
@@ -215,8 +215,8 @@ func TestProvisionRejectsMalformedScopes(t *testing.T) {
 func TestProvisionRejectsMissingRefreshToken(t *testing.T) {
 	tok := tokWithScopes(allScopes)
 	tok.RefreshToken = ""
-	seam := &fakeSeam{tok: tok, identity: "zhaque.mail@gmail.com"}
-	if _, err := provision(context.Background(), seam, "code", "zhaque.mail@gmail.com"); err == nil {
+	seam := &fakeSeam{tok: tok, identity: "you@example.com"}
+	if _, err := provision(context.Background(), seam, "code", "you@example.com"); err == nil {
 		t.Fatal("expected missing-refresh-token rejection")
 	}
 }
@@ -260,7 +260,7 @@ func TestWriteTokenRefusesExistingFile(t *testing.T) {
 	if err := os.WriteFile(out, sentinel, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "zhaque.mail@gmail.com"}
+	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "you@example.com"}
 	if err := writeToken(out, tf); err == nil {
 		t.Fatal("expected refusal to overwrite an existing token file")
 	}
@@ -307,7 +307,7 @@ func TestWriteTokenRefusesSymlink(t *testing.T) {
 func TestWriteTokenCreatesNewFile0600(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "token.json")
-	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "zhaque.mail@gmail.com"}
+	tf := tokenFile{AccessToken: "a", RefreshToken: "r", Scopes: []string{"s"}, Account: "you@example.com"}
 	if err := writeToken(out, tf); err != nil {
 		t.Fatal(err)
 	}

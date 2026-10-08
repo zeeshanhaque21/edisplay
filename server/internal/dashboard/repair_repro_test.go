@@ -307,19 +307,19 @@ func TestTrackerRejectsFutureAndUnparseableDates(t *testing.T) {
 	s := newTestStore(t, clk)
 	snap := s.Snapshot()
 	// Today (local 2026-01-02) is due and accepted.
-	if _, err := s.CheckIn("spaa", "2026-01-02", true, "a", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-01-02", true, "a", snap.Revision, true); err != nil {
 		t.Fatalf("due date rejected: %v", err)
 	}
 	// Yesterday is due and accepted.
-	if _, err := s.CheckIn("edge", "2026-01-01", false, "b", snap.Revision+1, true); err != nil {
+	if _, err := s.CheckIn("bravo", "2026-01-01", false, "b", snap.Revision+1, true); err != nil {
 		t.Fatalf("past date rejected: %v", err)
 	}
 	// Tomorrow must be rejected.
-	if _, err := s.CheckIn("spaa", "2026-01-03", true, "c", snap.Revision+2, true); !errors.Is(err, ErrInvalid) {
+	if _, err := s.CheckIn("alpha", "2026-01-03", true, "c", snap.Revision+2, true); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("future date err = %v, want invalid", err)
 	}
 	// Malformed date must be rejected.
-	if _, err := s.CheckIn("spaa", "2026-13-40", true, "d", snap.Revision+2, true); !errors.Is(err, ErrInvalid) {
+	if _, err := s.CheckIn("alpha", "2026-13-40", true, "d", snap.Revision+2, true); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("bad date err = %v, want invalid", err)
 	}
 }
@@ -330,7 +330,7 @@ func TestMarkPendingDatesSkipsFutureAndAnswered(t *testing.T) {
 	clk := &fakeClock{t: time.Date(2026, 1, 2, 20, 0, 0, 0, time.UTC)}
 	s := newTestStore(t, clk)
 	snap := s.Snapshot()
-	if _, err := s.CheckIn("spaa", "2026-01-01", true, "a", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-01-01", true, "a", snap.Revision, true); err != nil {
 		t.Fatal(err)
 	}
 	// Future date, an answered past date, and a real due date.
@@ -340,7 +340,7 @@ func TestMarkPendingDatesSkipsFutureAndAnswered(t *testing.T) {
 	snap = s.Snapshot()
 	var due []string
 	for _, tr := range snap.Trackers.Items {
-		if tr.ID == "spaa" {
+		if tr.ID == "alpha" {
 			due = tr.DueDates
 		}
 	}
@@ -365,10 +365,10 @@ func TestTrackerDSTBoundaryUsesContractZone(t *testing.T) {
 	s := newTestStore(t, clk)
 	snap := s.Snapshot()
 	// Local date is 2026-03-07, so March 8 is still future and must be rejected.
-	if _, err := s.CheckIn("spaa", "2026-03-08", true, "a", snap.Revision, true); !errors.Is(err, ErrInvalid) {
+	if _, err := s.CheckIn("alpha", "2026-03-08", true, "a", snap.Revision, true); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("future local date err = %v, want invalid", err)
 	}
-	if _, err := s.CheckIn("spaa", "2026-03-07", true, "b", snap.Revision, true); err != nil {
+	if _, err := s.CheckIn("alpha", "2026-03-07", true, "b", snap.Revision, true); err != nil {
 		t.Fatalf("due local date rejected: %v", err)
 	}
 }

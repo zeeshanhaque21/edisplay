@@ -27,7 +27,7 @@ def approved_design(templates, dots):
     source['widgets'].sort(key=lambda widget: widget['zIndex'])
     source = move['relocate'](style['style'](source, templates))
     # Explicit user edits preserved in the approved design, not guessed defaults.
-    source['widgets'] = [w for w in source['widgets'] if w['config'].get('text') != 'WEATHER / CHATSWORTH']
+    source['widgets'] = [w for w in source['widgets'] if w['config'].get('text') != 'WEATHER / SPRINGFIELD']
     weather = next(w for w in source['widgets'] if w['templateId'] == templates['weather'])
     weather.update(x=74, y=266, width=331, height=244)
     frame = next(w for w in source['widgets'] if (w['x'], w['y'], w['width'], w['height']) == (100, 300, 610, 210))

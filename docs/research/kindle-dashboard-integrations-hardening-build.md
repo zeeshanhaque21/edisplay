@@ -4,7 +4,7 @@ Status: both Low hardening notes are repaired and locally committed for the stan
 Fresh focused verification follows; this is not permission to provision, wire the coordinator, or deploy.
 No live OAuth consent, no real Google or Home Assistant call, no token, Bitwarden, or hass read, and no SSH, device, or preview action was performed.
 
-Branch: `feat/scribe-integrations` in worktree `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
+Branch: `feat/scribe-integrations` in worktree `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
 Baseline: `70cfbce` (independently PASS).
 Hardening commit: `73921ea` "harden(integrations): paginate AccountIdentity, O_EXCL credential write".
 Source review: `docs/research/kindle-dashboard-integrations-repair-review.md` (unchanged), Low notes "AccountIdentity does not paginate the calendarList" and "writeToken relies on the caller's overwrite guard for mode enforcement".

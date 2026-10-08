@@ -4,9 +4,9 @@ Repair build: coder agent, resumed after the independent core review.
 Date: 2026-10-06.
 Branch: `feat/scribe-core`.
 Repair commit: `522b9e5` (on top of `817c269`, `18364f5`, `b48cbc0`).
-Repair worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
+Repair worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
 Reviewed artifact: `817c269` per `docs/research/kindle-dashboard-core-review.md` (preserved verbatim).
-Report path: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-core-repair-build.md`.
+Report path: `~/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-core-repair-build.md`.
 
 Scope of this report: the core only (`server/internal/dashboard/`, `server/internal/api/`, `server/internal/config/`, `server/internal/device/`, `server/cmd/edisplayd/`, `server/config.example.yaml`).
 Not in scope: real calendar/thermostat provider implementations (integration worker) and the Kindle client lane.

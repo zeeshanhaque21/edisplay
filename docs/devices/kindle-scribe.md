@@ -36,6 +36,11 @@ On macOS, run Meson inside Docker because the cross-compiler is Linux x86-64. Th
 
 Launch `bin/edisplay-kindle` from a Kindle scriptlet or KUAL Next action. Copy `config.ini.example` to `config.ini` if you prefer file configuration; the app can also create it from Settings.
 
+## Deploying the dashboard
+
+`ops/scribe-beta/deploy.py` builds and installs everything from your `.env`: the beta server on the server host, the Kindle client, the KUAL entries and the home-screen tile.
+See [`ops/scribe-beta/README.md`](../../ops/scribe-beta/README.md) for the steps.
+
 ## Interaction
 
 - `Refresh` and `Next` fetch the next playlist item.

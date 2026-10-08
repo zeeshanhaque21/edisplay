@@ -30,7 +30,7 @@ func TestReadCachesAndServesStale(t *testing.T) {
 	srv := fake(t, &calls, &fail)
 	defer srv.Close()
 	now := time.Date(2026, 10, 6, 12, 0, 0, 0, time.UTC)
-	c, err := New(Options{Latitude: 34.25, Longitude: -118.6, Label: "Chatsworth", BaseURL: srv.URL, Now: func() time.Time { return now }})
+	c, err := New(Options{Latitude: 40.71, Longitude: -74.0, Label: "Springfield", BaseURL: srv.URL, Now: func() time.Time { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestReadCachesAndServesStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := v.(Reading)
-	if r.Status != "ok" || r.Temperature != 71.6 || r.Location != "Chatsworth" || r.Condition != "Partly cloudy" || r.High != 80.1 || r.Low != 58.2 {
+	if r.Status != "ok" || r.Temperature != 71.6 || r.Location != "Springfield" || r.Condition != "Partly cloudy" || r.High != 80.1 || r.Low != 58.2 {
 		t.Fatalf("bad reading: %+v", r)
 	}
 	now = now.Add(5 * time.Minute)

@@ -74,8 +74,8 @@ var _ CalendarProvider = (*fakeProvider)(nil)
 var _ ThermostatProvider = (*fakeProvider)(nil)
 
 // setupPrompt reuses the shared interactive harness (which serves the Scribe
-// device key "scribe-key-123456" with allowlisted calendars primary, layla and
-// akkasuddin) and injects fp, which may be nil to exercise honest unavailable.
+// device key "scribe-key-123456" with allowlisted calendars primary, partner and
+// family) and injects fp, which may be nil to exercise honest unavailable.
 func setupPrompt(t *testing.T, fp *fakeProvider) *ienv {
 	t.Helper()
 	e := setupInteractive(t)
@@ -100,7 +100,7 @@ func TestProviderRoutesRequireDeviceKey(t *testing.T) {
 }
 
 func TestProviderRoutesRejectDisallowedCalendar(t *testing.T) {
-	fp := &fakeProvider{forbiddenCal: map[string]bool{"layla": true}}
+	fp := &fakeProvider{forbiddenCal: map[string]bool{"partner": true}}
 	e := setupPrompt(t, fp)
 	// A calendar off the allowlist: 403 before any provider call.
 	if code, _ := e.req(t, "POST", "/api/dashboard/calendar/events", "scribe-key-123456",
@@ -112,7 +112,7 @@ func TestProviderRoutesRejectDisallowedCalendar(t *testing.T) {
 	}
 	// Allowed on the list but provider-level forbidden (role=reader): 403.
 	if code, _ := e.req(t, "POST", "/api/dashboard/calendar/events", "scribe-key-123456",
-		`{"calendar_id":"layla","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","request_id":"dis-2"}`); code != 403 {
+		`{"calendar_id":"partner","name":"X","start":"2026-01-03T10:00:00Z","end":"2026-01-03T11:00:00Z","request_id":"dis-2"}`); code != 403 {
 		t.Fatalf("provider-forbidden calendar = %d, want 403", code)
 	}
 }
@@ -192,14 +192,14 @@ func (f fakeWeather) Read(context.Context) (any, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
-	return map[string]any{"status": dashboard.StatusOK, "location": "Chatsworth", "temperature": 72.0, "unit": "F"}, nil
+	return map[string]any{"status": dashboard.StatusOK, "location": "Springfield", "temperature": 72.0, "unit": "F"}, nil
 }
 
 func TestDashboardWeatherProvider(t *testing.T) {
 	e := setupPrompt(t, nil)
 	e.api.SetWeather(fakeWeather{})
 	_, dash := e.req(t, "GET", "/api/dashboard", "scribe-key-123456", "")
-	if sec, _ := dash["weather"].(map[string]any); sec == nil || sec["status"] != dashboard.StatusOK || sec["location"] != "Chatsworth" {
+	if sec, _ := dash["weather"].(map[string]any); sec == nil || sec["status"] != dashboard.StatusOK || sec["location"] != "Springfield" {
 		t.Fatalf("live weather = %v", dash["weather"])
 	}
 	e.api.SetWeather(fakeWeather{err: errors.New("down")})

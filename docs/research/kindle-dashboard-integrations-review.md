@@ -8,7 +8,7 @@ OAuth provisioning remains blocked until M1 and M2 are repaired and reviewed.
 
 ## Scope and method
 
-Worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
+Worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/3/edisplay`.
 Branch: `feat/scribe-integrations`.
 Reviewed commit: `03f73041f2b6d95496c24fbb784a20e8e554e4a9`.
 Reviewer session: `ses_eecea04efffeFeQQ9LsAsTa5ZH`.
@@ -51,7 +51,7 @@ This is a genuine mock end-to-end deliverable, not live Google, HA or physical K
 
 ## Coordinator mapping gates
 
-1. The provider lists all visible calendars; the core must filter to `primary`, `layla.ghaznavi@gmail.com` and `akkasuddin@gmail.com` before exposing data or allowing actions.
+1. The provider lists all visible calendars; the core must filter to `primary`, `partner@example.com` and `family@example.com` before exposing data or allowing actions.
 2. `Event.Writable` is not populated by `toEvent`; the coordinator must derive permission from `AccessRoleOf(...).CanWrite()` rather than trusting that field or client input.
 3. Provider create/update/delete do not independently re-check the access role; the core must gate each write using the configured allowlist and fresh server-side role information.
 4. Ordinary-event request-ID replay protection is a durable core responsibility; the provider itself is stateless except for deterministic Focus Log behavior.

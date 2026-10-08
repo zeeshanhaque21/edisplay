@@ -1,9 +1,9 @@
-# Server config for moonscape. deploy.sh installs it once and never overwrites it, so edit freely.
-# Secrets come from .env next to this file (see ${...}), not from here.
+# Server config for the generic container. deploy.sh installs it once and never overwrites it, so edit freely.
+# Values come from the .env next to this file (see ${...}); deploy.sh creates that .env from your local .env.
 listen: ":8080"
-base_url: "http://192.168.68.119:8096"   # the address devices use; the container port is published as 8096
+base_url: "${EDISPLAY_BASE_URL}"   # the address devices use; the container port is published as EDISPLAY_PORT
 data_dir: /data
-timezone: America/Los_Angeles
+timezone: ${TIMEZONE}
 admin_token: ${EDISPLAY_ADMIN_TOKEN}
 auto_register: true
 default_profile: og
@@ -14,13 +14,13 @@ homeassistant:
   # To connect: put a long-lived ADMIN token in .env as HA_TOKEN, then comment out demo and
   # uncomment url and token, then `docker compose restart`.
   demo: true
-  # url: http://192.168.68.112:8123
+  # url: http://192.168.1.12:8123
   # token: ${HA_TOKEN}
   publish_telemetry: true
 
 devices:
   - id: wemos
-    mac: "E8:DB:84:92:F7:46"
+    mac: "AA:BB:CC:DD:EE:01"
     profile: weact29
     refresh: 900
     playlist: [home, energy]

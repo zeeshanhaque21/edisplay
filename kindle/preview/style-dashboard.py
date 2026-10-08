@@ -34,8 +34,8 @@ def style(saved, templates):
         assert len(widgets) == 140, 'Unexpected design; do not reconstruct over user edits.'
         weather = [dict(templateId=templates['weather'], x=1077, y=58, width=297,
                         height=209, zIndex=140, rotation=0, config=dict(
-                            location='Chatsworth, United States', latitude=34.25723,
-                            longitude=-118.6012, units='imperial', showIcon=True,
+                            location='Springfield, United States', latitude=40.71283,
+                            longitude=-74.0060, units='imperial', showIcon=True,
                             showTemperature=True, showCondition=True,
                             showHumidity=True, fontSize=32))]
         pictures = [dict(templateId=templates['image'], x=1977, y=1482, width=423,
@@ -63,13 +63,13 @@ def style(saved, templates):
             borderColor='#AAAAAA', borderWidth=border), 0)
 
     rect(100, 1298, 970, 210, '#F7F7F7')
-    text('WEATHER / CHATSWORTH', 124, 1306, 920, 26, True)
+    text('WEATHER / SPRINGFIELD', 124, 1306, 920, 26, True)
     text('PICTURE', 1430, 1298, 970, 26, True)
     rect(1430, 1352, 970, 348)
     text('Upload an image or paste its URL', 1454, 1646, 900, 24)
     text('DAILY TRACKERS', 100, 1520, 550, 26, True)
     text('Separate end-of-day check-ins', 100, 1558, 970, 24)
-    for i, name in enumerate(('SPAA', 'Edge', 'Lying')):
+    for i, name in enumerate(('Alpha', 'Bravo', 'Charlie')):
         x = 100 + i * 332
         rect(x, 1604, 306, 96)
         text(f'{name}: X days', x + 18, 1612, 270, 30, True)

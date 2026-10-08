@@ -17,17 +17,17 @@ The user authorized incremental delivery without waiting indefinitely for graysc
 
 ## Google access evidence
 
-Authorization and three real event-list read requests passed on moonscape.
-Selected calendar IDs are `zhaque.mail@gmail.com`, `layla.ghaznavi@gmail.com` and `akkasuddin@gmail.com`.
+Authorization and three real event-list read requests passed on homeserver.
+Selected calendar IDs are `you@example.com`, `partner@example.com` and `family@example.com`.
 The authorized credential includes the additional `calendar.events.readonly` grant as well as owned-event, Calendar List read and app-created-calendar grants.
-Credentials are server-owned, mode 0600, under `/home/moonscape/docker/edisplay/oauth-20261006-1/`.
+Credentials are server-owned, mode 0600, under `/home/pi/docker/edisplay/oauth-20261006-1/`.
 The Kindle receives only a device-scoped key, never the OAuth client, refresh token or shared server-admin credential.
 Detailed receipts are in `docs/research/kindle-dashboard-calendar-authorization.md`.
 
 ## Minimal adversarial end-to-end gate
 
 1. Run one actual native client pointer-driven sample against the actual authenticated server and fake Google transport before broad tests.
-2. Verify primary, Layla and Akkasuddin reads, event detail text, timezone/date bounds and honest unavailable/error states.
+2. Verify primary, Partner and Family reads, event detail text, timezone/date bounds and honest unavailable/error states.
 3. Enter a focus name through the on-screen keyboard, change duration, start, pause, resume and finish a session.
 4. Prove focused intervals exclude pauses, persist across client closure and server restart, and expire without requiring client polling or automatically starting another phase.
 5. Exercise lost responses, concurrent retries, changed-body/changed-calendar reuse and missing request IDs through HTTP; prove no duplicate external mutation or false success.
@@ -43,7 +43,7 @@ Nest, unconfirmed trackers, weather and picture work are not reasons to delay th
 
 ## Deployment preservation
 
-The existing edisplay container still publishes port 8096 and binds `/home/moonscape/docker/edisplay/data` plus `/home/moonscape/docker/edisplay/config.yaml`.
+The existing edisplay container still publishes port 8096 and binds `/home/pi/docker/edisplay/data` plus `/home/pi/docker/edisplay/config.yaml`.
 Leave that service and its Wemos configuration untouched while preparing an isolated beta with separate state and a device-scoped credential.
 Port 8098 was occupied during the readiness probe; do not assume it belongs to this task or stop it.
 Port 8099 was available during the probe and must be rechecked immediately before use.

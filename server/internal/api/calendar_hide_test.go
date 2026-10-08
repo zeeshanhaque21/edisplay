@@ -11,16 +11,16 @@ import (
 )
 
 var threeCalendars = []CalendarMetaView{
-	{ID: "primary", Name: "Zeeshan", Writable: true},
-	{ID: "layla", Name: "Layla", Writable: true},
-	{ID: "akkasuddin", Name: "Akkasuddin", Writable: false},
+	{ID: "primary", Name: "Owner", Writable: true},
+	{ID: "partner", Name: "Partner", Writable: true},
+	{ID: "family", Name: "Family", Writable: false},
 }
 
 func hideEvents() []CalendarEventView {
 	return []CalendarEventView{
 		{ID: "e1", CalendarID: "primary", Name: "Mine"},
-		{ID: "e2", CalendarID: "layla", Name: "Hers"},
-		{ID: "e3", CalendarID: "akkasuddin", Name: "His"},
+		{ID: "e2", CalendarID: "partner", Name: "Hers"},
+		{ID: "e3", CalendarID: "family", Name: "His"},
 	}
 }
 
@@ -72,11 +72,11 @@ func TestHiddenCalendarsFilteredForPlainProvider(t *testing.T) {
 	if got := strings.Join(eventNames(t, all), ","); got != "Mine,Hers,His" {
 		t.Fatalf("no hide: %s", got)
 	}
-	_, hid := e.req(t, "GET", "/api/dashboard?hide=layla", "scribe-key-123456", "")
+	_, hid := e.req(t, "GET", "/api/dashboard?hide=partner", "scribe-key-123456", "")
 	if got := strings.Join(eventNames(t, hid), ","); got != "Mine,His" {
-		t.Fatalf("hide=layla: %s", got)
+		t.Fatalf("hide=partner: %s", got)
 	}
-	_, none := e.req(t, "GET", "/api/dashboard?hide=primary,layla,akkasuddin", "scribe-key-123456", "")
+	_, none := e.req(t, "GET", "/api/dashboard?hide=primary,partner,family", "scribe-key-123456", "")
 	if got := eventNames(t, none); len(got) != 0 {
 		t.Fatalf("hiding every calendar must leave no events, got %v", got)
 	}
@@ -97,14 +97,14 @@ func TestHiddenCalendarsPassedToFilterProvider(t *testing.T) {
 		t.Fatalf("no hide: %s", got)
 	}
 
-	_, hid := e.req(t, "GET", "/api/dashboard?hide=layla,akkasuddin", "scribe-key-123456", "")
-	if fp.filtered != 1 || !fp.seenHidden["layla"] || !fp.seenHidden["akkasuddin"] || fp.seenHidden["primary"] {
+	_, hid := e.req(t, "GET", "/api/dashboard?hide=partner,family", "scribe-key-123456", "")
+	if fp.filtered != 1 || !fp.seenHidden["partner"] || !fp.seenHidden["family"] || fp.seenHidden["primary"] {
 		t.Fatalf("provider saw hidden=%v after %d calls", fp.seenHidden, fp.filtered)
 	}
 	if got := strings.Join(eventNames(t, hid), ","); got != "Mine" {
 		t.Fatalf("hide two: %s", got)
 	}
-	if got := calendarIDs(t, hid); got != "primary,layla,akkasuddin" {
+	if got := calendarIDs(t, hid); got != "primary,partner,family" {
 		t.Fatalf("every calendar must stay listed, got %s", got)
 	}
 }

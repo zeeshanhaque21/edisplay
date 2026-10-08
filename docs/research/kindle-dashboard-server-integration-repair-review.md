@@ -5,7 +5,7 @@ Independent critic review of the repaired combined server, not the builder.
 Scope: combined server repairs only (F1-F5 of the original
 `docs/research/kindle-dashboard-server-integration-review.md`).
 Reviewed commit `57027fd` on `feat/scribe-dashboard` in the assigned tree
-`/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`.
+`~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/1/edisplay`.
 Rejected baseline `ad2d9be`. Repair commits `544b26c`, `e38b864`, `3913e84`, `57027fd`.
 Read-only on tracked source; one bounded untracked probe written and deleted in the assigned tree.
 No fix, commit, merge, push, lease action, or deploy. The client slot-4 work was not touched or inspected.

@@ -787,7 +787,7 @@ std::string minutesLabel(int minutes) {
 
 // ---------------------------------------------------------------------------
 // Raised-button rendering. GTK2 has no CSS, so each button is a GtkEventBox
-// containing a two-tone frame: outer shadow offset gives the raised edge.
+// containing a two-tone frame: outer shadow offset gives the raised bravo.
 // ---------------------------------------------------------------------------
 
 void keepBg(GtkWidget* widget);
@@ -2709,7 +2709,7 @@ class ScribeApp {
     }
     placeText(page_, "DAILY TRACKERS", 750, 304, 970, 38, 26, true);
     placeText(page_, "Tap a counter to reset it", 750, 344, 970, 34, 24);
-    const char* trackerNames[] = {"SPAA", "Edge", "Lying"};
+    const char* trackerNames[] = {"Tracker 1", "Tracker 2", "Tracker 3"};
     for (int i = 0; i < 3; ++i) {
       decor->rect(kTrackerX[i], kTrackerY, kTrackerW, kTrackerH, -1, 170, 1);
       const bool counted = state_.trackersConfigured && i < static_cast<int>(state_.trackers.size()) &&

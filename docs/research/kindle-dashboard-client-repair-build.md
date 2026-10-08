@@ -31,8 +31,8 @@ The snap-based copy has been demoted to an optional diagnostic and is never the 
 
 ## Evidence: what actually ran
 
-- Container `edisplay-kindle-build:local`, cross toolchain in `/Users/zeeshanhaque/x-tools`, SDK at `/Users/zeeshanhaque/kindle-sdk`.
-- Command: `docker run --rm -v <wt>/kindle:/kindle -v /Users/zeeshanhaque/x-tools:/root/x-tools -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro edisplay-kindle-build:local bash -lc 'bash /kindle/tests/run_scribe_smoke.sh /kindle/edisplay-kindle'`.
+- Container `edisplay-kindle-build:local`, cross toolchain in `~/x-tools`, SDK at `~/kindle-sdk`.
+- Command: `docker run --rm -v <wt>/kindle:/kindle -v ~/x-tools:/root/x-tools -v ~/kindle-sdk:/root/kindle-sdk:ro edisplay-kindle-build:local bash -lc 'bash /kindle/tests/run_scribe_smoke.sh /kindle/edisplay-kindle'`.
 - Xvfb at 2480x1860x24, `TZ=America/Los_Angeles`.
 - Steps 1 to 6: ARM cross-build, fixture API, x86 UI build, Xvfb UI run, native-palette gate, fixture callback assertions, ASan lifetime regression.
 

@@ -267,8 +267,8 @@ func newTestClient(t *testing.T, f *fakeGoogle) *Client {
 func TestListCalendarsReportsWritable(t *testing.T) {
 	f := newFakeGoogle()
 	f.addCalendar("primary", "Primary", "owner", "")
-	f.addCalendar("layla", "Layla", "owner", "")
-	f.addCalendar("rgtFPFFo7J", "Akkasuddin", "writer", "")
+	f.addCalendar("partner", "Partner", "owner", "")
+	f.addCalendar("rgtFPFFo7J", "Family", "writer", "")
 	f.addCalendar("holidays", "Holidays", "reader", "")
 	c := newTestClient(t, f)
 	cals, err := c.ListCalendars(context.Background())
@@ -279,7 +279,7 @@ func TestListCalendarsReportsWritable(t *testing.T) {
 	for _, cal := range cals {
 		got[cal.ID] = cal.Writable
 	}
-	if !got["primary"] || !got["layla"] || !got["rgtFPFFo7J"] {
+	if !got["primary"] || !got["partner"] || !got["rgtFPFFo7J"] {
 		t.Fatalf("expected owner/writer writable, got %+v", got)
 	}
 	if got["holidays"] {

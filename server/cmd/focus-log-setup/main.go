@@ -112,7 +112,7 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	const account = "zhaque.mail@gmail.com"
+	const account = "you@example.com"
 	cal, err := scribe.LoadCalendarCredentials(ctx, scribe.CredentialOptions{
 		Path: *tokenPath, ClientID: client.ID, ClientSecret: client.Secret,
 		ExpectedAccount: account,

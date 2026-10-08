@@ -9,7 +9,7 @@ It is explicitly required to test actual native pointer input through the real a
 
 ## Operator-owned files
 
-- `ops/scribe-beta/config.yaml` binds only `192.168.68.119:8099` and uses a separate data directory.
+- `ops/scribe-beta/config.yaml` binds only `192.168.1.10:8099` and uses a separate data directory.
 - The template allows one explicit interactive device, disables public auto-registration, selects the three verified Google calendar IDs and uses America/Los_Angeles.
 - Home Assistant demo data and telemetry are disabled; no climate entity or unconfirmed tracker controls are configured.
 - `ops/scribe-beta/prepare-env.py` loads the protected OAuth client only inside the server-side operator process and never reports its contents.
@@ -26,7 +26,7 @@ No live Calendar write or Kindle package modification occurred.
 
 ## Device reachability
 
-The new read-only `uname -m` attempt again timed out reaching `192.168.68.133:2222`.
+The new read-only `uname -m` attempt again timed out reaching `192.168.1.20:2222`.
 Earlier empty-password access succeeded; the current issue is reachability rather than a proven authentication change.
 Installation and physical validation still require the Scribe to be awake with Wi-Fi and the SSH service reachable.
 The user has already been asked to keep it awake for the installation phase.

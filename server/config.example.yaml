@@ -40,9 +40,9 @@ homeassistant:
 #   # account/calendar ids verified at authorization; a nickname here would be
 #   # rejected as "not allowed" because it is not a calendar id.
 #   calendars:
-#     - zhaque.mail@gmail.com     # Primary   (owner)
-#     - layla.ghaznavi@gmail.com     # Layla     (owner)
-#     - akkasuddin@gmail.com     # Akkasuddin (owner)
+#     - you@example.com     # Primary   (owner)
+#     - partner@example.com     # Partner     (owner)
+#     - family@example.com     # Family (owner)
 #   focus_log_calendar: ""            # dedicated Focus Log calendar id, once provisioned
 #   # Calendar credential (server-owned, read once at startup). Leave unset to keep
 #   # the calendar section an explicit unavailable state. The token file is
@@ -66,9 +66,9 @@ homeassistant:
 #   tracker_check_ins: false          # leave false until counts/prompt are confirmed
 #   tracker_prompt_time: ""           # local HH:MM; required if tracker_check_ins is true
 #   trackers:
-#     - {id: spaa, name: SPAA}        # initial_days is unset until the user confirms it
-#     - {id: edge, name: Edge}
-#     - {id: lying, name: Lying}
+#     - {id: alpha, name: Alpha}        # initial_days is unset until the user confirms it
+#     - {id: bravo, name: Bravo}
+#     - {id: charlie, name: Charlie}
 
 # Panels beyond the built-ins (weact29, og, nook, scribe). levels: 2 or 16. raw: also offer the packed
 # 1-bit frame that the ESP firmware streams straight into the panel.

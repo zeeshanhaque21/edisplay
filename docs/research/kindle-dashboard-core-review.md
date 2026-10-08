@@ -3,7 +3,7 @@
 Reviewer: independent critic subagent.
 Date: 2026-10-06.
 Reviewed artifact: branch `feat/scribe-core`, HEAD `817c269a74709e8ef490657cf9e860010c0b44cd` (commits `b48cbc0`, `18364f5`, `817c269`).
-Read-only worktree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
+Read-only worktree: `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/2/edisplay`.
 Baseline contract read: `docs/plans/kindle-dashboard-build-contract.md`, `docs/plans/kindle-dashboard-requirements.md`, `docs/plans/kindle-dashboard-implementation.md`, `docs/plans/kindle-dashboard-design.json`.
 Builder report read: `docs/research/kindle-dashboard-core-build.md`.
 Scope judged: core only (`server/internal/dashboard/`, `server/internal/api/`, `server/internal/config/`, `server/internal/device/`, `server/cmd/edisplayd/`, `server/config.example.yaml`).
@@ -96,7 +96,7 @@ Runnable probe:
 TestProbeFutureDateCheckIn: future check-in err=<nil>
 ```
 
-`CheckIn("spaa", "2099-12-31", true, ...)` succeeds.
+`CheckIn("alpha", "2099-12-31", true, ...)` succeeds.
 Nothing constrains the answer date to the tracker's pending set, the prompt window, or a bounded recency, so a client can post an arbitrary far-future or far-past date and it becomes a durable answer and consumes a revision.
 The rubric calls for separate explicit answered/pending/due dates; accepting unconstrained dates lets the client manufacture answered dates that were never due.
 

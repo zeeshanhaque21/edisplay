@@ -29,7 +29,7 @@ func pagingGoogle(t *testing.T) *httptest.Server {
 			resp.NextPageToken = "page-2"
 		case "page-2":
 			resp.Items = append(resp.Items,
-				wireCalendarListEntry{ID: "zhaque.mail@gmail.com", Summary: "Me", AccessRole: "owner", Primary: true},
+				wireCalendarListEntry{ID: "you@example.com", Summary: "Me", AccessRole: "owner", Primary: true},
 			)
 		default:
 			http.Error(w, `{"error":{"code":400}}`, http.StatusBadRequest)
@@ -54,7 +54,7 @@ func TestAccountIdentityFindsPrimaryOnLaterPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected identity from page 2, got error: %v", err)
 	}
-	if got != "zhaque.mail@gmail.com" {
+	if got != "you@example.com" {
 		t.Fatalf("identity = %q, want account id", got)
 	}
 }

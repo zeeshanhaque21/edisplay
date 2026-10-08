@@ -1,6 +1,6 @@
 # Kindle read-only SSH inspection
 
-The user supplied `ssh root@192.168.68.133 -p 2222` and clarified that no password is set.
+The user supplied `ssh root@192.168.1.20 -p 2222` and clarified that no password is set.
 Key-only BatchMode authentication failed; sending a single empty password through a bounded PTY session succeeded.
 This is not evidence that an SSH key is required.
 No password guessing, credential acquisition, package installation, process restart or UI interaction occurred.

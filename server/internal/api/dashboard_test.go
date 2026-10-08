@@ -28,14 +28,14 @@ interactive:
   devices: [scribe]
   timezone: America/Los_Angeles
   climate_entity: climate.thermostat
-  calendars: [primary, layla, akkasuddin]
+  calendars: [primary, partner, family]
   focus_minutes: 25
   break_minutes: 5
   max_session_minutes: 25 # the pre-overtime tests expect a session to end at its planned length
   trackers:
-    - {id: spaa, name: SPAA}
-    - {id: edge, name: Edge}
-    - {id: lying, name: Lying}
+    - {id: alpha, name: Alpha}
+    - {id: bravo, name: Bravo}
+    - {id: charlie, name: Charlie}
 devices:
   - id: scribe
     mac: "AA:BB:CC:DD:EE:10"
@@ -266,7 +266,7 @@ func TestTrackerCheckInDisabledByDefault(t *testing.T) {
 	key := "scribe-key-123456"
 	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
 	rev := int64(snap["revision"].(float64))
-	body := fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"spaa","date":"2026-01-02","on_track":true}`, rev)
+	body := fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"alpha","date":"2026-01-02","on_track":true}`, rev)
 	code, out := e.req(t, "POST", "/api/dashboard/trackers/check-in", key, body)
 	if code != http.StatusBadRequest {
 		t.Fatalf("disabled check-in = %d, want 400 (%v)", code, out)
@@ -382,14 +382,14 @@ func TestTrackersCheckInPersistsAcrossRestart(t *testing.T) {
 
 	_, snap := e.req(t, "GET", "/api/dashboard", key, "")
 	rev := int64(snap["revision"].(float64))
-	body := fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"spaa","date":"2026-01-02","on_track":true}`, rev)
+	body := fmt.Sprintf(`{"request_id":"c1","revision":%d,"tracker_id":"alpha","date":"2026-01-02","on_track":true}`, rev)
 	if code, out := e.req(t, "POST", "/api/dashboard/trackers/check-in", key, body); code != 200 {
 		t.Fatalf("check-in = %d %v", code, out)
 	}
 	// Duplicate must not count twice.
 	snap2 := mustDashboard(t, e, key)
 	rev = int64(snap2["revision"].(float64))
-	dup := fmt.Sprintf(`{"request_id":"c2","revision":%d,"tracker_id":"spaa","date":"2026-01-02","on_track":false}`, rev)
+	dup := fmt.Sprintf(`{"request_id":"c2","revision":%d,"tracker_id":"alpha","date":"2026-01-02","on_track":false}`, rev)
 	e.req(t, "POST", "/api/dashboard/trackers/check-in", key, dup)
 
 	// Restart: a fresh server over the same data dir must recover the answer.
@@ -400,16 +400,16 @@ func TestTrackersCheckInPersistsAcrossRestart(t *testing.T) {
 	e2 := &ienv{srv: srv2, api: a2, dataDir: dir}
 	snap3 := mustDashboard(t, e2, key)
 	items := snap3["trackers"].(map[string]any)["items"].([]any)
-	var spaa map[string]any
+	var alpha map[string]any
 	for _, it := range items {
 		m := it.(map[string]any)
-		if m["id"] == "spaa" {
-			spaa = m
+		if m["id"] == "alpha" {
+			alpha = m
 		}
 	}
-	answers := spaa["answers"].([]any)
+	answers := alpha["answers"].([]any)
 	if len(answers) != 1 || answers[0].(map[string]any)["on_track"] != true {
-		t.Fatalf("spaa answers after restart = %v", answers)
+		t.Fatalf("alpha answers after restart = %v", answers)
 	}
 }
 
@@ -425,9 +425,9 @@ interactive:
   climate_entity: climate.thermostat
   calendars: [primary]
   trackers:
-    - {id: spaa, name: SPAA}
-    - {id: edge, name: Edge}
-    - {id: lying, name: Lying}
+    - {id: alpha, name: Alpha}
+    - {id: bravo, name: Bravo}
+    - {id: charlie, name: Charlie}
 devices:
   - id: scribe
     api_key: scribe-key-123456

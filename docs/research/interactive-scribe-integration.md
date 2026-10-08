@@ -40,8 +40,8 @@ Sources verified with Obscura:
 ## Google Calendar
 
 The requested account's calendar metadata can be listed successfully through the Mac's existing `gws-axi` authentication.
-The primary, Layla and Akkasuddin calendars all report owner access.
-That does not prove a correctly scoped OAuth credential is provisioned on moonscape.
+The primary, Partner and Family calendars all report owner access.
+That does not prove a correctly scoped OAuth credential is provisioned on homeserver.
 Do not copy the existing broad Google token store to the server.
 
 `events.list` with `singleEvents=true` returns individual recurring instances rather than their parent series.
@@ -212,7 +212,7 @@ The latest verification render was 71,377 bytes; size varies slightly as the liv
 ## Weather, picture and daily tracker styling
 
 The user added Weather and Static Image widgets to screen 4 and requested aesthetic integration.
-The weather selection was Chatsworth, United States, coordinates 34.25723/-118.6012, Fahrenheit, icon/temperature/condition/humidity enabled.
+The weather selection was Springfield, United States, coordinates 40.7128/-74.0060, Fahrenheit, icon/temperature/condition/humidity enabled.
 The picture URL was empty and its fit mode was contain; no user image has yet been selected or validated.
 The user's additions were unsaved because the designer assigned z-index 140 and 141 while `CreateWidgetDto` rejected anything over 100.
 Reproduced this through the real designer Save flow and captured the exact validation response and added-widget configuration.
@@ -228,7 +228,7 @@ Backed up the original persisted screen database as `kindle/reference/inker-prev
 `kindle/preview/style-dashboard.py` applies the inspected layout once and refuses to overwrite an already styled design.
 It preserves all timeline/header geometry, the picture URL/fit mode and weather content selections; only weather typography and placement change.
 Weather occupies a quiet inset below the left-side focus entries; the picture occupies a matching-width framed area below the right-side events.
-Three separate cards show `SPAA: X days`, `Edge: X days` and `Lying: X days`, with pending individual end-of-day check-ins.
+Three separate cards show `Alpha: X days`, `Edge: X days` and `Lying: X days`, with pending individual end-of-day check-ins.
 Counts remain placeholders rather than invented personal data.
 The real reminder/persistence implementation is still behind the implementation-plan approval gate.
 The user has not confirmed check-in time, initial counts or reset behaviour.
@@ -339,6 +339,6 @@ rtk proxy docker exec -u 996 edisplay-inker-review bun -e 'import {Database} fro
 The frozen `verified-event-columns.sqlite` snapshot contains 197 widgets and passes SQLite integrity checking.
 Repeated the full layout/layer checks and native grayscale/button pixel checks after restart; all passed.
 The final verification render was 82,627 bytes at 2480 by 1860; live clock/weather data can vary the file size.
-After explicit reload and reauthentication, the real editor displayed 197 saved widgets, eight standalone time ranges and loaded Chatsworth weather.
+After explicit reload and reauthentication, the real editor displayed 197 saved widgets, eight standalone time ranges and loaded Springfield weather.
 Inspected both the native image and the live editor screenshot before handoff.
 Self-check: accuracy 4/5 because physical Scribe rendering remains untested; completeness 5/5 for the requested event split and visible button correction; clarity 4/5 because live controls remain mockups; actionability 4/5 because the refreshed saved editor is ready for review; conciseness 4/5 because no renderer/dependency changes were needed for this styling.

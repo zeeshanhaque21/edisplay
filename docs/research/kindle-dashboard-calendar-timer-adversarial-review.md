@@ -18,7 +18,7 @@ Everything below separates what I proved from what I could not.
 
 ## What was under test
 
-- Assigned leased tree: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse-delivery/.treehouse/edisplay-93c899/1/edisplay`
+- Assigned leased tree: `~/Projects/homeassistant/edisplay/.treehouse-delivery/.treehouse/edisplay-93c899/1/edisplay`
 - Branch: `feat/scribe-calendar-timer-delivery`
 - Checked HEAD: `908a730c106034eeac4c23c802e6029decfa55c8` (`feat(scribe): prepare isolated beta and explicit focus log provisioning`)
 - HEAD parent chain: `d175a22` (combined server + native client) onto server `c5a037a`, client `37c8c45`.
@@ -239,7 +239,7 @@ https://www.googleapis.com/auth/calendar.app.created
 https://www.googleapis.com/auth/calendar.events.readonly
 ```
 
-- Token is a synthetic `Bearer` with a refresh token and a future expiry; account is the synthetic fake gmail identity, no `layla` alias.
+- Token is a synthetic `Bearer` with a refresh token and a future expiry; account is the synthetic fake gmail identity, no `partner` alias.
 - Device client config carries only `base_url`, `device_id`, `access_token`, `interactive`; no vendor OAuth credential on the device surface.
 - Server authenticates the device key and enforces the calendar allowlist before any provider call.
 

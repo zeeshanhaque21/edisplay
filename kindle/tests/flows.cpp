@@ -335,14 +335,14 @@ int main(int argc, char** argv) {
   CHECK(hasLabelText(app.debugOverlay(), "Day 2"), "trackers show day 2");
   CHECK(hasPictureBox(app.debugOverlay()), "the picture box shows the uploaded picture");
   CHECK(fileExists(std::string(argv[1]) + "/data/picture-0123456789abcdef.png"), "the picture is cached under its id");
-  tapAt(app, 900, 450);  // SPAA
-  CHECK(findButton(app.debugOverlay(), "Reset") != NULL && hasLabelText(app.debugOverlay(), "SPAA is on day 2. Resetting makes today day 1."),
+  tapAt(app, 900, 450);  // Alpha
+  CHECK(findButton(app.debugOverlay(), "Reset") != NULL && hasLabelText(app.debugOverlay(), "Alpha is on day 2. Resetting makes today day 1."),
         "tapping a tracker asks before resetting");
   CHECK(tapLabel(app, "Cancel"), "Cancel keeps the counter");
   CHECK(hasLabelText(app.debugOverlay(), "Day 2"), "still day 2 after Cancel");
   tapAt(app, 900, 450);
   CHECK(tapLabel(app, "Reset"), "confirm the reset");
-  CHECK(hasLabelText(app.debugOverlay(), "Day 1"), "SPAA is back to day 1");
+  CHECK(hasLabelText(app.debugOverlay(), "Day 1"), "Alpha is back to day 1");
 
   // 5d. The evening check-in appears when due, can wait, and files each answer.
   CHECK(findButton(app.debugOverlay(), "On track") == NULL, "no check-in before it is due");
@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
   pump(120);
   CHECK(findButton(app.debugOverlay(), "On track") != NULL && findButton(app.debugOverlay(), "Slipped") != NULL,
         "the check-in appears once it is due");
-  CHECK(!hasLabelText(app.debugOverlay(), "SPAA  -  day 1"), "an already-reset tracker is not asked again");
+  CHECK(!hasLabelText(app.debugOverlay(), "Alpha  -  day 1"), "an already-reset tracker is not asked again");
   CHECK(tapLabel(app, "Later"), "Later closes the check-in");
   app.debugRefresh();
   pump(120);
@@ -363,9 +363,9 @@ int main(int argc, char** argv) {
   app.debugRefresh();
   pump(120);
   CHECK(findButton(app.debugOverlay(), "Slipped") != NULL, "it returns after the wait");
-  CHECK(tapLabel(app, "Slipped"), "Edge slipped");
+  CHECK(tapLabel(app, "Slipped"), "Bravo slipped");
   CHECK(findButton(app.debugOverlay(), "On track") != NULL, "the next tracker is asked");
-  CHECK(tapLabel(app, "On track"), "Lying on track");
+  CHECK(tapLabel(app, "On track"), "Charlie on track");
   CHECK(findButton(app.debugOverlay(), "On track") == NULL && !app.debugModalPresent(), "all answered: back to the dashboard");
 
   // 6. Settings save persists to disk.
@@ -381,52 +381,52 @@ int main(int argc, char** argv) {
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "settings returns to the dashboard");
 
   // 7. Calendar switches.
-  CHECK(hasLabelText(app.debugOverlay(), "Layla dinner"), "events of every calendar show by default");
+  CHECK(hasLabelText(app.debugOverlay(), "Partner dinner"), "events of every calendar show by default");
   tapAt(app, 1280, 1805);
   CHECK(tapLabel(app, "Calendars"), "settings has a Calendars page");
-  CHECK(findButton(app.debugOverlay(), "Hide Primary") != NULL && findButton(app.debugOverlay(), "Hide Layla") != NULL,
+  CHECK(findButton(app.debugOverlay(), "Hide Primary") != NULL && findButton(app.debugOverlay(), "Hide Partner") != NULL,
         "every calendar gets a switch");
-  CHECK(tapLabel(app, "Hide Layla"), "hide Layla");
-  CHECK(findButton(app.debugOverlay(), "Show Layla") != NULL, "the switch flips");
+  CHECK(tapLabel(app, "Hide Partner"), "hide Partner");
+  CHECK(findButton(app.debugOverlay(), "Show Partner") != NULL, "the switch flips");
   {
     const std::string cfg = readFile(std::string(argv[1]) + "/config.ini");
-    CHECK(cfg.find("hidden_calendars=layla") != std::string::npos, "the choice is saved on the Scribe");
+    CHECK(cfg.find("hidden_calendars=partner") != std::string::npos, "the choice is saved on the Scribe");
     CHECK(cfg.find("sleep_after_seconds=60") != std::string::npos && cfg.find("wake_at=20:00") != std::string::npos,
           "config lines the app does not manage survive a save");
   }
   CHECK(tapLabel(app, "Back"), "back to settings");
   CHECK(tapLabel(app, "Back"), "back to the dashboard");
   pump(150);
-  CHECK(!hasLabelText(app.debugOverlay(), "Layla dinner"), "a hidden calendar's events are not shown");
+  CHECK(!hasLabelText(app.debugOverlay(), "Partner dinner"), "a hidden calendar's events are not shown");
   CHECK(hasLabelText(app.debugOverlay(), "Late review"), "the other calendar's events still are");
   tapAt(app, 1280, 1805);
   CHECK(tapLabel(app, "Calendars"), "reopen Calendars");
-  CHECK(tapLabel(app, "Show Layla"), "show Layla again");
+  CHECK(tapLabel(app, "Show Partner"), "show Partner again");
   CHECK(readFile(std::string(argv[1]) + "/config.ini").find("hidden_calendars") == std::string::npos,
         "showing it again clears the setting");
   CHECK(tapLabel(app, "Back"), "back to settings after showing");
   CHECK(tapLabel(app, "Back"), "back to the dashboard after showing");
   pump(150);
-  CHECK(hasLabelText(app.debugOverlay(), "Layla dinner"), "its events return");
+  CHECK(hasLabelText(app.debugOverlay(), "Partner dinner"), "its events return");
 
   // 8. A new event goes to the calendar you pick.
   CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor again");
   CHECK(hasLabelText(app.debugOverlay(), "New event"), "+ Event opens a blank editor even after an event was opened before");
   CHECK(hasLabelText(app.debugOverlay(), "Primary"), "a new event defaults to the first visible calendar");
   tapAt(app, 900, 818);
-  CHECK(hasLabelText(app.debugOverlay(), "Layla"), "tapping the calendar row cycles to the next calendar");
+  CHECK(hasLabelText(app.debugOverlay(), "Partner"), "tapping the calendar row cycles to the next calendar");
   fields = entries(app);
   if (!fields.empty()) gtk_entry_set_text(GTK_ENTRY(fields[0]), "");
   CHECK(tapLabel(app, "Save"), "try to save without a title");
   CHECK(hasLabelText(app.debugOverlay(), "Title and date are required."), "an editor page shows its own validation message");
   fields = entries(app);
   if (fields.size() == 5) {
-    gtk_entry_set_text(GTK_ENTRY(fields[0]), "Layla pick");
+    gtk_entry_set_text(GTK_ENTRY(fields[0]), "Partner pick");
     gtk_entry_set_text(GTK_ENTRY(fields[1]), today().c_str());
     gtk_entry_set_text(GTK_ENTRY(fields[2]), "12:00");
     gtk_entry_set_text(GTK_ENTRY(fields[3]), "12:30");
   }
-  CHECK(tapLabel(app, "Save"), "save the event on Layla's calendar");
+  CHECK(tapLabel(app, "Save"), "save the event on Partner's calendar");
 
   // 9. A finished focus slice opens an editor: rename, retime, delete.
   const int deepY = layoutMinute(21 * 60) - 8 + kCardHeight / 2;

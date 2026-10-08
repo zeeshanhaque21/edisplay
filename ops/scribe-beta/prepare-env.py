@@ -62,6 +62,7 @@ def main():
     parser.add_argument('--binary', type=pathlib.Path, required=True)
     parser.add_argument('--sha256', required=True)
     parser.add_argument('--config', type=pathlib.Path, required=True)
+    parser.add_argument('--listen', default='', help='HOST:PORT the server will bind (checked free before starting)')
     parser.add_argument('--start', action='store_true')
     args = parser.parse_args()
     os.umask(0o077)
@@ -73,8 +74,11 @@ def main():
         return
     if (args.binary.parent / 'server.pid').exists():
         raise ValueError('release already has a PID receipt; inspect before starting again')
+    if not args.listen or ':' not in args.listen:
+        raise ValueError('--listen HOST:PORT is required with --start')
+    listen_host, _, listen_port = args.listen.rpartition(':')
     with socket.socket() as probe:
-        probe.bind(('192.168.68.119', 8099))
+        probe.bind((listen_host, int(listen_port)))
     with (args.binary.parent / 'server.private.log').open('x') as log:
         process = subprocess.Popen(
             [str(args.binary), '-config', str(args.config)],

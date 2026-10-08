@@ -58,7 +58,7 @@ Local Pomodoro recording is unaffected; only the remote Focus Log write is gated
 ## Configuration
 
 `config.example.yaml` now documents real Google calendar identifiers rather than dashboard nicknames, since a nickname is not a calendar id and is rejected as not allowed.
-The verified identifiers are the primary calendar `zhaque.mail@gmail.com` (owner), Layla `layla.ghaznavi@gmail.com` (owner) and Akkasuddin `akkasuddin@gmail.com` (owner).
+The verified identifiers are the primary calendar `you@example.com` (owner), Partner `partner@example.com` (owner) and Family `family@example.com` (owner).
 The example also documents the four-scope token requirement and the fail-closed behavior for a short-scoped token.
 
 ## Tests

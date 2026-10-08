@@ -2,8 +2,8 @@
 
 Reviewer: fresh independent critic subagent, native GTK2 Scribe client lane.
 Date: 2026-10-06.
-Reviewed artifact: worktree `/Users/zeeshanhaque/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/4/edisplay`, branch `feat/scribe-client`, HEAD `84be880` (on top of `74c4045`, `00e97a0`), base `b5a0e60`.
-Report path: `/Users/zeeshanhaque/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-client-review.md`.
+Reviewed artifact: worktree `~/Projects/homeassistant/edisplay/.treehouse/.treehouse/edisplay-93c899/4/edisplay`, branch `feat/scribe-client`, HEAD `84be880` (on top of `74c4045`, `00e97a0`), base `b5a0e60`.
+Report path: `~/Projects/homeassistant/edisplay/docs/research/kindle-dashboard-client-review.md`.
 Lease: assigned treehouse slot 4. No commit, merge, push, lease return, deploy, or tracked source edit was performed.
 Other lanes read only for contract compatibility: core repair build (slot 2, `522b9e5`), integrations (slot 3, `70cfbce`). No source or report of theirs was edited.
 
@@ -17,14 +17,14 @@ Severity counts: 1 blocking, 5 high, 4 medium, 3 low plus 1 gate.
 
 ## Evidence and reproduction (what actually ran)
 
-All commands ran on this host (macOS 26), Docker `29.4.0` via OrbStack, image `edisplay-kindle-build:local` (linux/amd64). Toolchain: `/Users/zeeshanhaque/x-tools/arm-kindlehf-linux-gnueabihf`, SDK `/Users/zeeshanhaque/kindle-sdk` read-only.
+All commands ran on this host (macOS 26), Docker `29.4.0` via OrbStack, image `edisplay-kindle-build:local` (linux/amd64). Toolchain: `~/x-tools/arm-kindlehf-linux-gnueabihf`, SDK `~/kindle-sdk` read-only.
 
 Full smoke, run against the assigned worktree exactly as `kindle/tests/run_scribe_smoke.sh` documents:
 
 ```
 docker run --rm \
-  -v /Users/zeeshanhaque/x-tools:/root/x-tools \
-  -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro \
+  -v ~/x-tools:/root/x-tools \
+  -v ~/kindle-sdk:/root/kindle-sdk:ro \
   -v <worktree>/kindle:/kindle \
   edisplay-kindle-build:local \
   bash -lc 'cd /kindle/edisplay-kindle && bash /kindle/tests/run_scribe_smoke.sh /kindle/edisplay-kindle'
@@ -62,7 +62,7 @@ Target build ran inside the container under the documented cross file `/root/x-t
 
 Rendered artifact (inspected visually in this review, not inferred from source): `.../edisplay-93c899/4/edisplay/kindle/build-test/scribe-dashboard.png`, sha256 `6fe6084edb753578b3c5b3094549ca4f55df96bea0822eea1967a5f8c5da65cb`.
 
-Approved reference (inspected): `/Users/zeeshanhaque/Projects/homeassistant/edisplay/kindle/reference/inker-preview-data/captures/capture_4.png`, 2480x1860 RGB.
+Approved reference (inspected): `~/Projects/homeassistant/edisplay/kindle/reference/inker-preview-data/captures/capture_4.png`, 2480x1860 RGB.
 
 ## Visual comparison: rendered artifact vs approved reference
 
@@ -70,7 +70,7 @@ Rendered artifact content, as actually seen:
 
 - Top strip: `Timer: idle` with Start, Pause, Resume, Stop, Reset buttons; top-right `Tue 6 21:42`.
 - `Focus Log` and `Agenda` headers; `now` plus a filled dot between columns.
-- `Weather unavailable` frame (left), three tracker frames reading `SPAA: disabled`, `Edge: disabled`, `Lying: disabled`, and an empty picture frame (right).
+- `Weather unavailable` frame (left), three tracker frames reading `Alpha: disabled`, `Edge: disabled`, `Lying: disabled`, and an empty picture frame (right).
 - Two cards near the bottom: `Deep work 21:42 - 21:42` (left) and `Standup 21:42 - 22:42` (right); `Holiday / all day` pinned to the Agenda column top.
 - Footer: `71F -> target 70 synced` plus Calendar, Thermostat, Settings, Exit.
 
@@ -248,8 +248,8 @@ Full smoke (from the worktree root):
 
 ```
 docker run --rm \
-  -v /Users/zeeshanhaque/x-tools:/root/x-tools \
-  -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro \
+  -v ~/x-tools:/root/x-tools \
+  -v ~/kindle-sdk:/root/kindle-sdk:ro \
   -v <worktree>/kindle:/kindle \
   edisplay-kindle-build:local \
   bash -lc 'cd /kindle/edisplay-kindle && bash /kindle/tests/run_scribe_smoke.sh /kindle/edisplay-kindle'
@@ -258,7 +258,7 @@ docker run --rm \
 Lifetime repro (ASan, proves BLOCKING-C2):
 
 ```
-docker run --rm -v <worktree>/kindle:/kindle -v /Users/zeeshanhaque/kindle-sdk:/root/kindle-sdk:ro \
+docker run --rm -v <worktree>/kindle:/kindle -v ~/kindle-sdk:/root/kindle-sdk:ro \
   edisplay-kindle-build:local bash -lc '
     cd /kindle/edisplay-kindle
     FLAGS=$(pkg-config --cflags --libs gtk+-2.0 libcjson)
