@@ -1,0 +1,55 @@
+listen: "192.168.68.119:8099"
+base_url: "http://192.168.68.119:8099"
+data_dir: "${EDISPLAY_BETA_DATA_DIR}"
+timezone: America/Los_Angeles
+admin_token: "${EDISPLAY_ADMIN_TOKEN}"
+auto_register: false
+default_profile: scribe-beta
+default_refresh: 900
+default_playlist: [home]
+
+homeassistant:
+  demo: false
+  publish_telemetry: false
+
+interactive:
+  enabled: true
+  devices: [scribe-beta]
+  timezone: America/Los_Angeles
+  calendars:
+    - zhaque.mail@gmail.com
+    - layla.ghaznavi@gmail.com
+    - akkasuddin@gmail.com
+  calendar_credential: "${EDISPLAY_CALENDAR_TOKEN_FILE}"
+  calendar_client_id: "${EDISPLAY_CALENDAR_CLIENT_ID}"
+  calendar_client_secret: "${EDISPLAY_CALENDAR_CLIENT_SECRET}"
+  calendar_account: zhaque.mail@gmail.com
+  focus_log_calendar: "${EDISPLAY_FOCUS_LOG_CALENDAR}"
+  reconcile_interval_seconds: 15
+  focus_minutes: 25
+  break_minutes: 5
+  tracker_check_ins: false
+
+profiles:
+  scribe-beta:
+    width: 2480
+    height: 1860
+    levels: 16
+    format: png
+
+devices:
+  - id: scribe-beta
+    profile: scribe-beta
+    api_key: "${EDISPLAY_SCRIBE_BETA_DEVICE_KEY}"
+    refresh: 900
+    playlist: [home]
+
+screens:
+  home:
+    root:
+      type: rows
+      pad: 24
+      gap: 16
+      children:
+        - {type: clock, time: "Monday 2 January 15:04", flex: 1}
+        - {type: text, text: "Open Calendar + Pomodoro in KUAL", flex: 1}

@@ -7,6 +7,7 @@ data/
 
 # build output
 server/bin/
+server/build-beta/
 firmware/.pio/
 firmware/include/secrets.h
 *.bin
@@ -27,3 +28,8 @@ kindle/reference/
 kindle/edisplay-kindle/config.ini
 kindle/edisplay-kindle/data/
 kindle/edisplay-kindle/bin/edisplay-kindle
+
+# Leased checkouts and bounded adversarial runtime evidence
+/.treehouse/
+/.treehouse-delivery/
+/.e2e-adversarial/

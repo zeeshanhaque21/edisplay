@@ -17,7 +17,7 @@ type Profile struct {
 // Builtin profiles. Unknown hardware is added under `profiles:` in the config file.
 var Builtin = map[string]Profile{
 	// The Kindle Scribe is a 10.2" 16-level grayscale panel.
-	"scribe":        {Width: 1860, Height: 2480, Levels: 16, Format: "png"},
+	"scribe": {Width: 1860, Height: 2480, Levels: 16, Format: "png"},
 	// The WeAct 2.9" panel is natively 128x296 portrait. Landscape content is rotated 90 degrees
 	// clockwise, which is what GxEPD2 setRotation(1) does. weact29_flip is for the other mounting.
 	"weact29":      {Width: 296, Height: 128, Levels: 2, Format: "bmp", Raw: true, Rotate: 90},

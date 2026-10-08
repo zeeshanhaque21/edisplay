@@ -2,6 +2,7 @@ package render
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	_ "image/gif" // register decoders for image.Decode
@@ -51,15 +52,21 @@ func (o *ImageOptions) Normalize() error {
 	return nil
 }
 
-// DecodeImage decodes PNG, JPEG, GIF (first frame), BMP, TIFF or WebP, refusing absurd sizes before allocating.
+// DecodeImage decodes PNG, JPEG, GIF (first frame), BMP, TIFF, WebP or HEIC/HEIF/AVIF (converted to PNG
+// first, see heic.go), refusing absurd sizes before allocating.
 func DecodeImage(r io.Reader) (image.Image, error) {
 	buf, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
+	if IsHEIF(buf) {
+		if buf, err = HEIFToPNG(context.Background(), buf); err != nil {
+			return nil, err
+		}
+	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(buf))
 	if err != nil {
-		return nil, fmt.Errorf("not a supported image (PNG, JPEG, GIF, BMP, TIFF, WebP): %w", err)
+		return nil, fmt.Errorf("not a supported image (PNG, JPEG, GIF, BMP, TIFF, WebP, HEIC): %w", err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > maxSourcePixels {
 		return nil, fmt.Errorf("image is %dx%d, larger than the %d megapixel limit", cfg.Width, cfg.Height, maxSourcePixels/1_000_000)

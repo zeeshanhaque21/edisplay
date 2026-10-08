@@ -87,6 +87,9 @@ type Registry struct {
 
 var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+// ValidID reports whether s is a well-formed device or tracker id.
+func ValidID(s string) bool { return idRe.MatchString(s) }
+
 // NormalizeMAC returns AA:BB:CC:DD:EE:FF for any common spelling, or false.
 func NormalizeMAC(s string) (string, bool) {
 	s = strings.NewReplacer(":", "", "-", "", ".", "", " ", "").Replace(strings.ToUpper(s))

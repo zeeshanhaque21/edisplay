@@ -4,6 +4,9 @@
 const PAPER = "#d9d7ca", INK = "#1d1d1b";
 const S = { token: localStorage.getItem("edToken") || "", cleanup: [] };
 const $ = (s, r = document) => r.querySelector(s);
+// A picture by MIME type or, for HEIC/HEIF/AVIF (browsers often report no type), by extension.
+const PICTURE_ACCEPT = "image/*,.heic,.heif,.avif";
+const isPicture = (f) => f.type.startsWith("image/") || /\.(heic|heif|avif)$/i.test(f.name || "");
 
 // h("div.cls", {onclick}, child, ...) -> element
 function h(tag, attrs, ...kids) {
@@ -110,7 +113,7 @@ function deviceCard(info) {
   const pushed = h("span.badge.warn", { hidden: true });
   const screenSel = h("select");
   const secSel = h("select", {}, [[600, "10 min"], [3600, "1 h"], [86400, "24 h"]].map(([v, l]) => h("option", { value: v }, l)));
-  const file = h("input", { type: "file", accept: "image/*", hidden: true, onchange: () => file.files[0] && sendImage(file.files[0]) });
+  const file = h("input", { type: "file", accept: PICTURE_ACCEPT, hidden: true, onchange: () => file.files[0] && sendImage(file.files[0]) });
   const seg = (m, label) => h("button", { class: "ghost", "data-m": m, onclick: () => { mode = m; lastHash = null; refreshFrame(); } }, label);
 
   async function refreshFrame() {
@@ -151,7 +154,7 @@ function deviceCard(info) {
       h("button", { onclick: () => act(call("DELETE", `/api/devices/${id}/image`), "Pushed image removed") }, "Remove image")),
     h("div.actions", {}, h("button.danger", { onclick: () => confirm(`Make ${info.id} forget its Wi-Fi and server on its next wake?`) && act(call("POST", `/api/devices/${id}/reset`), "Reset queued") }, "Reset device")));
   el.addEventListener("dragover", (e) => e.preventDefault());
-  el.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; f && f.type.startsWith("image/") && sendImage(f); });
+  el.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; f && isPicture(f) && sendImage(f); });
 
   async function fill(d) {
     cur = d;
@@ -273,7 +276,7 @@ async function viewImage(root) {
   const invert = h("input", { type: "checkbox" }), level = h("input", { type: "checkbox", checked: true });
   const secs = h("select", {}, [["", "until removed"], [600, "10 min"], [3600, "1 hour"], [86400, "24 hours"]].map(([v, l]) => h("option", { value: v }, l)));
   const out = h("div"), msg = h("div"), send = h("button.primary", { disabled: true }, "Send to device"), dl = h("button", { disabled: true }, "Download preview");
-  const input = h("input", { type: "file", accept: "image/*", hidden: true, onchange: () => input.files[0] && setFile(input.files[0]) });
+  const input = h("input", { type: "file", accept: PICTURE_ACCEPT, hidden: true, onchange: () => input.files[0] && setFile(input.files[0]) });
   const drop = h("div.drop", { onclick: () => input.click() }, "Drop an image here, click to choose, or paste from the clipboard");
 
   const qs = (extra = {}) => new URLSearchParams({ fit: fit.value, dither: dither.value, invert: invert.checked, auto_level: level.checked, ...extra });
@@ -299,7 +302,7 @@ async function viewImage(root) {
       toast(`Pushed to ${dev.value}. It will show on the device's next wake.`);
     } catch (e) { toast(e.message, true); }
   };
-  const paste = (e) => { const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/")); f && setFile(f); };
+  const paste = (e) => { const f = [...(e.clipboardData?.files || [])].find(isPicture); f && setFile(f); };
   document.addEventListener("paste", paste); S.cleanup.push(() => document.removeEventListener("paste", paste));
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
@@ -314,6 +317,60 @@ async function viewImage(root) {
       h("div", {}, out, msg)));
   if (devices.length) { prof.value = devices[0].display.name; }
   mount();
+}
+
+// ------------------------------------------------------------------ pictures
+
+// The photos shown in the Scribe dashboard's picture box. One shows per day, rotating
+// through the collection; each is converted on upload to exactly what the panel draws.
+async function viewPictures(root) {
+  const grid = h("div.pgrid"), info = h("p.sub");
+  const urls = []; S.cleanup.push(() => urls.forEach((u) => URL.revokeObjectURL(u)));
+  const fit = h("select", {}, [["cover", "Fill the box (crops the edges)"], ["contain", "Show the whole picture"]].map(([v, l]) => h("option", { value: v }, l)));
+  const input = h("input", { type: "file", accept: PICTURE_ACCEPT, multiple: true, hidden: true, onchange: () => upload([...input.files]) });
+  const drop = h("div.drop", { onclick: () => input.click() }, "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP, TIFF or HEIC (iPhone photos).");
+  drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+  drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload([...e.dataTransfer.files]); });
+
+  async function upload(files) {
+    let ok = 0;
+    for (const f of files.filter(isPicture)) {
+      drop.textContent = `Uploading ${f.name}...`;
+      const r = await api(`/api/pictures?${new URLSearchParams({ fit: fit.value, name: f.name })}`, { method: "POST", body: f, headers: { "Content-Type": f.type || "application/octet-stream" } });
+      if (r.ok) ok++; else toast(`${f.name}: ${await errorOf(r)}`, true);
+    }
+    drop.textContent = "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP, TIFF or HEIC (iPhone photos).";
+    input.value = "";
+    if (ok) toast(ok === 1 ? "Picture added" : `${ok} pictures added`);
+    load();
+  }
+
+  async function load() {
+    const d = await apiJSON("/api/pictures");
+    info.textContent = d.items.length
+      ? `${d.items.length} ${d.items.length === 1 ? "picture" : "pictures"}. The dashboard shows one per day, rotating at midnight. Pictures are stored at ${d.width}x${d.height} in 16 grays, exactly as the Scribe draws them.`
+      : "No pictures yet. The dashboard shows \"No picture set\" until you add one.";
+    const cards = await Promise.all(d.items.map(async (it) => {
+      const img = h("img.thumb", { alt: it.name });
+      api(`/api/pictures/${it.id}/image`).then((r) => r.blob()).then((b) => { const u = URL.createObjectURL(b); urls.push(u); img.src = u; });
+      return h("div.pic", {}, img,
+        h("div.name", { title: it.name }, it.name),
+        h("div.row", {}, h("span.when", {}, "added " + ago(it.added)), it.id === d.current ? h("span.badge.good", {}, "showing today") : null,
+          h("div.spacer"),
+          h("button.danger", { onclick: async () => {
+            if (!confirm(`Remove ${it.name}?`)) return;
+            const r = await api(`/api/pictures/${it.id}`, { method: "DELETE" });
+            if (!r.ok) return toast(await errorOf(r), true);
+            toast("Picture removed"); load();
+          } }, "Remove")));
+    }));
+    grid.replaceChildren(...cards);
+  }
+
+  root.append(h("h2", {}, "Pictures"), info,
+    h("div.card", {}, h("div.field", {}, h("span", {}, "When the picture is not the same shape as the box"), fit), drop, input), grid);
+  await load();
 }
 
 // ------------------------------------------------------------------ firmware
@@ -346,7 +403,7 @@ async function viewFirmware(root) {
 
 // ------------------------------------------------------------------ router
 
-const views = { devices: viewDevices, studio: viewStudio, image: viewImage, firmware: viewFirmware };
+const views = { devices: viewDevices, studio: viewStudio, image: viewImage, pictures: viewPictures, firmware: viewFirmware };
 async function route() {
   const name = location.hash.slice(1) in views ? location.hash.slice(1) : "devices";
   for (const f of S.cleanup.splice(0)) f();

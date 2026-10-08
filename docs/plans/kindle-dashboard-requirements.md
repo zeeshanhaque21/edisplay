@@ -6,6 +6,7 @@ The user confirmed these requirements with "looks good" after the design intervi
 This confirms product requirements, not permission to commit code or bypass the implementation-plan gate.
 On October 6, the user explicitly approved the revised support-row design with "perfect. I approve the design."
 Their final styling request adds a subtle raised effect to the buttons while retaining their smaller weather widget.
+The user subsequently authorized merging the design and starting the WorkBuddy implementation on October 6.
 The server is LAN-only, and the dashboard runs only when opened on the Kindle.
 Normal Kindle reading and note-taking must remain available.
 Existing ESP, NOOK, image-rendering and TRMNL clients must continue working.
@@ -88,6 +89,13 @@ The Inker preview uses `X` placeholders and does not record check-in answers yet
 - Split each focus/calendar event card into a left name/metadata area and a right-aligned time-range area, separated by a subtle vertical line.
 - Make raised-button styling visibly apparent in the scaled live editor as well as the native rendered image.
 - Review touch-target sizes, text legibility, keyboard entry, scrolling, confirmations, e-ink refresh and ghosting.
+- Provide a touch-operated on-screen keyboard when an editable field needs input, without requiring a connected hardware keyboard.
+- Cover session names, event titles and descriptions, and appropriate numeric/date/time inputs with the correct focused-field behavior.
+- Keep the active field and persistent timer strip visible while entering text, with usable landscape touch targets and clear Done and Cancel actions.
+- Done accepts the field input and closes the keyboard; it must not implicitly Save an event, Apply thermostat changes or Start a timer.
+- Cancel and navigation/exit must dismiss the keyboard cleanly without changing real records or interfering with normal Kindle reading and notes.
+- Verify actual on-screen key taps insert, correct and submit draft text in representative timer and event forms; desktop text injection alone is not keyboard proof.
+- Use the existing device keyboard only if its activation, focus and dismissal are verified; otherwise implement a local native fallback without boot hooks or shared-service changes.
 - Verify exiting the app and returning to normal reading and notes.
 - Keep Google OAuth credentials and the Home Assistant token on moonscape only.
 - The Kindle receives only its own device-scoped credential.
@@ -99,6 +107,11 @@ The Inker preview uses `X` placeholders and does not record check-in answers yet
 ## Verified setup facts
 
 The primary checkout is `/Users/zeeshanhaque/Projects/homeassistant/edisplay`.
+The user supplied Kindle SSH access as `ssh root@192.168.68.133 -p 2222`.
+Initial key-only BatchMode access failed, but an explicit empty-password SSH login succeeded after the user's clarification.
+Read-only inspection verified firmware 5.18.3, ARMv7 Linux, an active 1860 by 2480 8-bit framebuffer, and the existing client binary under `/mnt/us/extensions/edisplay-kindle/bin/`.
+The framebuffer's 1872 by 4960 virtual allocation is stride and double-buffer metadata, not the physical panel resolution.
+The installed GTK2 `libinput.so` advertises the Kindle Input Method and `com.lab126.keyboard`; automatic keyboard activation, field focus, insertion and dismissal still need live validation.
 The server health endpoint at `http://192.168.68.119:8096/healthz` responds successfully.
 The live moonscape container is healthy and reports version `66a50a2`.
 The server's current configuration enables demo mode and has no configured Scribe device.
@@ -128,8 +141,8 @@ No calendar events or thermostat settings have been changed.
 3. Provision server-side Google Calendar access with the minimum scopes required by the approved functions.
 4. Locate or create the dedicated Focus Log calendar after checking for an existing one.
 5. Confirm the Scribe model/firmware, installed client version and the practical path for transferring and testing an updated package.
-6. Approve the implementation plan before implementation starts.
-7. Confirm commits separately before committing or pushing.
+6. Implementation authorization is satisfied by the October 6 instruction to build out the approved design.
+7. Design commits and merge are authorized; remote publishing, live mutation and release gates remain separate.
 
 ## Repository hygiene
 

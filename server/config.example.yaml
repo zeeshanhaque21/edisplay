@@ -25,6 +25,51 @@ homeassistant:
   # token: ${HA_TOKEN}      # long-lived token from an ADMIN user (templates and telemetry need admin)
   publish_telemetry: true   # create sensor.edisplay_<device>_battery / _rssi / _last_seen in HA
 
+# Interactive Scribe dashboard. Opt-in and off by default. When enabled, only
+# allowlisted device ids may call /api/dashboard; the device also needs its own
+# api_key. The public /api/setup route never returns an interactive device key.
+# Tracker check-ins stay disabled until tracker_check_ins is set and the initial
+# counts and prompt time are confirmed by the user.
+# interactive:
+#   enabled: true
+#   devices: [scribe]                 # allowlisted device ids
+#   timezone: America/Los_Angeles     # REQUIRED IANA zone for tracker local-date
+#                                     # semantics; must resolve (not "Local")
+#   climate_entity: climate.thermostat
+#   # Real Google calendar identifiers (NOT the dashboard nicknames). These are the
+#   # account/calendar ids verified at authorization; a nickname here would be
+#   # rejected as "not allowed" because it is not a calendar id.
+#   calendars:
+#     - zhaque.mail@gmail.com     # Primary   (owner)
+#     - layla.ghaznavi@gmail.com     # Layla     (owner)
+#     - akkasuddin@gmail.com     # Akkasuddin (owner)
+#   focus_log_calendar: ""            # dedicated Focus Log calendar id, once provisioned
+#   # Calendar credential (server-owned, read once at startup). Leave unset to keep
+#   # the calendar section an explicit unavailable state. The token file is
+#   # Calendar-only and must be owner-readable only (mode 0600). Client id/secret
+#   # are the server's own OAuth client, used only to refresh the token.
+#   #
+#   # The token MUST carry exactly these four Calendar-only scopes (the runtime
+#   # refuses a token missing any of them, and refuses one carrying any non-Calendar
+#   # scope): calendar.events.owned, calendar.calendarlist.readonly,
+#   # calendar.app.created, calendar.events.readonly. The last is required to read
+#   # events on shared calendars the account can see; without it the server fails
+#   # closed at startup rather than serving a partially-working calendar.
+#   calendar_credential: ${EDISPLAY_CALENDAR_TOKEN_FILE}
+#   calendar_client_id: ${EDISPLAY_CALENDAR_CLIENT_ID}
+#   calendar_client_secret: ${EDISPLAY_CALENDAR_CLIENT_SECRET}
+#   calendar_account: ""              # optional: refuse a token for another account
+#   calendar_api_base: ""             # test-only override; leave empty in production
+#   reconcile_interval_seconds: 60    # how often the Focus Log outbox is drained
+#   focus_minutes: 25
+#   break_minutes: 5
+#   tracker_check_ins: false          # leave false until counts/prompt are confirmed
+#   tracker_prompt_time: ""           # local HH:MM; required if tracker_check_ins is true
+#   trackers:
+#     - {id: spaa, name: SPAA}        # initial_days is unset until the user confirms it
+#     - {id: edge, name: Edge}
+#     - {id: lying, name: Lying}
+
 # Panels beyond the built-ins (weact29, og, nook, scribe). levels: 2 or 16. raw: also offer the packed
 # 1-bit frame that the ESP firmware streams straight into the panel.
 # profiles:

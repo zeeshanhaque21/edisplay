@@ -17,6 +17,7 @@ import (
 
 	"edisplay/internal/config"
 	"edisplay/internal/device"
+	"edisplay/internal/pictures"
 	"edisplay/internal/render"
 	"edisplay/internal/ui"
 )
@@ -37,23 +38,49 @@ type Server struct {
 	fw   *firmwareStore
 	last *lastStore
 
+	picsOnce sync.Once
+	pics     *pictures.Store
+	picsErr  error
+
+	dash *dashStores
+	prov *dashProvider
+	// provMu guards the provider pointers. The lifecycle contract is that
+	// SetProviders runs during startup, BEFORE the server begins serving, so
+	// reads usually see a stable value; the lock makes an accidental concurrent
+	// injection safe rather than a data race, without changing the init-only
+	// design.
+	provMu       sync.RWMutex
+	timerLimiter *rateLimiter
+	// readLimiter bounds GET /dashboard load per device so a runaway poller
+	// cannot monopolize the server. It is deliberately generous and separate
+	// from the mutation bucket so polling never starves user mutations, and
+	// mutations never consume the read budget.
+	readLimiter *rateLimiter
+
 	now   func() time.Time
 	async func(func()) // runs background work; tests make it synchronous
 }
 
 func New(cfg *config.Config, reg *device.Registry, data render.Data, pub Publisher, log *slog.Logger) *Server {
-	return &Server{
+	s := &Server{
 		cfg: cfg, reg: reg, data: data, pub: pub, log: log,
 		imgs: newImageStore(64), now: time.Now, async: func(f func()) { go f() },
 		push: newPushStore(filepath.Join(cfg.DataDir, "pushed")),
 		fw:   &firmwareStore{dir: filepath.Join(cfg.DataDir, "firmware")},
 		last: &lastStore{m: map[string]lastFrame{}},
 	}
+	s.timerLimiter = newRateLimiter(60, time.Minute, s.now)
+	// 600/min = 10/s per device, far above a Kindle's polling cadence while
+	// still bounding a pathological client.
+	s.readLimiter = newRateLimiter(600, time.Minute, s.now)
+	s.initDashboard()
+	return s
 }
 
 const (
-	renderTimeout = 8 * time.Second
-	maxBody       = 64 << 10
+	renderTimeout    = 8 * time.Second
+	maxBody          = 64 << 10
+	maxDashboardBody = 32 << 10
 )
 
 func (s *Server) Handler() http.Handler {
@@ -69,6 +96,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/log", s.logs)
 	mux.HandleFunc("GET /images/{device}/{name}", s.image)
 	mux.HandleFunc("GET /firmware/{board}/{file}", s.serveFirmware)
+
+	// Interactive Scribe dashboard (opt-in; device-key + allowlist required).
+	mux.HandleFunc("GET /api/dashboard", s.dashboardState)
+	mux.HandleFunc("GET /api/dashboard/picture/{id}", s.devicePicture)
+	mux.HandleFunc("POST /api/dashboard/timer", s.timer)
+	mux.HandleFunc("POST /api/dashboard/trackers/check-in", s.trackersCheckIn)
+	mux.HandleFunc("POST /api/dashboard/trackers/reset", s.trackersReset)
+	mux.HandleFunc("PATCH /api/dashboard/focus-log/{id}", s.focusEdit)
+	mux.HandleFunc("DELETE /api/dashboard/focus-log/{id}", s.focusDelete)
+	mux.HandleFunc("GET /api/dashboard/calendar/events/{id}", s.calendarEvent)
+	mux.HandleFunc("POST /api/dashboard/calendar/events", s.calendarCreate)
+	mux.HandleFunc("PATCH /api/dashboard/calendar/events/{id}", s.calendarUpdate)
+	mux.HandleFunc("DELETE /api/dashboard/calendar/events/{id}", s.calendarDelete)
+	mux.HandleFunc("POST /api/dashboard/thermostat", s.thermostatApply)
 
 	// Web UI (static; every call it makes is an authenticated admin call).
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/ui/", http.StatusFound) })
@@ -87,6 +128,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/devices/{id}/image", s.admin(s.pushImage))
 	mux.HandleFunc("DELETE /api/devices/{id}/image", s.admin(s.clearImage))
 	mux.HandleFunc("GET /api/devices/{id}/frame", s.admin(s.deviceFrame))
+	mux.HandleFunc("GET /api/pictures", s.admin(s.listPictures))
+	mux.HandleFunc("POST /api/pictures", s.admin(s.uploadPicture))
+	mux.HandleFunc("DELETE /api/pictures/{id}", s.admin(s.deletePicture))
+	mux.HandleFunc("GET /api/pictures/{id}/image", s.admin(s.adminPicture))
 	mux.HandleFunc("GET /api/firmware", s.admin(s.listFirmware))
 	mux.HandleFunc("POST /api/firmware/{board}/{version}", s.admin(s.uploadFirmware))
 	mux.HandleFunc("DELETE /api/firmware/{board}/{version}", s.admin(s.deleteFirmware))
@@ -325,6 +370,16 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"status": 404, "api_key": nil, "friendly_id": nil, "image_url": nil, "filename": nil, "message": err.Error(),
+		})
+		return
+	}
+	// Never hand out a privileged interactive-device key over the public setup
+	// route: such a device must be provisioned deliberately, not auto-joined.
+	if s.cfg.IsInteractiveDevice(d.ID) {
+		s.log.Warn("setup blocked for an interactive-allowlisted device", "device", d.ID)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"status": 403, "api_key": nil, "friendly_id": nil, "image_url": nil, "filename": nil,
+			"message": "this device must be provisioned explicitly",
 		})
 		return
 	}
