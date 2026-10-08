@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"edisplay/internal/render"
 )
 
 // gradient is a photo-like source in a colour and size that needs real work.
@@ -162,5 +164,32 @@ func TestCollectionIsBounded(t *testing.T) {
 	}
 	if _, err := s.Add("p", src, "cover"); !errors.Is(err, ErrFull) {
 		t.Fatalf("over the limit: %v", err)
+	}
+}
+
+// HEIC uploads are converted and end up exactly like any other picture.
+func TestAddAcceptsHEIC(t *testing.T) {
+	if !render.HEIFAvailable() {
+		t.Skip("no ImageMagick with HEIC support on this machine")
+	}
+	data, err := os.ReadFile(filepath.Join("..", "render", "testdata", "sample.heic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, _ := Open(t.TempDir())
+	item, err := s.Add("IMG_0042.HEIC", data, "cover")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.PNG(item.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(raw))
+	if err != nil || img.Bounds().Dx() != BoxW || img.Bounds().Dy() != BoxH {
+		t.Fatalf("stored picture: %v %v", err, img)
+	}
+	if item.Name != "IMG_0042.HEIC" {
+		t.Fatalf("name %q", item.Name)
 	}
 }

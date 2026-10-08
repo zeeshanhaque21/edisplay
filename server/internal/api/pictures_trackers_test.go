@@ -13,6 +13,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"edisplay/internal/config"
 	"edisplay/internal/device"
 	"edisplay/internal/hass"
+	"edisplay/internal/render"
 )
 
 const picTrackerYAML = `
@@ -296,5 +298,51 @@ func TestTrackersOverHTTP(t *testing.T) {
 	items, _, _ = trackerItems(t, b)
 	if items["lying"]["days"] != float64(1) {
 		t.Fatalf("slipped: %v", items["lying"])
+	}
+}
+
+func sampleHEIC(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("..", "render", "testdata", "sample.heic"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A HEIC photo uploaded on the Pictures page is converted, stored and served like any other.
+func TestHEICUploadOverHTTP(t *testing.T) {
+	if !render.HEIFAvailable() {
+		t.Skip("no ImageMagick with HEIC support on this machine")
+	}
+	e := setupPicTracker(t, &fakeClock{t: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)})
+	ct, body := multipartFile("IMG_0001.HEIC", sampleHEIC(t))
+	code, b := e.call(t, "POST", "/api/pictures?fit=cover", admin, ct, body)
+	if code != http.StatusOK || !strings.Contains(string(b), "IMG_0001.HEIC") {
+		t.Fatalf("HEIC upload = %d %s", code, b)
+	}
+	var item struct{ ID string }
+	_ = json.Unmarshal(b, &item)
+	code, img := e.call(t, "GET", "/api/dashboard/picture/"+item.ID, device1, "", nil)
+	decoded, err := png.Decode(bytes.NewReader(img))
+	if code != http.StatusOK || err != nil || decoded.Bounds().Dx() != 620 || decoded.Bounds().Dy() != 210 {
+		t.Fatalf("served HEIC picture: %d %v", code, err)
+	}
+	// The raw body works too (what a script or the web page sends for a file without a MIME type).
+	if code, b := e.call(t, "POST", "/api/pictures?name=raw.heic", admin, "application/octet-stream", sampleHEIC(t)); code != http.StatusOK {
+		t.Fatalf("raw HEIC upload = %d %s", code, b)
+	}
+}
+
+func TestHEICUploadWithoutConverterIsAClear415(t *testing.T) {
+	t.Setenv("EDISPLAY_HEIC_CONVERTER", "/nonexistent/magick")
+	e := setupPicTracker(t, &fakeClock{t: time.Date(2026, 10, 7, 9, 0, 0, 0, time.UTC)})
+	ct, body := multipartFile("IMG_0002.HEIC", sampleHEIC(t))
+	code, b := e.call(t, "POST", "/api/pictures", admin, ct, body)
+	if code != http.StatusUnsupportedMediaType || !strings.Contains(string(b), "HEIC") {
+		t.Fatalf("no converter = %d %s", code, b)
+	}
+	if _, list := e.call(t, "GET", "/api/pictures", admin, "", nil); !strings.Contains(string(list), `"items":[]`) && !strings.Contains(string(list), `"items":null`) {
+		t.Fatalf("a refused upload must leave nothing behind: %s", list)
 	}
 }

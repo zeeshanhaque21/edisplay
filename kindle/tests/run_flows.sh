@@ -98,6 +98,7 @@ assert p[0]["body"]["name"] == "Standup renamed", p[0]["body"]
 d = pick("calendar", "DELETE")
 assert len(d) == 1, f"deletes: {len(d)} (cancel must not delete)"
 assert "/e1" in d[0]["path"] and "calendar_id=primary" in d[0]["path"], d[0]["path"]
+assert re.search(r"[?&]request_id=[^&]+", d[0]["path"]), f"the real server reads request_id from the query: {d[0]['path']}"
 assert d[0]["if_match"] == '"etag-1"', f"DELETE If-Match: {d[0]['if_match']}"
 
 t = pick("thermostat", "POST")

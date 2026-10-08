@@ -3309,8 +3309,12 @@ class ScribeApp {
     closeModal();
     if (selectedEvent_ >= state_.events.size()) return;
     const CalendarEvent& event = state_.events[selectedEvent_];
-    const std::string payload = "{" + jsonPair("request_id", nextRequestId()) + "}";
-    const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + event.calendarId;
+    // The server reads the request id from the query string (a DELETE has no
+    // body to rely on); sending it only in a body is answered with a 400.
+    const std::string requestId = nextRequestId();
+    const std::string payload = "{" + jsonPair("request_id", requestId) + "}";
+    const std::string path = "/dashboard/calendar/events/" + event.id + "?calendar_id=" + urlEncode(event.calendarId) +
+        "&request_id=" + urlEncode(requestId);
     // ETag in the If-Match header, which is what the contract requires for a
     // confirmed single-occurrence delete (MEDIUM-C7).
     sendAction("DELETE", path, payload, "delete event", event.etag);

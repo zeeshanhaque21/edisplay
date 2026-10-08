@@ -4,6 +4,9 @@
 const PAPER = "#d9d7ca", INK = "#1d1d1b";
 const S = { token: localStorage.getItem("edToken") || "", cleanup: [] };
 const $ = (s, r = document) => r.querySelector(s);
+// A picture by MIME type or, for HEIC/HEIF/AVIF (browsers often report no type), by extension.
+const PICTURE_ACCEPT = "image/*,.heic,.heif,.avif";
+const isPicture = (f) => f.type.startsWith("image/") || /\.(heic|heif|avif)$/i.test(f.name || "");
 
 // h("div.cls", {onclick}, child, ...) -> element
 function h(tag, attrs, ...kids) {
@@ -110,7 +113,7 @@ function deviceCard(info) {
   const pushed = h("span.badge.warn", { hidden: true });
   const screenSel = h("select");
   const secSel = h("select", {}, [[600, "10 min"], [3600, "1 h"], [86400, "24 h"]].map(([v, l]) => h("option", { value: v }, l)));
-  const file = h("input", { type: "file", accept: "image/*", hidden: true, onchange: () => file.files[0] && sendImage(file.files[0]) });
+  const file = h("input", { type: "file", accept: PICTURE_ACCEPT, hidden: true, onchange: () => file.files[0] && sendImage(file.files[0]) });
   const seg = (m, label) => h("button", { class: "ghost", "data-m": m, onclick: () => { mode = m; lastHash = null; refreshFrame(); } }, label);
 
   async function refreshFrame() {
@@ -151,7 +154,7 @@ function deviceCard(info) {
       h("button", { onclick: () => act(call("DELETE", `/api/devices/${id}/image`), "Pushed image removed") }, "Remove image")),
     h("div.actions", {}, h("button.danger", { onclick: () => confirm(`Make ${info.id} forget its Wi-Fi and server on its next wake?`) && act(call("POST", `/api/devices/${id}/reset`), "Reset queued") }, "Reset device")));
   el.addEventListener("dragover", (e) => e.preventDefault());
-  el.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; f && f.type.startsWith("image/") && sendImage(f); });
+  el.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; f && isPicture(f) && sendImage(f); });
 
   async function fill(d) {
     cur = d;
@@ -273,7 +276,7 @@ async function viewImage(root) {
   const invert = h("input", { type: "checkbox" }), level = h("input", { type: "checkbox", checked: true });
   const secs = h("select", {}, [["", "until removed"], [600, "10 min"], [3600, "1 hour"], [86400, "24 hours"]].map(([v, l]) => h("option", { value: v }, l)));
   const out = h("div"), msg = h("div"), send = h("button.primary", { disabled: true }, "Send to device"), dl = h("button", { disabled: true }, "Download preview");
-  const input = h("input", { type: "file", accept: "image/*", hidden: true, onchange: () => input.files[0] && setFile(input.files[0]) });
+  const input = h("input", { type: "file", accept: PICTURE_ACCEPT, hidden: true, onchange: () => input.files[0] && setFile(input.files[0]) });
   const drop = h("div.drop", { onclick: () => input.click() }, "Drop an image here, click to choose, or paste from the clipboard");
 
   const qs = (extra = {}) => new URLSearchParams({ fit: fit.value, dither: dither.value, invert: invert.checked, auto_level: level.checked, ...extra });
@@ -299,7 +302,7 @@ async function viewImage(root) {
       toast(`Pushed to ${dev.value}. It will show on the device's next wake.`);
     } catch (e) { toast(e.message, true); }
   };
-  const paste = (e) => { const f = [...(e.clipboardData?.files || [])].find((x) => x.type.startsWith("image/")); f && setFile(f); };
+  const paste = (e) => { const f = [...(e.clipboardData?.files || [])].find(isPicture); f && setFile(f); };
   document.addEventListener("paste", paste); S.cleanup.push(() => document.removeEventListener("paste", paste));
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
@@ -324,20 +327,20 @@ async function viewPictures(root) {
   const grid = h("div.pgrid"), info = h("p.sub");
   const urls = []; S.cleanup.push(() => urls.forEach((u) => URL.revokeObjectURL(u)));
   const fit = h("select", {}, [["cover", "Fill the box (crops the edges)"], ["contain", "Show the whole picture"]].map(([v, l]) => h("option", { value: v }, l)));
-  const input = h("input", { type: "file", accept: "image/*", multiple: true, hidden: true, onchange: () => upload([...input.files]) });
-  const drop = h("div.drop", { onclick: () => input.click() }, "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP or TIFF.");
+  const input = h("input", { type: "file", accept: PICTURE_ACCEPT, multiple: true, hidden: true, onchange: () => upload([...input.files]) });
+  const drop = h("div.drop", { onclick: () => input.click() }, "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP, TIFF or HEIC (iPhone photos).");
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
   drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); upload([...e.dataTransfer.files]); });
 
   async function upload(files) {
     let ok = 0;
-    for (const f of files.filter((x) => x.type.startsWith("image/"))) {
+    for (const f of files.filter(isPicture)) {
       drop.textContent = `Uploading ${f.name}...`;
-      const r = await api(`/api/pictures?${new URLSearchParams({ fit: fit.value, name: f.name })}`, { method: "POST", body: f, headers: { "Content-Type": f.type } });
+      const r = await api(`/api/pictures?${new URLSearchParams({ fit: fit.value, name: f.name })}`, { method: "POST", body: f, headers: { "Content-Type": f.type || "application/octet-stream" } });
       if (r.ok) ok++; else toast(`${f.name}: ${await errorOf(r)}`, true);
     }
-    drop.textContent = "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP or TIFF.";
+    drop.textContent = "Drop pictures here or click to choose. JPEG, PNG, WebP, GIF, BMP, TIFF or HEIC (iPhone photos).";
     input.value = "";
     if (ok) toast(ok === 1 ? "Picture added" : `${ok} pictures added`);
     load();
