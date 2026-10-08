@@ -63,10 +63,10 @@ w = [r for r in s if r["body"]["name"] == "Writing"]
 assert w, f"recent name not sent: {s}"
 assert w[-1]["body"]["focus_minutes"] == 30 and w[-1]["body"]["break_minutes"] == 5, f"stepper minutes: {w[-1]['body']}"
 starts = pick("timer", action="start")
-assert [r["body"].get("phase", "focus") for r in starts] == ["focus", "break", "focus"], f"focus, break, focus expected: {[r['body'] for r in starts]}"
+assert [r["body"].get("phase", "focus") for r in starts] == ["focus", "break", "focus", "focus"], f"focus, break, focus, focus expected: {[r['body'] for r in starts]}"
 assert starts[0]["body"]["name"] == "Quick" and starts[1]["body"]["name"] == "Quick", starts
-assert starts[2]["body"]["name"] == "Deep work", starts
-assert len(pick("timer", action="stop")) == 2, "the break and the Deep work session were each stopped once"
+assert starts[2]["body"]["name"] == "Deep work" and starts[3]["body"]["name"] == "Over time", starts
+assert len(pick("timer", action="stop")) == 3, "the break, Deep work and Over time were each stopped once"
 
 lay = pick("calendar", "POST", name="Layla pick")
 assert len(lay) == 1 and lay[0]["body"]["calendar_id"] == "layla", f"new event must go to the chosen calendar: {lay}"

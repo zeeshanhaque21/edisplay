@@ -327,6 +327,7 @@ struct TimerState {
   bool hasDeadline = false;
   std::string deadline;
   long remainingSeconds = 0;
+  long overtimeSeconds = 0;  // as of the last fetch, for a paused session
   long focusedSeconds = 0;
   long focusMinutes = 25;
   long breakMinutes = 5;
@@ -398,6 +399,7 @@ void parseTimer(cJSON* root, TimerState* timer) {
   timer->focusedSeconds = jsonLong(node, "focused_seconds", 0);
   timer->focusMinutes = jsonLong(node, "focus_minutes", 25);
   timer->breakMinutes = jsonLong(node, "break_minutes", 5);
+  timer->overtimeSeconds = jsonLong(node, "overtime_seconds", 0);
 }
 
 void parseThermostat(cJSON* root, ThermostatState* thermostat) {
@@ -1869,13 +1871,12 @@ class ScribeApp {
     const bool minuteChanged = minute != lastTickMinute_;
     lastTickMinute_ = minute;
     const bool running = haveState_ && state_.timer.status == "running";
-    const bool expired = running && timerDisplaySeconds() == 0;
     bool drew = false;
     if (haveState_ && !userPageActive_ && !modal_ && pendingAction_.empty() && (running || minuteChanged)) {
       renderDashboard();
       drew = true;
     }
-    if (!backendBusy_ && (expired || now() - lastRefreshAt_ >= settings_.refreshSeconds)) refreshAsync();
+    if (!backendBusy_ && now() - lastRefreshAt_ >= settings_.refreshSeconds) refreshAsync();
     if (drew) repaint();
   }
 
@@ -2392,7 +2393,19 @@ class ScribeApp {
     std::string name, sub, time;
     long event = -1;
     long focus = -1;  // index into state_.focusLog for a finished focus slice
+    bool panel = false;  // the running session: tapping it brings the timer panel back
   };
+
+  // How far a running or paused session is past its planned length, in seconds.
+  long timerOvertimeSeconds() const {
+    const TimerState& timer = state_.timer;
+    if (timer.status == "running") {
+      time_t deadline = 0;
+      if (timer.hasDeadline && parseRfc3339(timer.deadline, &deadline) && now() > deadline) return static_cast<long>(now() - deadline);
+      return 0;
+    }
+    return timer.status == "paused" ? timer.overtimeSeconds : 0;
+  }
 
   long timerDisplaySeconds() const {
     const TimerState& timer = state_.timer;
@@ -2466,6 +2479,9 @@ class ScribeApp {
       } else if (card.focus >= 0) {
         Hit hit = {x, card.y, kCardWidth, kCardHeight, "", NULL, card.focus, &ScribeApp::openFocusEntry};
         hits->push_back(hit);
+      } else if (card.panel) {
+        Hit hit = {x, card.y, kCardWidth, kCardHeight, "", &ScribeApp::showTimerPanel, -1, NULL};
+        hits->push_back(hit);
       }
     }
     if (hidden > 0) {
@@ -2505,6 +2521,53 @@ class ScribeApp {
     }
   }
 
+  // The timer panel over the left half: session name, minutes left (or over),
+  // a progress bar and the controls. Minutes only, so it stays right when the
+  // Scribe wakes once a minute to redraw it.
+  void placeTimerPanel(DecorData* decor, std::vector<Hit>* hits) {
+    const TimerState& timer = state_.timer;
+    const bool running = timer.status == "running";
+    const bool isBreak = timer.phase == "break";
+    const long total = (isBreak ? timer.breakMinutes : timer.focusMinutes) * 60;
+    const long over = timerOvertimeSeconds();
+    const long remaining = running ? timerDisplaySeconds() : timer.remainingSeconds;
+    const int left = 60, top = 530, width = 1150, height = 1240;
+    decor->rect(left, top, width, height, 255, 0, 3);
+    placeText(page_, isBreak ? "BREAK" : "FOCUS SESSION", left + 40, top + 24, 900, 50, 30, true, kMuted);
+    placeText(page_, timer.name.empty() ? (isBreak ? "Break" : "Focus") : timer.name, left + 40, top + 80, width - 80, 90, 56, true);
+    const long minutes = over > 0 ? over / 60 : (remaining + 59) / 60;
+    placeText(page_, (over > 0 ? "+" : "") + std::to_string(minutes), left + 40, top + 190, width - 80, 300, 250, true);
+    placeText(page_, over > 0 ? "min over" : "min left", left + 40, top + 500, 700, 70, 48);
+    placeText(page_, running ? (over > 0 ? "Overtime: it keeps counting until you stop" : "Focusing") : "Paused",
+              left + 40, top + 580, width - 80, 50, 30, false, kMuted);
+    // Progress through the plan; full once the plan is used up.
+    const long done = std::max(0L, std::min(total, total - remaining));
+    const int barWidth = width - 80;
+    decor->rect(left + 40, top + 680, barWidth, 34, 255, 0, 2);
+    if (total > 0 && done > 0) decor->rect(left + 44, top + 684, static_cast<int>((barWidth - 8) * done / total), 26, 0, -1);
+    time_t endsAt = 0;
+    if (timer.hasDeadline && parseRfc3339(timer.deadline, &endsAt)) {
+      placeText(page_, std::string(over > 0 ? "Planned end was " : "Planned end ") + formatClock(endsAt),
+                left + 40, top + 730, width - 80, 44, 28, false, kMuted);
+    }
+    const int buttonsY = top + 900;
+    designButton(decor, hits, left + 40, buttonsY, 330, 86, running ? "Pause" : "Resume",
+                 running ? &ScribeApp::timerPause : &ScribeApp::timerResume);
+    designButton(decor, hits, left + 410, buttonsY, 330, 86, "Stop", &ScribeApp::timerStop);
+    designButton(decor, hits, left + 780, buttonsY, 330, 86, "Hide", &ScribeApp::hideTimerPanel);
+    placeText(page_, "Hide shows the Focus Log. Tap the running slice to bring this back.", left + 40, buttonsY + 120, width - 80, 44, 24, false, kMuted);
+  }
+
+  void hideTimerPanel() {
+    timerPanelHidden_ = true;
+    renderDashboard();
+  }
+
+  void showTimerPanel() {
+    timerPanelHidden_ = false;
+    renderDashboard();
+  }
+
   void renderDashboard() {
     userPageActive_ = false;
     if (!haveState_) { showDashboardPage("Waiting for dashboard..."); return; }
@@ -2540,13 +2603,15 @@ class ScribeApp {
 
     // Timer block.
     const long seconds = timerDisplaySeconds();
+    const long over = (running || paused) ? timerOvertimeSeconds() : 0;
     char big[16];
-    std::snprintf(big, sizeof(big), "%02ld:%02ld", seconds / 60, seconds % 60);
-    placeText(page_, big, 70, 94, 460, 158, 116, true);
+    if (over > 0) std::snprintf(big, sizeof(big), "+%02ld:%02ld", over / 60, over % 60);
+    else std::snprintf(big, sizeof(big), "%02ld:%02ld", seconds / 60, seconds % 60);
+    placeText(page_, big, 70, 94, 460, 158, over > 0 ? 96 : 116, true);
     std::string head, sub;
     if (running) {
       head = timer.name.empty() ? "Focus" : timer.name;
-      sub = timer.phase == "break" ? "Break in progress" : "Focusing";
+      sub = over > 0 ? "Overtime" : (timer.phase == "break" ? "Break in progress" : "Focusing");
     } else if (paused) {
       head = "Paused";
       sub = timer.name;
@@ -2574,6 +2639,14 @@ class ScribeApp {
     else if (retry_.valid) designButton(decor, &hits, 1130, 119, 270, 86, "Retry", &ScribeApp::retryPending);
     statusLabel_ = placeText(page_, "", 1430, 222, 990, 44, 22, false, kMuted, 1.0);
     decor->rect(70, 275, 2340, 3, 0, -1);
+
+    // While a timer is active the left half (the Focus Log) gives way to the timer
+    // panel. It appears when a session starts, can be hidden, and comes back when
+    // the running slice is tapped.
+    const bool timerActive = running || paused;
+    if (timerActive && !timerWasActive_) timerPanelHidden_ = false;
+    timerWasActive_ = timerActive;
+    const bool panel = timerActive && !timerPanelHidden_;
 
     // Weather, trackers, picture.
     decor->rect(92, 300, 327, 210, -1, 170, 1);
@@ -2641,22 +2714,24 @@ class ScribeApp {
     // The session in progress is drawn in the timeline as soon as it starts. It
     // runs from the elapsed time up to the planned end; once it finishes or is
     // stopped, the server's ledger entry takes its place.
-    if ((running || paused) && timer.phase != "break") {
-      const long total = timer.focusMinutes * 60;
+    if (running || paused) {
+      const long total = (timer.phase == "break" ? timer.breakMinutes : timer.focusMinutes) * 60;
+      const long overtime = timerOvertimeSeconds();
       const long remaining = running ? timerDisplaySeconds() : timer.remainingSeconds;
-      const long elapsed = std::max(0L, std::min(total, total - remaining));
+      const long elapsed = std::max(0L, total - remaining + overtime);
       const time_t sessionStart = current - elapsed;
       const time_t sessionEnd = current + remaining;
       Card card;
-      card.name = timer.name.empty() ? "Focus" : timer.name;
-      card.sub = running ? "In progress" : "Paused";
+      card.name = timer.name.empty() ? (timer.phase == "break" ? "Break" : "Focus") : timer.name;
+      card.sub = overtime > 0 ? "Overtime +" + std::to_string(overtime / 60) + " min" : (running ? "In progress" : "Paused");
       card.from = localMinutes(sessionStart);
       card.to = localMinutes(sessionEnd);
       if (card.to <= card.from) card.to = std::min(1440, card.from + 1);  // crosses midnight or is tiny
       card.time = formatClock(sessionStart) + " - " + formatClock(sessionEnd);
+      card.panel = true;
       focusCards.push_back(card);
     }
-    placeText(page_, "FOCUS LOG", 100, 540, 850, 64, 44, true);
+    if (!panel) placeText(page_, "FOCUS LOG", 100, 540, 850, 64, 44, true);
     std::string focusSub = "Focus Log not connected";
     if (state_.focusLogAvailable) {
       char total[48];
@@ -2664,7 +2739,7 @@ class ScribeApp {
       else std::snprintf(total, sizeof(total), "%ldm", focusedTotal / 60);
       focusSub = std::string("Actual time / ") + total + " today";
     }
-    placeText(page_, focusSub, 100, 602, 850, 44, 28);
+    if (!panel) placeText(page_, focusSub, 100, 602, 850, 44, 28);
     placeText(page_, "CALENDAR", 1430, 540, 620, 64, 44, true);
     const std::string primary = state_.primaryCalendarId;
     std::string calendarSub;
@@ -2700,7 +2775,9 @@ class ScribeApp {
       card.event = static_cast<long>(i);
       eventCards.push_back(card);
     }
-    if (!state_.focusLogAvailable) {
+    if (panel) {
+      placeTimerPanel(decor, &hits);
+    } else if (!state_.focusLogAvailable) {
       placeText(page_, "Focus Log unavailable", 100, 660, 850, 40, 26, false, kMuted);
     } else if (focusCards.empty()) {
       placeText(page_, "No focus sessions today", 100, 660, 850, 40, 26, false, kMuted);
@@ -2710,7 +2787,7 @@ class ScribeApp {
     } else if (eventCards.empty()) {
       placeText(page_, "No events today", 1430, 660, 970, 40, 26, false, kMuted);
     }
-    placeLane(page_, decor, &hits, &focusCards, kFocusX, true);
+    if (!panel) placeLane(page_, decor, &hits, &focusCards, kFocusX, true);
     placeLane(page_, decor, &hits, &eventCards, kCalendarX, false);
 
     // Now marker on the rail.
@@ -3819,6 +3896,8 @@ class ScribeApp {
   int lastTickMinute_ = -1;
   time_t lastRefreshAt_ = 0;
   std::string publishedDeadline_;
+  bool timerWasActive_ = false;
+  bool timerPanelHidden_ = false;
   std::string newEventCalendar_;
   size_t focusSelected_ = static_cast<size_t>(-1);
   std::string focusDate_;

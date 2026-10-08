@@ -269,6 +269,18 @@ int main(int argc, char** argv) {
   // The editor page keeps the compact timer strip, whose button is "Start".
   if (!tapButton(app, "Start focus") && !tapButton(app, "Start")) { g_printerr("FAIL: Start tap failed\n"); return 1; }
   g_print("PASS: tapped Start\n");
+  {
+    // A picture of the timer panel while a session runs, for review.
+    pump(6);
+    GdkWindow* timerWindow = gtk_widget_get_window(window);
+    GdkPixbuf* timerShot = gdk_pixbuf_get_from_drawable(NULL, timerWindow, NULL, 0, 0, 0, 0, kScreenWidth, kScreenHeight);
+    if (timerShot) {
+      const std::string timerArtifact = artifact.substr(0, artifact.rfind('.')) + "-timer.png";
+      gdk_pixbuf_save(timerShot, timerArtifact.c_str(), "png", NULL, NULL);
+      g_object_unref(timerShot);
+      g_print("TIMER-ARTIFACT: %s\n", timerArtifact.c_str());
+    }
+  }
   tapButton(app, "Pause");
   g_print("PASS: tapped Pause\n");
   tapButton(app, "Resume");

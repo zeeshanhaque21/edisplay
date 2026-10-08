@@ -197,18 +197,52 @@ int main(int argc, char** argv) {
         "stopping clears the published deadline");
   CHECK(findButton(app.debugOverlay(), "Start focus") != NULL, "stopping returns to a ready timer");
 
-  // 1c. A running focus session shows in the focus timeline the moment it starts.
+  // 1c. A running session takes over the left half with a timer panel, and shows in
+  // the timeline once the panel is hidden.
   CHECK(tapLabel(app, "Name / recent"), "name dialog opens for a real session");
   {
     std::vector<GtkWidget*> f = entries(app);
     if (!f.empty()) gtk_entry_set_text(GTK_ENTRY(f[0]), "Deep work");
   }
   CHECK(tapLabel(app, "OK"), "commit the Deep work name");
-  CHECK(!hasLabelText(app.debugOverlay(), "In progress"), "nothing is in progress before starting");
+  CHECK(!hasLabelText(app.debugOverlay(), "FOCUS SESSION"), "no timer panel before a session starts");
   CHECK(tapLabel(app, "Start focus"), "start the focus session");
-  CHECK(hasLabelText(app.debugOverlay(), "In progress"), "the running session is in the timeline at once");
+  CHECK(hasLabelText(app.debugOverlay(), "FOCUS SESSION") && hasLabelText(app.debugOverlay(), "min left"),
+        "the timer panel appears as soon as the session starts");
+  CHECK(!hasLabelText(app.debugOverlay(), "FOCUS LOG"), "the panel replaces the Focus Log");
+  CHECK(findButton(app.debugOverlay(), "Hide") != NULL && findButton(app.debugOverlay(), "Pause") != NULL, "the panel has its controls");
+  CHECK(tapLabel(app, "Hide"), "hide the panel");
+  CHECK(!hasLabelText(app.debugOverlay(), "FOCUS SESSION") && hasLabelText(app.debugOverlay(), "FOCUS LOG"), "hiding brings the Focus Log back");
+  CHECK(hasLabelText(app.debugOverlay(), "In progress"), "the running session is a slice in the timeline");
+  {
+    // Tapping that slice brings the panel back (skipped when the clock puts the slice off the 6 AM-11 PM rail).
+    time_t t = time(NULL);
+    struct tm lt;
+    localtime_r(&t, &lt);
+    const int nowMinute = lt.tm_hour * 60 + lt.tm_min;
+    if (nowMinute > 6 * 60 + 5 && nowMinute < 22 * 60 + 30) {
+      tapAt(app, kFocusX + 300, layoutMinute(nowMinute) - 8 + kCardHeight / 2);
+      CHECK(hasLabelText(app.debugOverlay(), "FOCUS SESSION"), "tapping the running slice brings the panel back");
+    } else {
+      g_print("SKIP: tapping the running slice (outside the 6 AM - 10:30 PM rail)\n");
+    }
+  }
   CHECK(tapLabel(app, "Stop"), "stop the session");
-  CHECK(!hasLabelText(app.debugOverlay(), "In progress"), "a stopped session leaves the in-progress lane");
+  CHECK(!hasLabelText(app.debugOverlay(), "FOCUS SESSION") && !hasLabelText(app.debugOverlay(), "In progress"),
+        "stopping clears the panel and the running slice");
+
+  // 1d. Past its plan the timer counts up instead of stopping.
+  CHECK(tapLabel(app, "Name / recent"), "name dialog opens for an overtime session");
+  {
+    std::vector<GtkWidget*> f = entries(app);
+    if (!f.empty()) gtk_entry_set_text(GTK_ENTRY(f[0]), "Over time");
+  }
+  CHECK(tapLabel(app, "OK"), "commit the Over time name");
+  CHECK(tapLabel(app, "Start focus"), "start a session that is already past its plan");
+  CHECK(hasLabelText(app.debugOverlay(), "+5") && hasLabelText(app.debugOverlay(), "min over"), "the panel counts overtime up");
+  CHECK(hasLabelText(app.debugOverlay(), "Overtime"), "the header says it is overtime");
+  CHECK(findButton(app.debugOverlay(), "Stop") != NULL, "an overtime session is stopped by hand");
+  CHECK(tapLabel(app, "Stop"), "stop the overtime session");
 
   // 2. Create an event.
   CHECK(tapLabel(app, "+ Event"), "+ Event opens the editor");

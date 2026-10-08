@@ -151,6 +151,8 @@ def dashboard_state():
     for record in timer_actions:
         if record["body"].get("action") == "start":
             started_name = record["body"].get("name")
+    # A session named "Over..." is five minutes past its plan, so tests see overtime.
+    overtime = 300 if (status == "running" and str(started_name or "").startswith("Over")) else 0
     # Like Home Assistant: an off thermostat reports no target.
     thermo_mode, thermo_target = "heat", 70
     for record in REQUESTS["records"]:
@@ -180,8 +182,9 @@ def dashboard_state():
             "status": status,
             "phase": phase,
             "name": started_name or (RECENT_NAMES[0] if RECENT_NAMES else ""),
-            "deadline": (datetime.now(timezone.utc) + timedelta(seconds=1500)).strftime("%Y-%m-%dT%H:%M:%SZ") if status == "running" else None,
-            "remaining_seconds": 1500 if status in ("running", "paused") else 0,
+            "deadline": (datetime.now(timezone.utc) + timedelta(seconds=1500 - 1800 * (overtime > 0))).strftime("%Y-%m-%dT%H:%M:%SZ") if status == "running" else None,
+            "remaining_seconds": (0 if overtime else 1500) if status in ("running", "paused") else 0,
+            "overtime_seconds": overtime,
             "focused_seconds": 300,
             "focus_minutes": focus_minutes,
             "break_minutes": break_minutes,
