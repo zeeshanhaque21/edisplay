@@ -86,7 +86,11 @@ Safety:
 - From SSH: `sh bin/lowpower.sh restore` or `sh bin/stop.sh` give the Kindle UI back; `sh bin/lowpower.sh status` prints `active` or `inactive`.
 
 Tests: `sh kindle/tests/lowpower_test.sh` runs the supervisor against fake upstart commands, a fake dashboard and a fake battery.
-Not yet verified on a real Scribe: whether the dashboard draws and takes touch with the Kindle UI stopped, and whether the home-screen tile launches.
+Home-screen tile: copy `kindle/edisplay-kindle/documents/edisplay-focus.sh` to `/mnt/us/documents/` on the Scribe.
+It appears on the home screen as "Focus & Family" and starts low power mode.
+
+Verified on a real Scribe (2026-10-08): the dashboard draws and takes touch with the Kindle UI stopped, "Exit to Kindle" restores the Kindle UI and all services, two alarm wakes in low power mode with Tailscale and SSH off, and the on-device failsafe restore (which also restarts the dev SSH server).
+Not yet verified: waking with the power button in low power mode, and launching low power mode from the home-screen tile by touch.
 
 ## Not included
 
