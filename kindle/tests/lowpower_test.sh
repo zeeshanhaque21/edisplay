@@ -25,7 +25,7 @@ printf '#!/bin/sh\necho "start $1" >> %s/upstart.log\n' "$T" > "$T/stub/start"
 printf '#!/bin/sh\nif grep -qx "$1" %s/notrunning 2>/dev/null; then echo "$1 stop/waiting"; else echo "$1 start/running, process 1"; fi\n' "$T" > "$T/stub/status"
 printf '#!/bin/sh\necho "$@" >> %s/lipc.log\n' "$T" > "$T/stub/lipc-set-prop"
 printf '#!/bin/sh\nexec "$@"\n' > "$T/stub/setsid"
-printf '#!/bin/sh\n[ "$1" = edisplay-kindle ] && [ -f %s/app.pid ] && kill -0 "$(cat %s/app.pid)" 2>/dev/null && cat %s/app.pid\nexit 0\n' "$T" "$T" "$T" > "$T/stub/pidof"
+printf '#!/bin/sh\n[ "$1" = scribe-sshd ] && [ -f %s/sshd ] && echo 777\n[ "$1" = edisplay-kindle ] && [ -f %s/app.pid ] && kill -0 "$(cat %s/app.pid)" 2>/dev/null && cat %s/app.pid\nexit 0\n' "$T" "$T" "$T" "$T" > "$T/stub/pidof"
 printf '#!/bin/sh\necho "tailscale $1" >> %s/tailscale.log\n' "$T" > "$T/tailscale_stub.sh"
 # The fake dashboard: $T/app.mode = exit0 | crash | crash1 (crash once, then keep running) | run
 cat > "$T/app.sh" <<EOF
@@ -48,11 +48,12 @@ echo \$\$ > $T/sleeper.last
 echo "sleeper LP=\$SLEEPER_LOWPOWER" >> $T/sleeper.log
 sleep 60
 EOF
+printf '#!/bin/sh\necho ssh-up >> %s/ssh.log\n' "$T" > "$T/ssh_up_stub.sh"
 chmod +x "$T/stub/"* "$T/tailscale_stub.sh" "$T/app.sh" "$T/sleeper_stub_sleeper.sh"
 
 setup() {
   reap
-  rm -rf "$T/root" "$T/run" "$T/bat" "$T/sleeper.last" "$T/upstart.log" "$T/lipc.log" "$T/app.log" "$T/sleeper.log" "$T/tailscale.log" "$T/notrunning" "$T/app.pid" "$T/sleeper.pid"
+  rm -rf "$T/root" "$T/run" "$T/bat" "$T/sleeper.last" "$T/upstart.log" "$T/lipc.log" "$T/app.log" "$T/sleeper.log" "$T/tailscale.log" "$T/notrunning" "$T/sshd" "$T/ssh.log" "$T/app.pid" "$T/sleeper.pid"
   mkdir -p "$T/root/bin" "$T/root/data" "$T/bat"
   cp "$SCRIPT" "$T/root/bin/lowpower.sh"
   : > "$T/root/config.dashboard.ini"
@@ -63,7 +64,7 @@ setup() {
 lp() {
   PATH="$T/stub:$PATH" LOWPOWER_ROOT="$T/root" LOWPOWER_RUN="$T/run" LOWPOWER_APP="$T/app.sh" \
   LOWPOWER_SLEEPER="$T/sleeper_stub_sleeper.sh" LOWPOWER_TAILSCALE="$T/tailscale_stub.sh" LOWPOWER_BAT="$T/bat" \
-  LOWPOWER_SLEEPER_PID="$T/sleeper.pid" LOWPOWER_RESTART_PAUSE=0 sh "$T/root/bin/lowpower.sh" "$@"
+  LOWPOWER_SLEEPER_PID="$T/sleeper.pid" LOWPOWER_SSH_UP="$T/ssh_up_stub.sh" LOWPOWER_RESTART_PAUSE=0 sh "$T/root/bin/lowpower.sh" "$@"
 }
 restored() { grep -qx "start lab126_gui" "$T/upstart.log"; }
 runs() { grep -c '^run' "$T/app.log"; }
@@ -114,6 +115,12 @@ check "the dashboard is not restarted after a restore" '[ "$(runs)" -eq 2 ]'
 n=$(wc -l < "$T/upstart.log")
 lp restore "again" >/dev/null
 check "a second restore does nothing" '[ "$(wc -l < "$T/upstart.log")" -eq "$n" ]'
+
+# 5b. The developer SSH server comes back after low power mode only if it was running.
+setup; touch "$T/sshd"; lp start >/dev/null; wait_for restored 8; sleep 1
+check "the dev SSH server is restarted when it was running" 'grep -q ssh-up "$T/ssh.log"'
+setup; lp start >/dev/null; wait_for restored 8; sleep 1
+check "the dev SSH server is left alone when it was not running" '[ ! -s "$T/ssh.log" ] 2>/dev/null || ! grep -q ssh-up "$T/ssh.log"'
 
 # 6. Restore when nothing is active is harmless.
 setup; lp restore "nothing" >/dev/null; rc=$?

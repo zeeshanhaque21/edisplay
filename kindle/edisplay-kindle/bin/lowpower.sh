@@ -27,6 +27,7 @@ TAILSCALE=${LOWPOWER_TAILSCALE:-$ROOT/bin/tailscale.sh}
 BAT=${LOWPOWER_BAT:-/sys/class/power_supply/bd71827_bat}
 SLEEPER_PID=${LOWPOWER_SLEEPER_PID:-/tmp/edisplay-sleeper.pid}
 SERVICES=${LOWPOWER_SERVICES:-"stored webreader kfxreader kfxview todo tmd rcm archive scanner otav3 otaupd"}
+SSH_UP=${LOWPOWER_SSH_UP:-/mnt/us/tailscale/ssh-up.sh}   # developer SSH server; only touched if it was running
 MIN_START=${LOWPOWER_MIN_START:-10}
 MAX_RESTARTS=${LOWPOWER_MAX_RESTARTS:-3}
 RESTART_PAUSE=${LOWPOWER_RESTART_PAUSE:-2}
@@ -57,6 +58,7 @@ svc_running() {
 
 stop_ui() {
   : > "$STOPPED"
+  [ -n "$(pidof scribe-sshd)" ] && : > "$RUN/ssh-was-up"
   for s in lab126_gui $SERVICES; do
     if svc_running "$s"; then echo "$s" >> "$STOPPED"; stop "$s" >/dev/null 2>&1; fi
   done
@@ -71,6 +73,11 @@ restore_ui() {
   lipc com.lab126.powerd preventScreenSaver 0
   lipc com.lab126.cmd wirelessEnable 1
   sh "$TAILSCALE" up
+  # Low power mode stops the developer SSH server between syncs; bring it back if it was running.
+  if [ -f "$RUN/ssh-was-up" ]; then
+    rm -f "$RUN/ssh-was-up"
+    [ -f "$SSH_UP" ] && { sh "$SSH_UP" </dev/null >/dev/null 2>&1 & }
+  fi
   # The other services first, the UI last (the reverse of how they were stopped).
   for s in $(sed '1!G;h;$!d' "$STOPPED.restoring"); do
     [ "$s" = lab126_gui ] && continue
