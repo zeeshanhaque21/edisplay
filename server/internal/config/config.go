@@ -73,6 +73,8 @@ type Interactive struct {
 	// FocusMinutes and BreakMinutes seed the default session durations.
 	FocusMinutes int `yaml:"focus_minutes"`
 	BreakMinutes int `yaml:"break_minutes"`
+	// MaxSessionMinutes stops a timer nobody stopped (it counts overtime until then). Default 240.
+	MaxSessionMinutes int `yaml:"max_session_minutes"`
 	// Weather enables the dashboard weather box. It stays unavailable until a
 	// location is configured; no location is ever assumed.
 	Weather *WeatherConf `yaml:"weather"`
@@ -384,6 +386,9 @@ func (c *Config) validateInteractive() error {
 	}
 	if in.FocusMinutes < 0 || in.FocusMinutes > 24*60 {
 		return errors.New("interactive.focus_minutes must be 0..1440")
+	}
+	if in.MaxSessionMinutes < 0 || in.MaxSessionMinutes > 24*60 {
+		return errors.New("interactive.max_session_minutes must be between 0 and 1440")
 	}
 	if in.BreakMinutes < 0 || in.BreakMinutes > 24*60 {
 		return errors.New("interactive.break_minutes must be 0..1440")

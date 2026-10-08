@@ -104,7 +104,7 @@ func TestExpiryConvergesAcrossRestart(t *testing.T) {
 	}
 	base := time.Date(2026, 6, 10, 9, 0, 0, 0, time.UTC)
 	clk := &fakeClock{t: base}
-	s1, err := Open(Options{Path: path, Clock: clk.now, Location: loc})
+	s1, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: loc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestExpiryConvergesAcrossRestart(t *testing.T) {
 
 	// Reopen after the deadline with a later clock and no reconcile ticker.
 	clk.t = base.Add(40 * time.Minute)
-	s2, err := Open(Options{Path: path, Clock: clk.now, Location: loc})
+	s2, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: loc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +125,7 @@ func TestExpiryConvergesAcrossRestart(t *testing.T) {
 			got.Timer.Status, len(got.FocusLog.Entries))
 	}
 	// Reopen a third time to prove the GET-durable path wrote to disk.
-	s3, err := Open(Options{Path: path, Clock: clk.now, Location: loc})
+	s3, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: loc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestRequestIDReuseConflict(t *testing.T) {
 	path := filepath.Join(dir, "dashboard.json")
 	loc, _ := time.LoadLocation("America/Los_Angeles")
 	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
-	s, err := Open(Options{Path: path, Clock: clk.now, Location: loc})
+	s, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: loc})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +287,7 @@ func TestRequestIDReuseConflict(t *testing.T) {
 	}
 
 	// Reopen and prove replay is still safe and reuse still conflicts.
-	s2, err := Open(Options{Path: path, Clock: clk.now, Location: loc})
+	s2, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: loc})
 	if err != nil {
 		t.Fatal(err)
 	}

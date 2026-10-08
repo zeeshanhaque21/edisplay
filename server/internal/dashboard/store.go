@@ -51,9 +51,11 @@ const (
 
 const (
 	DefaultFocusMinutes = 25
-	DefaultBreakMinutes = 5
-	recentNamesMax      = 10
-	maxNameLen          = 120
+	// DefaultMaxSessionMinutes is how long a forgotten timer runs before it is stopped (4 hours).
+	DefaultMaxSessionMinutes = 240
+	DefaultBreakMinutes      = 5
+	recentNamesMax           = 10
+	maxNameLen               = 120
 )
 
 var (
@@ -221,6 +223,8 @@ type Store struct {
 	// minutes after local midnight, or -1 when no prompt time is set.
 	checkIns  bool
 	promptMin int
+	// maxSession is the longest a session may run before it is stopped for you.
+	maxSession time.Duration
 	// onPersist is called after a successful save; tests use it to inject
 	// disk failures.
 	save func(string, []byte) error
@@ -244,6 +248,9 @@ type Options struct {
 	// configuration explicitly enables them.
 	FocusMinutes int
 	BreakMinutes int
+	// MaxSessionMinutes auto-stops a session that nobody stopped. A timer keeps
+	// running past its planned length (overtime) up to this total; default 240.
+	MaxSessionMinutes int
 }
 
 // TrackerSpec names a tracker. InitialDays is today's day number when the
@@ -273,6 +280,10 @@ func Open(opt Options) (*Store, error) {
 
 		checkIns:  opt.CheckIns,
 		promptMin: -1,
+	}
+	s.maxSession = time.Duration(opt.MaxSessionMinutes) * time.Minute
+	if s.maxSession <= 0 {
+		s.maxSession = DefaultMaxSessionMinutes * time.Minute
 	}
 	if opt.PromptTime != "" {
 		pt, err := time.Parse("15:04", opt.PromptTime)
@@ -471,16 +482,18 @@ func (s *Store) Reconcile() error {
 // for an explicit next action. No unattended subsequent phase is started.
 func (s *Store) reconcileLocked(st *State, now time.Time) bool {
 	t := &st.Timer
-	if t.Status != StatusRunning || t.Deadline == nil {
+	if t.Status != StatusRunning || t.RunStart == nil {
 		return false
 	}
-	if now.Before(*t.Deadline) {
+	// A running timer is not stopped at its planned length: it carries on as
+	// overtime. Only a forgotten timer is ended, once its total reaches the cap.
+	budget := int(s.maxSession / time.Second)
+	if t.Accumulated+int(now.Sub(*t.RunStart)/time.Second) < budget {
 		return false
 	}
-	// End the session at the original deadline, not the (possibly much later)
-	// observation time, so a restart or a delayed tick still banks the same
-	// focused window.
-	end := *t.Deadline
+	// Bank the session at the cap, not at the (possibly much later) observation
+	// time, so a restart or a delayed tick still banks the same focused window.
+	end := t.RunStart.Add(time.Duration(budget-t.Accumulated) * time.Second)
 	s.finalizeFocusLocked(st, end)
 	t.Status = StatusCompleted
 	t.Deadline = nil
@@ -575,6 +588,7 @@ func (s *Store) buildViewLocked(st *State, now time.Time) Snapshot {
 	}
 	out.Timer.FocusedSeconds = s.focusedSecondsLocked(&t, now)
 	out.Timer.RemainingSeconds = s.remainingLocked(&t, now)
+	out.Timer.OvertimeSeconds = s.overtimeLocked(&t, now)
 	out.FocusLog = s.focusLogViewLocked(st)
 	out.Trackers = s.trackersViewLocked(st, now)
 	return out
@@ -604,14 +618,30 @@ func (s *Store) focusedSecondsLocked(t *timerState, now time.Time) int {
 	total := t.Accumulated
 	if t.RunStart != nil {
 		end := now
-		if t.Deadline != nil && now.After(*t.Deadline) {
-			end = *t.Deadline
-		}
 		if end.After(*t.RunStart) {
 			total += int(end.Sub(*t.RunStart).Seconds())
 		}
 	}
 	return total
+}
+
+// overtimeLocked is how many seconds a running or paused session is past its plan.
+func (s *Store) overtimeLocked(t *timerState, now time.Time) int {
+	total := t.FocusMinutes
+	if t.Phase == PhaseBreak {
+		total = t.BreakMinutes
+	}
+	switch t.Status {
+	case StatusPaused:
+		if over := t.Accumulated - total*60; over > 0 {
+			return over
+		}
+	case StatusRunning:
+		if t.Deadline != nil && now.After(*t.Deadline) {
+			return int(now.Sub(*t.Deadline) / time.Second)
+		}
+	}
+	return 0
 }
 
 func (s *Store) remainingLocked(t *timerState, now time.Time) int {
@@ -660,9 +690,11 @@ type TimerView struct {
 	Name             string     `json:"name"`
 	Deadline         *time.Time `json:"deadline"`
 	RemainingSeconds int        `json:"remaining_seconds"`
-	FocusedSeconds   int        `json:"focused_seconds"`
-	FocusMinutes     int        `json:"focus_minutes"`
-	BreakMinutes     int        `json:"break_minutes"`
+	// OvertimeSeconds is how far past its planned length the session has run (0 until then).
+	OvertimeSeconds int `json:"overtime_seconds"`
+	FocusedSeconds  int `json:"focused_seconds"`
+	FocusMinutes    int `json:"focus_minutes"`
+	BreakMinutes    int `json:"break_minutes"`
 }
 
 // LedgerView is one recorded focus entry.
@@ -897,10 +929,8 @@ func (s *Store) applyTimerLocked(st *State, a TimerAction, now time.Time) error 
 		if t.Phase == PhaseBreak {
 			total = t.BreakMinutes
 		}
+		// remaining may be negative: a session paused in overtime resumes still in overtime.
 		remaining := time.Duration(total)*time.Minute - time.Duration(t.Accumulated)*time.Second
-		if remaining < time.Second {
-			remaining = time.Second
-		}
 		start := now
 		t.RunStart = &start
 		t.Status = StatusRunning

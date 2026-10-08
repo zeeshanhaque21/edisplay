@@ -296,7 +296,7 @@ func newStore(t *testing.T, path string, clk *testClock) *dashboard.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := dashboard.Open(dashboard.Options{
+	s, err := dashboard.Open(dashboard.Options{MaxSessionMinutes: 25,
 		Path: path, Clock: clk.now, Location: loc,
 		FocusMinutes: 25, BreakMinutes: 5,
 	})
@@ -710,7 +710,7 @@ func TestLegacyLedgerReferenceLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	loc, _ := time.LoadLocation("UTC")
-	s, err := dashboard.Open(dashboard.Options{Path: path, Location: loc, FocusMinutes: 25, BreakMinutes: 5})
+	s, err := dashboard.Open(dashboard.Options{MaxSessionMinutes: 25, Path: path, Location: loc, FocusMinutes: 25, BreakMinutes: 5})
 	if err != nil {
 		t.Fatalf("open legacy state: %v", err)
 	}

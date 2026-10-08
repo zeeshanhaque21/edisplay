@@ -31,6 +31,7 @@ interactive:
   calendars: [primary, layla, akkasuddin]
   focus_minutes: 25
   break_minutes: 5
+  max_session_minutes: 25 # the pre-overtime tests expect a session to end at its planned length
   trackers:
     - {id: spaa, name: SPAA}
     - {id: edge, name: Edge}

@@ -24,7 +24,10 @@ func newTestStore(t *testing.T, clk *fakeClock) *Store {
 		Path:     filepath.Join(t.TempDir(), "dashboard.json"),
 		Clock:    clk.now,
 		Location: loc,
-		Trackers: []TrackerSpec{{ID: "spaa", Name: "SPAA"}, {ID: "edge", Name: "Edge"}, {ID: "lying", Name: "Lying"}},
+		// The tests written before overtime expect a session to end at its planned
+		// 25 minutes; a cap of 25 minutes reproduces that. Overtime has its own tests.
+		MaxSessionMinutes: 25,
+		Trackers:          []TrackerSpec{{ID: "spaa", Name: "SPAA"}, {ID: "edge", Name: "Edge"}, {ID: "lying", Name: "Lying"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -183,7 +186,7 @@ func TestRestartRecovery(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dashboard.json")
 	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
-	s, err := Open(Options{Path: path, Clock: clk.now, Location: time.UTC})
+	s, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: time.UTC})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +196,7 @@ func TestRestartRecovery(t *testing.T) {
 	clk.add(4 * time.Minute)
 
 	// Reopen: a fresh store must recover the running timer and its ledger.
-	s2, err := Open(Options{Path: path, Clock: clk.now, Location: time.UTC})
+	s2, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: time.UTC})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,11 +398,11 @@ func TestOutboxSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dashboard.json")
 	clk := &fakeClock{t: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)}
-	s, _ := Open(Options{Path: path, Clock: clk.now, Location: time.UTC})
+	s, _ := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: time.UTC})
 	snap, _ := s.Timer(TimerAction{Action: "start", Name: "R", Revision: 0})
 	clk.add(3 * time.Minute)
 	s.Timer(TimerAction{Action: "stop", Revision: snap.Revision})
-	s2, err := Open(Options{Path: path, Clock: clk.now, Location: time.UTC})
+	s2, err := Open(Options{MaxSessionMinutes: 25, Path: path, Clock: clk.now, Location: time.UTC})
 	if err != nil {
 		t.Fatal(err)
 	}

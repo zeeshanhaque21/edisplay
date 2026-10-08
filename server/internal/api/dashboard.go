@@ -119,6 +119,7 @@ type dashStores struct {
 	track  []dashboard.TrackerSpec
 	focusM int
 	breakM int
+	maxM   int // longest a session runs before it is stopped for you (minutes)
 	// checkIns and promptTime configure the daily tracker check-in prompt.
 	checkIns   bool
 	promptTime string
@@ -145,7 +146,7 @@ func (d *dashStores) get(deviceID string) (*dashboard.Store, error) {
 	path := filepath.Join(d.dir, "dashboard", deviceID+".json")
 	s, err := dashboard.Open(dashboard.Options{
 		Path: path, Clock: d.clock, Location: d.loc, Trackers: d.track,
-		FocusMinutes: d.focusM, BreakMinutes: d.breakM,
+		FocusMinutes: d.focusM, BreakMinutes: d.breakM, MaxSessionMinutes: d.maxM,
 		CheckIns: d.checkIns, PromptTime: d.promptTime,
 	})
 	if err != nil {
@@ -172,6 +173,7 @@ func (s *Server) initDashboard() {
 	s.dash = newDashStores(s.cfg.DataDir, s.now, loc, track,
 		in.FocusMinutes, in.BreakMinutes)
 	s.dash.checkIns, s.dash.promptTime = in.CheckIns, in.PromptTime
+	s.dash.maxM = in.MaxSessionMinutes
 	s.prov = &dashProvider{}
 }
 
