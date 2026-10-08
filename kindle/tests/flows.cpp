@@ -229,6 +229,21 @@ int main(int argc, char** argv) {
     unlink((data + "/redraw-done").c_str());
     CHECK(!hasLabelText(app.debugOverlay(), "25 min"), "awake again: seconds return");
   }
+  {
+    // Low power mode runs the dashboard instead of the Kindle UI, so it says where Exit goes.
+    const std::string data = std::string(argv[1]) + "/data";
+    CHECK(hasLabelText(app.debugOverlay(), "Exit to reading"), "normal mode: Exit to reading");
+    setenv("EDISPLAY_LOWPOWER", "1", 1);
+    writeFile(data + "/redraw", "redraw\n");
+    pump(40);
+    CHECK(hasLabelText(app.debugOverlay(), "Exit to Kindle") && !hasLabelText(app.debugOverlay(), "Exit to reading"),
+          "low power mode: Exit to Kindle");
+    unsetenv("EDISPLAY_LOWPOWER");
+    writeFile(data + "/redraw", "redraw\n");
+    pump(40);
+    unlink((data + "/redraw-done").c_str());
+    CHECK(hasLabelText(app.debugOverlay(), "Exit to reading"), "back to normal mode: Exit to reading");
+  }
   CHECK(tapLabel(app, "Hide"), "hide the panel");
   CHECK(!hasLabelText(app.debugOverlay(), "FOCUS SESSION") && hasLabelText(app.debugOverlay(), "FOCUS LOG"), "hiding brings the Focus Log back");
   CHECK(hasLabelText(app.debugOverlay(), "In progress"), "the running session is a slice in the timeline");

@@ -25,6 +25,13 @@
 #   full_refresh_every=10       flash the panel on every Nth minute update
 #
 # It never goes quiet while the data/stay-awake file exists or the battery is charging.
+#
+# Low power mode (Level 3): bin/lowpower.sh starts this with SLEEPER_LOWPOWER=1 after it
+# has stopped the Kindle UI. Differences: sleeping is on even without sleep_after_seconds
+# (60 s), the sync interval is lowpower_sync_seconds (default 1800), Tailscale and the dev
+# SSH server are off while quiet and Tailscale is back only for a sync, SSH comes back only
+# for SSH_WINDOW seconds after a power-button wake, and the Kindle UI is restored when the
+# battery falls to 5% or below.
 # Everything below can be overridden through SLEEPER_* variables for tests.
 ROOT=${SLEEPER_ROOT:-$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)}
 DATA=$ROOT/data
@@ -57,15 +64,27 @@ lipc() { lipc-set-prop -i "$@" >/dev/null 2>&1; }
 num() { n=${1#0}; echo "${n:-0}"; }
 nap() { usleep 300000 2>/dev/null || sleep 0.3 2>/dev/null || sleep 1; }
 
+LOWPOWER=${SLEEPER_LOWPOWER:-0}
 SLEEP_AFTER=$(cfg sleep_after_seconds)
+[ -n "$SLEEP_AFTER" ] || { [ "$LOWPOWER" = 1 ] && SLEEP_AFTER=60; }
 [ -n "$SLEEP_AFTER" ] && [ "$SLEEP_AFTER" -ge 5 ] 2>/dev/null || exit 0
 WAKE_EVERY=$(cfg wake_every_seconds); [ -n "$WAKE_EVERY" ] || WAKE_EVERY=900
 [ "$WAKE_EVERY" -ge 60 ] 2>/dev/null || WAKE_EVERY=900
+if [ "$LOWPOWER" = 1 ]; then
+  WAKE_EVERY=$(cfg lowpower_sync_seconds)
+  [ "$WAKE_EVERY" -ge 60 ] 2>/dev/null || WAKE_EVERY=1800
+  [ -n "${SLEEPER_NET_WAIT:-}" ] || NET_WAIT=60   # Tailscale has to start from nothing
+fi
 WAKE_AT=$(cfg wake_at)
 TZSPEC=$(cfg timezone); [ -n "$TZSPEC" ] || TZSPEC="PST8PDT,M3.2.0,M11.1.0"
 FULL_EVERY=$(cfg full_refresh_every); [ -n "$FULL_EVERY" ] || FULL_EVERY=10
 [ "$FULL_EVERY" -ge 1 ] 2>/dev/null || FULL_EVERY=10
 ALARM_HOLD=${SLEEPER_ALARM_HOLD:-60}
+LP_TAILSCALE=${SLEEPER_TAILSCALE:-"sh $ROOT/bin/tailscale.sh"}
+LP_SSH_UP=${SLEEPER_SSH_UP:-"sh /mnt/us/tailscale/ssh-up.sh"}
+LP_RESTORE=${SLEEPER_RESTORE:-"sh $ROOT/bin/lowpower.sh restore"}
+SSH_WINDOW=${SLEEPER_SSH_WINDOW:-600}
+LP_MIN_BATTERY=${SLEEPER_MIN_BATTERY:-5}
 
 mkdir -p "$DATA"
 # One instance only.
@@ -91,6 +110,23 @@ secs_to_wake_at() {
 }
 
 charging() { [ "$(cat "$BAT/status" 2>/dev/null)" = "Charging" ]; }
+
+# Low power mode only: Tailscale and the dev SSH server are off unless needed.
+ssh_down() { for p in $(pidof scribe-sshd); do kill "$p" 2>/dev/null; done; }
+net_down() { ssh_down; $LP_TAILSCALE down; }
+
+# Low power mode only: give the Kindle UI back when the battery is nearly flat.
+battery_flat() {
+  [ "$LOWPOWER" = 1 ] || return 1
+  c=$(cat "$BAT/capacity" 2>/dev/null)
+  case "$c" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$c" -le "$LP_MIN_BATTERY" ] && ! charging
+}
+give_up_battery() {
+  log "battery at $(cat "$BAT/capacity")%: restoring the Kindle UI"
+  setsid $LP_RESTORE battery </dev/null >/dev/null 2>&1 &
+  exit 0
+}
 
 # The deadline of a running timer (epoch), published by the dashboard; 0 or absent otherwise.
 timer_deadline() {
@@ -135,12 +171,19 @@ wifi_off() { lipc com.lab126.cmd wirelessEnable 0; sleep "$WIFI_OFF_WAIT"; }   #
 # Back to awake: minutes become seconds, Wi-Fi returns and fresh state is fetched.
 # $1 = seconds to stay awake afterwards.
 leave_quiet() {
+  hold=$1
   rm -f "$QUIET"
   request_redraw redraw   # right away, from what the dashboard already knows
   lipc com.lab126.cmd wirelessEnable 1
+  [ "$LOWPOWER" = 1 ] && $LP_TAILSCALE up
   if wait_network; then NET_OK=1; else NET_OK=0; log "network not ready after ${NET_WAIT}s"; fi
+  if [ "$LOWPOWER" = 1 ] && [ "$CAUSE" = button ]; then
+    log "power button: SSH open for ${SSH_WINDOW}s"
+    sh -c "$LP_SSH_UP" </dev/null >/dev/null 2>&1 &
+    [ "$SSH_WINDOW" -gt "$hold" ] && hold=$SSH_WINDOW
+  fi
   request_redraw sync
-  AWAKE_UNTIL=$(( $(date +%s) + $1 ))
+  AWAKE_UNTIL=$(( $(date +%s) + hold ))
 }
 
 # One suspend: returns 0 when the Scribe slept and woke. Sets CAUSE to button, alarm or other.
@@ -168,8 +211,10 @@ suspend_for() {
 quiet_until_awake() {
   now=$(date +%s)
   if [ "$NET_OK" = 1 ]; then LAST_SYNC=$now; else LAST_SYNC=$((now - WAKE_EVERY + 120)); fi
+  CAUSE=
   date +%s > "$QUIET"
   request_redraw redraw
+  [ "$LOWPOWER" = 1 ] && net_down
   wifi_off
   while :; do
     now=$(date +%s)
@@ -184,6 +229,7 @@ quiet_until_awake() {
     alarm_in=$((alarm_at - now)); [ "$alarm_in" -lt "$MINUTE_MIN" ] && alarm_in=$MINUTE_MIN
     if ! suspend_for "$alarm_in"; then leave_quiet 30; return; fi
     now=$(date +%s)
+    battery_flat && give_up_battery
     case "$CAUSE" in
       button|other) leave_quiet "$SLEEP_AFTER"; return ;;
     esac
@@ -200,10 +246,12 @@ quiet_until_awake() {
 NET_OK=1; LAST_SYNC=$(date +%s); MINUTE_WAKES=0
 AWAKE_UNTIL=$(( $(date +%s) + SLEEP_AFTER ))
 rm -f "$QUIET"
-log "sleeper started: sleep_after=$SLEEP_AFTER sync_every=$WAKE_EVERY wake_at=${WAKE_AT:-none} full_refresh_every=$FULL_EVERY"
+CAUSE=
+log "sleeper started: sleep_after=$SLEEP_AFTER sync_every=$WAKE_EVERY wake_at=${WAKE_AT:-none} full_refresh_every=$FULL_EVERY lowpower=$LOWPOWER"
 while :; do
   sleep "$TICK"
   [ -n "$(pidof edisplay-kindle)" ] || { log "dashboard not running; sleeper exits"; exit 0; }
+  battery_flat && give_up_battery
   now=$(date +%s)
   hold_until=$((now + SLEEP_AFTER))
   [ -e "$DATA/stay-awake" ] && AWAKE_UNTIL=$hold_until

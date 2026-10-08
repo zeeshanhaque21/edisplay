@@ -2,6 +2,11 @@
 # Ask a running dashboard to quit; terminate it if it does not within 3 seconds.
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 mkdir -p "$ROOT/data"
+# In low power mode the Kindle UI is stopped; give it back first.
+if [ "$(sh "$ROOT/bin/lowpower.sh" status)" = active ]; then
+  sh "$ROOT/bin/lowpower.sh" restore "stop.sh"
+  exit 0
+fi
 touch "$ROOT/data/stop"
 sleep 3
 PIDS=$(pidof edisplay-kindle)

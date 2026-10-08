@@ -1794,7 +1794,7 @@ class ScribeApp {
       return;
     }
     if (!exitHint_) {
-      exitHint_ = makeRaisedButton("Exit to reading", 300);
+      exitHint_ = makeRaisedButton(exitLabel(), 300);
       g_object_ref_sink(exitHint_);
     }
     if (gtk_widget_get_parent(exitHint_) == overlay_) gtk_container_remove(GTK_CONTAINER(overlay_), exitHint_);
@@ -2638,7 +2638,7 @@ class ScribeApp {
     placeText(page_, "NOW", 1000, 32, 110, 46, 30, true);
     placeText(page_, formatClock12(current), 1110, 18, 350, 66, 42);
     placeText(page_, formatDateLong(current), 1510, 28, 620, 68, 34);
-    placeText(page_, "Exit to reading", 2150, 28, 270, 64, 32);
+    placeText(page_, exitLabel(), 2150, 28, 270, 64, 32);
 
     // Timer block.
     const long seconds = timerDisplaySeconds();
@@ -3051,7 +3051,7 @@ class ScribeApp {
     if (opaque) sp.decor->rect(0, 0, kScreenWidth, kScreenHeight, 255, -1);
     placeText(sp.page, title, 70, 28, 1900, 84, 60, true);
     placeText(sp.page, subtitle, 70, 116, 1900, 44, 28, false, kMuted);
-    placeText(sp.page, "Exit to reading", 2150, 28, 270, 64, 32);
+    placeText(sp.page, exitLabel(), 2150, 28, 270, 64, 32);
     sp.decor->rect(70, 180, 2340, 3, 0, -1);
     return sp;
   }
@@ -3744,6 +3744,10 @@ class ScribeApp {
     }
     return writeFile(settingsPath_, base + extra + kept);
   }
+
+  // Low power mode (bin/lowpower.sh) runs the dashboard in place of the Kindle UI, so
+  // leaving it returns to the Kindle UI rather than to a book.
+  static std::string exitLabel() { return getenv("EDISPLAY_LOWPOWER") ? "Exit to Kindle" : "Exit to reading"; }
 
   void exitApp() {
     // Cancel and drain all in-flight network work and the minute tick before

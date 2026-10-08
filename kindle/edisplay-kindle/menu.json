@@ -9,6 +9,11 @@
           "exitmenu": true
         },
         {
+          "name": "Dashboard (low power)",
+          "action": "sh ./bin/lowpower.sh start",
+          "exitmenu": true
+        },
+        {
           "name": "edisplay image viewer",
           "action": "sh ./bin/launch.sh --image",
           "exitmenu": true
