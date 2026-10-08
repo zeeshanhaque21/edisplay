@@ -55,7 +55,7 @@ log() {
 }
 lipc() { lipc-set-prop -i "$@" >/dev/null 2>&1; }
 num() { n=${1#0}; echo "${n:-0}"; }
-nap() { sleep 0.3 2>/dev/null || sleep 1; }
+nap() { usleep 300000 2>/dev/null || sleep 0.3 2>/dev/null || sleep 1; }
 
 SLEEP_AFTER=$(cfg sleep_after_seconds)
 [ -n "$SLEEP_AFTER" ] && [ "$SLEEP_AFTER" -ge 5 ] 2>/dev/null || exit 0
